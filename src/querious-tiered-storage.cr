@@ -1,0 +1,7 @@
+require "querious-parquet"
+require "querious-search"
+require "./querious/tiered/query_scope"
+require "./querious/tiered/companion_index"
+require "./querious/tiered/object_wal"
+require "./querious/tiered/batch_chain"
+require "./querious/tiered/tiered_table"

@@ -1,0 +1,302 @@
+require "querious-parquet"
+
+module Querious
+  module Tiered
+    # A single immutable hot-tier batch entry inside `BatchChain`.
+    class ChainNode
+      getter batch : Columnar::RecordBatch
+      getter wal_seq : UInt64
+      getter ingested_at_ns : Int64
+      getter flushed : Atomic(Bool)
+
+      def initialize(
+        @batch : Columnar::RecordBatch,
+        @wal_seq : UInt64 = 0_u64,
+        @ingested_at_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+      )
+        @flushed = Atomic(Bool).new(false)
+      end
+
+      def flushed? : Bool
+        @flushed.get
+      end
+    end
+
+    # Thread-safe append-only chain of immutable hot `RecordBatch`es implementing
+    # `TableProvider`.
+    #
+    # Supports write-then-evict flushes via a two-phase transition:
+    # 1. `#mark_flushed(nodes)` atomically flips `node.flushed = true` once cold
+    #    Parquet bytes are durable, immediately hiding those batches from hot scans.
+    # 2. `#evict_flushed` removes flushed nodes and deterministically `#release`s
+    #    their off-GC `RecordBatch` handles.
+    #
+    # In-flight scans retain their own handles via `#snapshot_unflushed_batches`
+    # so concurrent eviction can never free memory out from under active readers.
+    class BatchChain
+      include TableProvider
+
+      getter schema : Columnar::Schema
+
+      @mutex = Mutex.new
+      @nodes = [] of ChainNode
+      @max_ingested_seq = Atomic(UInt64).new(0_u64)
+      @durable_watermark = Atomic(UInt64).new(0_u64)
+
+      def initialize(@schema : Columnar::Schema)
+      end
+
+      def boundedness : Boundedness
+        Boundedness::Bounded
+      end
+
+      # Appends a retained owned copy of `batch` to the hot chain.
+      def append(
+        batch : Columnar::RecordBatch,
+        wal_seq : UInt64 = 0_u64,
+        ingested_at_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+      ) : ChainNode
+        owned = batch.retain
+        node = ChainNode.new(owned, wal_seq, ingested_at_ns)
+        @mutex.synchronize do
+          @nodes << node
+          if wal_seq > @max_ingested_seq.get
+            @max_ingested_seq.set(wal_seq)
+          end
+        end
+        node
+      end
+
+      # Returns a snapshot of nodes not yet marked flushed.
+      def unflushed_nodes : Array(ChainNode)
+        @mutex.synchronize do
+          @nodes.reject(&.flushed?)
+        end
+      end
+
+      # Atomically snapshots and retains all unflushed `RecordBatch` handles so
+      # concurrent eviction cannot free buffers in use by an active scan.
+      def snapshot_unflushed_batches : Array(Columnar::RecordBatch)
+        @mutex.synchronize do
+          out = [] of Columnar::RecordBatch
+          @nodes.each do |node|
+            next if node.flushed?
+            out << node.batch.retain
+          end
+          out
+        end
+      end
+
+      # Atomically flips `flushed = true` on `nodes` BEFORE eviction so
+      # concurrent `All` scans never double-count batches that just landed in cold.
+      def mark_flushed(nodes : Array(ChainNode)) : Nil
+        max_seq = 0_u64
+        nodes.each do |node|
+          node.flushed.set(true)
+          max_seq = node.wal_seq if node.wal_seq > max_seq
+        end
+        if max_seq > 0_u64
+          @mutex.synchronize do
+            if max_seq > @durable_watermark.get
+              @durable_watermark.set(max_seq)
+            end
+          end
+        end
+      end
+
+      # Removes all flushed nodes from the chain and deterministically releases
+      # their off-GC `RecordBatch` buffers. Returns the number of evicted nodes.
+      def evict_flushed : Int32
+        evicted = [] of ChainNode
+        @mutex.synchronize do
+          kept = [] of ChainNode
+          @nodes.each do |node|
+            if node.flushed?
+              evicted << node
+            else
+              kept << node
+            end
+          end
+          @nodes = kept
+        end
+
+        evicted.each { |node| node.batch.release }
+        evicted.size
+      end
+
+      def max_ingested_seq : UInt64
+        @max_ingested_seq.get
+      end
+
+      def durable_watermark : UInt64
+        @durable_watermark.get
+      end
+
+      # Total logical rows across all unflushed hot batches.
+      def row_count : Int64
+        @mutex.synchronize do
+          total = 0_i64
+          @nodes.each do |node|
+            total += node.batch.row_count.to_i64 unless node.flushed?
+          end
+          total
+        end
+      end
+
+      # Number of unflushed hot batches currently in the chain.
+      def batch_count : Int32
+        @mutex.synchronize do
+          count = 0
+          @nodes.each do |node|
+            count += 1 unless node.flushed?
+          end
+          count
+        end
+      end
+
+      def scan(
+        projection : Array(Int32)?,
+        filters : Array(LogicalExpr),
+        fetch : Int64?,
+      ) : ExecutionPlan
+        BatchChainScanExec.new(self, projection, filters, fetch)
+      end
+
+      # Deterministically releases every `RecordBatch` held by the chain.
+      def release_all : Nil
+        to_release = @mutex.synchronize do
+          nodes = @nodes
+          @nodes = [] of ChainNode
+          nodes
+        end
+        to_release.each { |node| node.batch.release }
+      end
+    end
+
+    # Physical scan over a `BatchChain`'s unflushed hot batches.
+    # Snapshots and retains handles only when `#execute` is called (so `EXPLAIN`
+    # alone retains zero off-GC buffers) and deterministically releases any
+    # unyielded handles in `BatchChainStream#close`.
+    class BatchChainScanExec < ExecutionPlan
+      getter chain : BatchChain
+      getter full_schema : Columnar::Schema
+      getter schema : Columnar::Schema
+      getter projection : Array(Int32)?
+      getter filters : Array(LogicalExpr)
+      getter fetch : Int64?
+
+      def initialize(
+        @chain : BatchChain,
+        @projection : Array(Int32)? = nil,
+        @filters : Array(LogicalExpr) = [] of LogicalExpr,
+        @fetch : Int64? = nil,
+      )
+        @full_schema = @chain.schema
+        @schema = if proj = @projection
+                    @full_schema.project(proj)
+                  else
+                    @full_schema
+                  end
+      end
+
+      def boundedness : Boundedness
+        Boundedness::Bounded
+      end
+
+      def children : Array(ExecutionPlan)
+        [] of ExecutionPlan
+      end
+
+      def execute(partition : Int32, context : TaskContext) : RecordBatchStream
+        unless partition == 0
+          raise ArgumentError.new("BatchChainScanExec only has 1 partition, got #{partition}")
+        end
+        retained = @chain.snapshot_unflushed_batches
+        BatchChainStream.new(@schema, retained, @projection, @fetch, context.cancellation)
+      end
+
+      def describe(io : IO, indent : Int32 = 0) : Nil
+        parts = ["BatchChainScanExec: hot_batches=#{@chain.batch_count} hot_rows=#{@chain.row_count}"]
+        if proj = @projection
+          parts << "projection=[#{proj.map { |i| @full_schema[i].name }.join(", ")}]"
+        end
+        if f = @fetch
+          parts << "fetch=#{f}"
+        end
+        write_line(io, indent, parts.join(' '))
+      end
+
+      private class BatchChainStream < RecordBatchStream
+        getter schema : Columnar::Schema
+        @batches : Array(Columnar::RecordBatch)
+        @projection : Array(Int32)?
+        @fetch : Int64?
+        @cancellation : CancellationToken
+        @index = 0
+        @emitted = 0_i64
+        @watermark_sent = false
+        @closed = false
+
+        def initialize(@schema, @batches, @projection, @fetch, @cancellation)
+        end
+
+        def next_message : StreamMessage
+          if @closed || @cancellation.cancelled?
+            close
+            return EndOfStream.new
+          end
+
+          while @index < @batches.size
+            if (f = @fetch) && @emitted >= f
+              break
+            end
+
+            raw = @batches[@index]
+            @index += 1
+            if raw.empty?
+              raw.release
+              next
+            end
+
+            batch = if proj = @projection
+                      projected = raw.project(proj)
+                      raw.release
+                      projected
+                    else
+                      raw
+                    end
+
+            if f = @fetch
+              remaining = (f - @emitted).to_i32
+              if batch.row_count > remaining
+                sliced = batch.slice(0, remaining)
+                batch.release
+                batch = sliced
+              end
+            end
+
+            @emitted += batch.row_count
+            return batch
+          end
+
+          unless @watermark_sent
+            @watermark_sent = true
+            return Watermark::MAX
+          end
+
+          close
+          EndOfStream.new
+        end
+
+        def close : Nil
+          return if @closed
+          @closed = true
+          while @index < @batches.size
+            @batches[@index].release
+            @index += 1
+          end
+        end
+      end
+    end
+  end
+end

@@ -1,0 +1,20 @@
+name: querious-tiered-storage
+version: 0.1.0
+authors:
+  - Stephen Belanger
+description: |
+  Generalized hot/cold tiered columnar storage engine (BatchChain hot tier, ObjectStore WAL,
+  per-node prefixed cold Parquet + co-located Bloom/Trigram companion skip indexes,
+  QueryScope routing, write-then-evict flush, compaction, and retention) for Querious.
+crystal: '>= 1.22.0'
+license: MIT
+dependencies:
+  querious-parquet:
+    github: querious-cr/parquet
+    branch: main
+  querious-vortex:
+    github: querious-cr/vortex
+    branch: main
+  querious-search:
+    github: querious-cr/search
+    branch: main

@@ -1,0 +1,114 @@
+require "querious-parquet"
+
+module Querious
+  module Tiered
+    # Controls which storage tiers a query scans.
+    enum QueryScope : UInt8
+      All
+      HotOnly
+      ColdOnly
+    end
+
+    # Point-in-time snapshot of a `TieredTable`'s hot, cold, and WAL state.
+    struct StorageStats
+      getter hot_batches : Int32
+      getter hot_rows : Int64
+      getter cold_files : Int32
+      getter cold_bytes : Int64
+      getter wal_segments : Int32
+      getter durable_watermark : UInt64
+
+      def initialize(
+        @hot_batches : Int32 = 0,
+        @hot_rows : Int64 = 0_i64,
+        @cold_files : Int32 = 0,
+        @cold_bytes : Int64 = 0_i64,
+        @wal_segments : Int32 = 0,
+        @durable_watermark : UInt64 = 0_u64,
+      )
+      end
+    end
+
+    # Summary of work performed during a tiered storage maintenance pass.
+    struct MaintenanceStats
+      getter flushed_batches : Int32
+      getter flushed_rows : Int64
+      getter compacted_files : Int32
+      getter deleted_expired_files : Int32
+
+      def initialize(
+        @flushed_batches : Int32 = 0,
+        @flushed_rows : Int64 = 0_i64,
+        @compacted_files : Int32 = 0,
+        @deleted_expired_files : Int32 = 0,
+      )
+      end
+    end
+
+    # Cross-backend `ObjectStore` path listing helper supporting both
+    # hierarchical (`LocalObjectStore`) and flat prefix (`MemoryObjectStore`,
+    # `S3ObjectStore`) object stores uniformly.
+    module StorePaths
+      extend self
+
+      def join(*parts : String) : String
+        cleaned = [] of String
+        parts.each do |part|
+          s = part.strip('/')
+          cleaned << s unless s.empty?
+        end
+        cleaned.join('/')
+      end
+
+      # Returns full relative object keys under `prefix` in sorted order.
+      def list_recursive(store : IOStore::ObjectStore, prefix : String = "") : Array(String)
+        clean = prefix.lstrip('/')
+        if store.is_a?(IOStore::LocalObjectStore)
+          results = [] of String
+          walk_local(store, clean, results)
+          results.sort!
+          results
+        else
+          entries = store.list(clean)
+          entries.sort!
+          entries
+        end
+      end
+
+      private def walk_local(
+        store : IOStore::LocalObjectStore,
+        prefix : String,
+        out_paths : Array(String),
+      ) : Nil
+        trimmed = prefix.rstrip('/')
+        base_fs = store.resolve(trimmed)
+        if Dir.exists?(base_fs)
+          collect_dir(base_fs, trimmed, out_paths)
+        elsif !trimmed.empty?
+          parent_rel = File.dirname(trimmed)
+          parent_rel = "" if parent_rel == "."
+          parent_fs = store.resolve(parent_rel)
+          if Dir.exists?(parent_fs)
+            all = [] of String
+            collect_dir(parent_fs, parent_rel, all)
+            all.each do |p|
+              out_paths << p if p.starts_with?(prefix)
+            end
+          end
+        end
+      end
+
+      private def collect_dir(dir_fs : String, rel_prefix : String, out_paths : Array(String)) : Nil
+        Dir.children(dir_fs).each do |child|
+          child_fs = File.join(dir_fs, child)
+          child_rel = rel_prefix.empty? ? child : "#{rel_prefix}/#{child}"
+          if File.directory?(child_fs)
+            collect_dir(child_fs, child_rel, out_paths)
+          else
+            out_paths << child_rel
+          end
+        end
+      end
+    end
+  end
+end
