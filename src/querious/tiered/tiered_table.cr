@@ -5,6 +5,8 @@ require "./query_scope"
 require "./lru_cache"
 require "./manifest"
 require "./companion_index"
+require "./trace_index"
+require "./rollup"
 require "./object_wal"
 require "./batch_chain"
 
@@ -37,6 +39,9 @@ module Querious
       getter trigram_columns : Array(String)
       getter fts_columns : Array(String)
       getter hot_max_rows : Int64
+      getter hot_max_bytes : Int64
+      getter hot_max_age_ns : Int64?
+      getter? auto_flush : Bool
       getter retention_ns : Int64?
       getter parquet_options : IOFormat::Parquet::WriterOptions
       getter vortex_options : Vortex::WriterOptions
@@ -54,6 +59,10 @@ module Querious
       getter compaction_grace_period : Time::Span
       getter max_cache_entries : Int32
       getter fencing_token : UInt64?
+      getter sort_columns : Array(String)
+      getter trace_id_column : String?
+      getter manifest_cache_ttl : Time::Span
+      getter scan_prefetch : Int32
 
       def initialize(
         @table_name : String,
@@ -81,6 +90,13 @@ module Querious
         @compaction_grace_period : Time::Span = 60.seconds,
         @max_cache_entries : Int32 = 1024,
         @fencing_token : UInt64? = nil,
+        @hot_max_bytes : Int64 = 64_i64 * 1024 * 1024,
+        @hot_max_age_ns : Int64? = nil,
+        @auto_flush : Bool = false,
+        @sort_columns : Array(String) = [] of String,
+        @trace_id_column : String? = nil,
+        @manifest_cache_ttl : Time::Span = ManifestStore::DEFAULT_CACHE_TTL,
+        @scan_prefetch : Int32 = 2,
       )
         # Companion indexes (.cidx) are enabled by default for ALL layouts including Hive!
         @write_companion_index = write_companion_index.nil? ? true : write_companion_index
@@ -342,45 +358,190 @@ module Querious
       getter hot : BatchChain
       getter wal : ObjectWal?
       getter manifest_store : ManifestStore
+      getter trace_index : TraceIndexManager?
 
       @flush_mutex = Mutex.new
       @transition_mutex = Mutex.new
       @cache_mutex = Mutex.new
+      @tenant_hot_mutex = Mutex.new
+      @tenant_hot = {} of String => BatchChain
+      @tenant_flush_mutexes = {} of String => Mutex
+      @tenant_transition_mutexes = {} of String => Mutex
+      @tenant_auto_flushing = {} of String => Atomic(Bool)
+      @tenant_manifests_mutex = Mutex.new
+      @tenant_manifests = {} of String => ManifestStore
+      @bucket_compact_mutex = Mutex.new
+      @bucket_compact_locks = {} of {String, Int64} => Mutex
       @part_seq : Atomic(UInt64)
       @cold_files_cache : Array(String)? = nil
       @cold_files_cached_at : Time::Instant? = nil
       @cold_files_cache_ttl : Time::Span = 2.seconds
       @vortex_meta_cache : LruCache(String, Vortex::FileMetadata)
+      @parquet_meta_cache : LruCache(String, IOFormat::Parquet::FileMetaData)
       @vortex_time_range_cache : LruCache(String, {Int64, Int64}?)
       @cidx_cache : LruCache(String, CompanionIndex?)
       @fts_cache : LruCache(String, Search::InvertedIndexSegment?)
+      @cidx_reads_count = Atomic(Int64).new(0_i64)
+      @auto_flush_pool : Columnar::MemoryPool?
 
       def initialize(
         @schema : Columnar::Schema,
         @store : IOStore::ObjectStore,
         @config : TieredConfig,
         @wal : ObjectWal? = nil,
+        @auto_flush_pool : Columnar::MemoryPool? = nil,
       )
         @hot = BatchChain.new(@schema)
+        @tenant_hot[@config.tenant_id] = @hot
+        @tenant_flush_mutexes[@config.tenant_id] = @flush_mutex
+        @tenant_transition_mutexes[@config.tenant_id] = @transition_mutex
         @vortex_meta_cache = LruCache(String, Vortex::FileMetadata).new(@config.max_cache_entries)
+        @parquet_meta_cache = LruCache(String, IOFormat::Parquet::FileMetaData).new(@config.max_cache_entries)
         @vortex_time_range_cache = LruCache(String, {Int64, Int64}?).new(@config.max_cache_entries)
         @cidx_cache = LruCache(String, CompanionIndex?).new(@config.max_cache_entries)
         @fts_cache = LruCache(String, Search::InvertedIndexSegment?).new(@config.max_cache_entries)
-        @manifest_store = ManifestStore.new(@store, manifest_dir)
+        @manifest_store = ManifestStore.new(@store, manifest_dir, cache_ttl: @config.manifest_cache_ttl)
+        if @config.trace_id_column
+          @trace_index = TraceIndexManager.new(@store, table_root_dir, max_cache_entries: Math.max(64, @config.max_cache_entries // 4))
+        end
         @part_seq = Atomic(UInt64).new(discover_max_part_seq)
       end
 
-      def manifest_dir : String
+      def cidx_reads_count : Int64
+        @cidx_reads_count.get
+      end
+
+      def reset_cidx_reads_count : Nil
+        @cidx_reads_count.set(0_i64)
+      end
+
+      def table_root_dir : String
         if @config.cold_layout.hive_partitioned?
-          StorePaths.join(hive_cold_dir, "_manifest")
+          hive_cold_dir
         else
-          StorePaths.join(@config.cold_root, @config.table_name, "_manifest")
+          StorePaths.join(@config.cold_root, @config.table_name)
         end
       end
 
-      def latest_manifest : TableManifest?
+      def manifest_dir : String
+        StorePaths.join(table_root_dir, "_manifest")
+      end
+
+      def manifest_dir_for(tenant_id : String) : String
+        if @config.multi_tenant?
+          StorePaths.join(manifest_dir, "tenants", tenant_id)
+        else
+          manifest_dir
+        end
+      end
+
+      def manifest_store_for(tenant_id : String? = nil) : ManifestStore
+        return @manifest_store unless @config.multi_tenant?
+        tid = tenant_id || @config.tenant_id
+        @tenant_manifests_mutex.synchronize do
+          @tenant_manifests[tid] ||= ManifestStore.new(@store, manifest_dir_for(tid), cache_ttl: @config.manifest_cache_ttl)
+        end
+      end
+
+      def latest_manifest(tenant_id : String? = nil, bypass_cache : Bool = false) : TableManifest?
         return nil unless @config.use_manifest?
-        @manifest_store.load_latest
+        manifest_store_for(tenant_id).load_latest(bypass_cache: bypass_cache)
+      end
+
+      protected def latest_manifest_snapshot_id(tenant_id : String? = nil) : UInt64?
+        latest_manifest(tenant_id).try(&.snapshot_id)
+      end
+
+      # Returns the isolated hot `BatchChain` for `tenant_id`.
+      def hot_chain_for(tenant_id : String) : BatchChain
+        @tenant_hot_mutex.synchronize do
+          @tenant_hot[tenant_id] ||= BatchChain.new(@schema)
+        end
+      end
+
+      # Returns all tenant IDs currently holding unflushed hot data.
+      def hot_tenant_ids : Array(String)
+        @tenant_hot_mutex.synchronize do
+          ids = [] of String
+          @tenant_hot.each do |tid, chain|
+            ids << tid if chain.batch_count > 0
+          end
+          ids.sort!
+          ids
+        end
+      end
+
+      # Total hot row count for `tenant_id`, or across all tenants when `tenant_id` is nil.
+      def hot_row_count(tenant_id : String? = nil) : Int64
+        if tid = tenant_id
+          chain = @tenant_hot_mutex.synchronize { @tenant_hot[tid]? }
+          return chain ? chain.row_count : 0_i64
+        end
+        chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
+        chains.sum(&.row_count)
+      end
+
+      # Total hot batch count for `tenant_id`, or across all tenants when `tenant_id` is nil.
+      def hot_batch_count(tenant_id : String? = nil) : Int32
+        if tid = tenant_id
+          chain = @tenant_hot_mutex.synchronize { @tenant_hot[tid]? }
+          return chain ? chain.batch_count : 0
+        end
+        chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
+        chains.sum(&.batch_count)
+      end
+
+      # Discovers all tenant IDs known locally or persisted under `_manifest/tenants/`.
+      def discover_all_tenant_ids : Array(String)
+        return [@config.tenant_id] unless @config.multi_tenant?
+        tenants = Set(String).new
+        @tenant_hot_mutex.synchronize do
+          @tenant_hot.each_key { |k| tenants << k }
+        end
+        @tenant_manifests_mutex.synchronize do
+          @tenant_manifests.each_key { |k| tenants << k }
+        end
+        prefix = StorePaths.join(manifest_dir, "tenants") + "/"
+        StorePaths.list_recursive(@store, prefix).each do |p|
+          rel = p.starts_with?(prefix) ? p[prefix.size..] : p
+          if slash = rel.index('/')
+            tid = rel[0...slash]
+            tenants << tid unless tid.empty?
+          end
+        end
+        tenants.to_a.sort!
+      end
+
+      private def flush_mutex_for(tenant_id : String) : Mutex
+        @tenant_hot_mutex.synchronize do
+          @tenant_flush_mutexes[tenant_id] ||= Mutex.new
+        end
+      end
+
+      private def transition_mutex_for(tenant_id : String) : Mutex
+        @tenant_hot_mutex.synchronize do
+          @tenant_transition_mutexes[tenant_id] ||= Mutex.new
+        end
+      end
+
+      private def auto_flush_flag_for(tenant_id : String) : Atomic(Bool)
+        @tenant_hot_mutex.synchronize do
+          @tenant_auto_flushing[tenant_id] ||= Atomic(Bool).new(false)
+        end
+      end
+
+      private def bucket_compact_mutex_for(tenant_id : String, bucket_id : Int64) : Mutex
+        @bucket_compact_mutex.synchronize do
+          @bucket_compact_locks[{tenant_id, bucket_id}] ||= Mutex.new
+        end
+      end
+
+      private def extract_tenant_from_path(path : String) : String?
+        if m = path.match(/(?:^|\/)tenants\/([^\/]+)\//)
+          m[1]
+        else
+          nil
+        end
       end
 
       def invalidate_cold_cache : Nil
@@ -396,15 +557,16 @@ module Querious
 
       # Exposes CBO `TableStatistics` directly from `TableManifest` aggregates
       # (plus hot-tier row count) without reading any cold data files.
-      def statistics : TableStatistics?
-        if snap = latest_manifest
+      def statistics(tenant_id : String? = nil) : TableStatistics?
+        eff_tid = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
+        hot_r = hot_row_count(eff_tid)
+        if snap = latest_manifest(eff_tid)
           return snap.to_table_statistics(
             @schema,
-            hot_rows: @hot.row_count,
-            tenant_id: @config.multi_tenant? ? @config.tenant_id : nil,
+            hot_rows: hot_r,
+            tenant_id: eff_tid,
           )
         end
-        hot_r = @hot.row_count
         hot_r > 0_i64 ? TableStatistics.new(row_count: hot_r) : nil
       end
 
@@ -450,38 +612,204 @@ module Querious
         end
       end
 
-      # Appends a batch to the hot `BatchChain` (retaining an owned copy).
-      def append(batch : Columnar::RecordBatch, wal_seq : UInt64 = 0_u64) : ChainNode
-        @hot.append(batch, wal_seq)
+      # Appends a batch to the tenant-isolated hot `BatchChain` (retaining an owned copy).
+      # When `tenant_id` is omitted and `multi_tenant` is enabled, automatically routes
+      # rows by a `"tenant_id"` Utf8View column if present in the schema; otherwise
+      # defaults to `@config.tenant_id` (`"default"`).
+      #
+      # If `config.auto_flush?` is true and the tenant's hot chain crosses
+      # `hot_max_rows`, `hot_max_bytes`, or `hot_max_age_ns`, triggers a non-blocking
+      # background flush for that tenant.
+      def append(
+        batch : Columnar::RecordBatch,
+        wal_seq : UInt64 = 0_u64,
+        tenant_id : String? = nil,
+        ingested_at_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+      ) : ChainNode
+        if tid = tenant_id
+          node = hot_chain_for(tid).append(batch, wal_seq, ingested_at_ns, explicit_tenant: true)
+          maybe_trigger_auto_flush(tid, ingested_at_ns)
+          return node
+        end
+
+        if @config.multi_tenant? && batch.row_count > 0
+          if tid_col_idx = @schema.index_of?("tenant_id")
+            col = batch[tid_col_idx]
+            if col.is_a?(Columnar::Utf8ViewArray)
+              return append_split_by_tenant_column(batch, col, wal_seq, ingested_at_ns)
+            end
+          end
+        end
+
+        node = @hot.append(batch, wal_seq, ingested_at_ns, explicit_tenant: false)
+        maybe_trigger_auto_flush(@config.tenant_id, ingested_at_ns)
+        node
       end
 
-      def needs_flush? : Bool
-        @hot.row_count >= @config.hot_max_rows
+      private def append_split_by_tenant_column(
+        batch : Columnar::RecordBatch,
+        col : Columnar::Utf8ViewArray,
+        wal_seq : UInt64,
+        ingested_at_ns : Int64,
+      ) : ChainNode
+        rc = batch.row_count
+        orig_sel = batch.selection
+        first_phys = orig_sel ? orig_sel[0].to_i32 : 0
+        first_tid = col.null?(first_phys) ? @config.tenant_id : String.new(col.raw_bytes(first_phys))
+
+        # Fast path: all rows belong to the same tenant -> zero-copy append!
+        single_tenant = true
+        (1...rc).each do |i|
+          phys = orig_sel ? orig_sel[i].to_i32 : i
+          t = col.null?(phys) ? @config.tenant_id : String.new(col.raw_bytes(phys))
+          if t != first_tid
+            single_tenant = false
+            break
+          end
+        end
+
+        if single_tenant
+          node = hot_chain_for(first_tid).append(batch, wal_seq, ingested_at_ns, explicit_tenant: true)
+          maybe_trigger_auto_flush(first_tid, ingested_at_ns)
+          return node
+        end
+
+        # Multi-tenant batch: group row indices per tenant via SelectionVector
+        groups = {} of String => Array(UInt32)
+        rc.times do |i|
+          phys = orig_sel ? orig_sel[i].to_i32 : i
+          t = col.null?(phys) ? @config.tenant_id : String.new(col.raw_bytes(phys))
+          (groups[t] ||= [] of UInt32) << phys.to_u32
+        end
+
+        pool = @auto_flush_pool || Columnar::MemoryPool.default
+        last_node : ChainNode? = nil
+        groups.each do |tid, indices|
+          sel = Columnar::SelectionVector.from_indices(indices, pool: pool)
+          cols = Array(Columnar::ColumnArray).new(batch.column_count) { |ci| batch[ci].retain }
+          sub = Columnar::RecordBatch.new(batch.schema, cols, batch.physical_row_count, sel)
+          begin
+            last_node = hot_chain_for(tid).append(sub, wal_seq, ingested_at_ns, explicit_tenant: true)
+            maybe_trigger_auto_flush(tid, ingested_at_ns)
+          ensure
+            sub.release
+          end
+        end
+        last_node.not_nil!
+      end
+
+      # Returns `true` if `tenant_id`'s hot chain (or any tenant's hot chain when
+      # `tenant_id` is nil) exceeds `hot_max_rows`, `hot_max_bytes`, or `hot_max_age_ns`.
+      def needs_flush?(
+        tenant_id : String? = nil,
+        now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+      ) : Bool
+        if tid = tenant_id
+          chain = @tenant_hot_mutex.synchronize { @tenant_hot[tid]? }
+          return false unless chain
+          return chain_needs_flush?(chain, now_ns)
+        end
+
+        chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
+        chains.any? { |c| chain_needs_flush?(c, now_ns) }
+      end
+
+      private def chain_needs_flush?(chain : BatchChain, now_ns : Int64) : Bool
+        return false if chain.batch_count == 0
+        return true if chain.row_count >= @config.hot_max_rows
+        return true if @config.hot_max_bytes > 0_i64 && chain.estimated_bytes >= @config.hot_max_bytes
+        if (max_age = @config.hot_max_age_ns) && (oldest = chain.oldest_unflushed_ns)
+          return true if (now_ns - oldest) >= max_age
+        end
+        false
+      end
+
+      private def maybe_trigger_auto_flush(tenant_id : String, now_ns : Int64) : Nil
+        return unless @config.auto_flush?
+        return unless needs_flush?(tenant_id, now_ns)
+        flag = auto_flush_flag_for(tenant_id)
+        return if flag.swap(true)
+
+        pool = @auto_flush_pool || Columnar::MemoryPool.default
+        spawn do
+          begin
+            flush_to_cold(pool, tenant_id: tenant_id)
+          rescue
+            # Swallow background flush errors so caller append never crashes;
+            # subsequent maintenance/flush ticks will retry cleanly.
+          ensure
+            flag.set(false)
+          end
+        end
       end
 
       # Returns the highest durable WAL watermark for this node across both
       # the transactional `TableManifest` and `ObjectWal` (preventing duplicate
       # replay after a crash between cold flush and WAL watermark persistence).
-      def durable_wal_watermark : UInt64
-        manifest_wm = latest_manifest.try(&.max_wal_watermark(@config.node_id)) || 0_u64
+      def durable_wal_watermark(tenant_id : String? = nil) : UInt64
+        manifest_wm = latest_manifest(tenant_id).try(&.max_wal_watermark(@config.node_id)) || 0_u64
         wal_wm = @wal.try(&.load_watermark) || 0_u64
-        Math.max(Math.max(@hot.durable_watermark, wal_wm), manifest_wm)
+        hot_wm = @tenant_hot_mutex.synchronize do
+          best = 0_u64
+          @tenant_hot.each_value do |c|
+            w = c.durable_watermark
+            best = w if w > best
+          end
+          best
+        end
+        Math.max(Math.max(hot_wm, wal_wm), manifest_wm)
       end
 
-      # Non-blocking write-then-evict flush of all currently unflushed hot batches
-      # into an immutable cold Parquet/Vortex file + `.cidx` + optional persisted
-      # `.fts` `InvertedIndexSegment`, committed atomically via `TableManifest` CAS
-      # alongside the node's durable WAL watermark.
+      # Non-blocking write-then-evict flush of unflushed hot batches into immutable
+      # cold Parquet/Vortex file(s) + `.cidx` + optional `.fts` + optional `.tidx`,
+      # committed atomically via `TableManifest` CAS alongside the node's durable WAL
+      # watermark.
       #
-      # All encoding, object-store uploads, and manifest CAS commits happen OUTSIDE
-      # `@transition_mutex`, acquiring `@transition_mutex` ONLY for the fast atomic swap.
+      # When `tenant_id` is `nil`, flushes EACH tenant's hot chain into its own
+      # tenant-tagged cold file and tenant manifest so multi-tenant data never leaks
+      # across tenants or into `"default"`.
       def flush_to_cold(
         pool : Columnar::MemoryPool,
-        tenant_id : String = @config.tenant_id,
+        tenant_id : String? = nil,
         fencing_token : UInt64? = @config.fencing_token,
       ) : Int64
-        @flush_mutex.synchronize do
-          nodes = @hot.unflushed_nodes
+        if tid = tenant_id
+          return flush_single_tenant_to_cold(pool, tid, fencing_token)
+        end
+
+        tids = hot_tenant_ids
+        return 0_i64 if tids.empty?
+        total_rows = 0_i64
+        tids.each do |tid|
+          total_rows += flush_single_tenant_to_cold(pool, tid, fencing_token)
+        end
+        total_rows
+      end
+
+      private def flush_single_tenant_to_cold(
+        pool : Columnar::MemoryPool,
+        tenant_id : String,
+        fencing_token : UInt64?,
+      ) : Int64
+        f_mutex = flush_mutex_for(tenant_id)
+        t_mutex = transition_mutex_for(tenant_id)
+
+        f_mutex.synchronize do
+          chain = hot_chain_for(tenant_id)
+          nodes = chain.unflushed_nodes
+
+          # Legacy compatibility: if caller called `append(batch)` without tenant_id
+          # (untagged legacy nodes in `@hot`) and then `flush_to_cold(pool, tenant_id: other)`,
+          # flush those untagged legacy nodes into `tenant_id`.
+          if nodes.empty? && tenant_id != @config.tenant_id
+            default_nodes = @hot.unflushed_nodes
+            if !default_nodes.empty? && default_nodes.all? { |n| !n.explicit_tenant? }
+              chain = @hot
+              nodes = default_nodes
+              t_mutex = @transition_mutex
+            end
+          end
+
           return 0_i64 if nodes.empty?
 
           max_wal_seq = 0_u64
@@ -494,8 +822,8 @@ module Querious
           begin
             non_empty = batches.reject(&.empty?)
             if non_empty.empty?
-              @transition_mutex.synchronize { @hot.mark_flushed(nodes) }
-              @hot.evict_flushed
+              t_mutex.synchronize { chain.mark_flushed(nodes) }
+              chain.evict_flushed
               return 0_i64
             end
 
@@ -506,12 +834,18 @@ module Querious
               ts_ns = min_t || extract_batch_timestamp_ns(dense)
               cold_path, cidx_path, fts_path = next_part_paths(ts_ns, tenant_id: tenant_id)
 
-              # Upload immutable artifacts OUTSIDE @transition_mutex!
+              # Upload immutable artifacts OUTSIDE transition mutex!
               @store.put(cidx_path, cidx_bytes) if cidx_bytes
               @store.put(fts_path, fts_bytes) if fts_bytes
               @store.put(cold_path, cold_bytes)
 
-              # Commit cold file + node WAL watermark atomically in TableManifest (OUTSIDE @transition_mutex)
+              # Update time-partitioned TraceLookupIndex if configured
+              if (ti = @trace_index) && (tcol = @config.trace_id_column)
+                day_bkt = TraceIndexManager.day_bucket_for(min_t || ts_ns)
+                ti.index_file(tenant_id, day_bkt, cold_path, dense, tcol)
+              end
+
+              # Commit cold file + node WAL watermark atomically in per-tenant TableManifest
               if @config.use_manifest?
                 entry = ManifestFileEntry.new(
                   path: cold_path,
@@ -527,7 +861,7 @@ module Querious
                   column_stats: col_stats,
                 )
                 begin
-                  @manifest_store.commit(fencing_token: fencing_token) do |snap|
+                  manifest_store_for(tenant_id).commit(fencing_token: fencing_token) do |snap|
                     snap.files << entry
                     if max_wal_seq > 0_u64
                       prev_wm = snap.wal_watermarks[@config.node_id]? || 0_u64
@@ -545,13 +879,13 @@ module Querious
                 end
               end
 
-              # Fast in-memory atomic swap ONLY under @transition_mutex!
-              @transition_mutex.synchronize do
-                @hot.mark_flushed(nodes)
+              # Fast in-memory atomic swap ONLY under tenant's transition mutex!
+              t_mutex.synchronize do
+                chain.mark_flushed(nodes)
               end
               invalidate_cold_cache
 
-              @hot.evict_flushed
+              chain.evict_flushed
 
               # Persist coordinated WAL watermark after manifest commit
               if max_wal_seq > 0_u64
@@ -575,15 +909,31 @@ module Querious
       # Uses O(1) `TableManifest` lookup when a manifest exists (zero `ListObjectsV2`
       # calls!), falling back cleanly to legacy prefix discovery when no manifest exists.
       def discover_cold_files(tenant_id : String? = nil, all_tenants : Bool = false) : Array(String)
-        if snap = latest_manifest
-          eff_tenant = tenant_id || ((@config.multi_tenant? && !all_tenants) ? @config.tenant_id : nil)
-          paths = [] of String
-          snap.files.each do |entry|
-            next if eff_tenant && entry.tenant_id != eff_tenant
-            paths << entry.path
+        if @config.use_manifest?
+          if @config.multi_tenant? && all_tenants && tenant_id.nil?
+            paths = [] of String
+            discover_all_tenant_ids.each do |tid|
+              if snap = latest_manifest(tid)
+                snap.files.each { |e| paths << e.path }
+              end
+            end
+            unless paths.empty?
+              paths.sort!
+              return paths
+            end
+          elsif snap = latest_manifest(tenant_id)
+            eff_tenant = tenant_id || ((@config.multi_tenant? && !all_tenants) ? @config.tenant_id : nil)
+            paths = [] of String
+            snap.files.each do |entry|
+              next if eff_tenant && entry.tenant_id != eff_tenant
+              paths << entry.path
+            end
+            paths.sort!
+            return paths
+          elsif @config.multi_tenant?
+            # Tenant manifest does not exist yet (e.g. after delete_tenant or brand-new tenant)
+            return [] of String
           end
-          paths.sort!
-          return paths
         end
 
         discover_cold_files_legacy
@@ -648,7 +998,7 @@ module Querious
 
       # Discovers cold files owned by THIS node (`config.node_id`).
       def discover_node_cold_files(tenant_id : String? = nil) : Array(String)
-        if snap = latest_manifest
+        if snap = latest_manifest(tenant_id)
           eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
           paths = [] of String
           snap.files.each do |entry|
@@ -683,24 +1033,28 @@ module Querious
       end
 
       # Loads the co-located `.cidx` `CompanionIndex` for `cold_path`, or `nil` if absent.
-      # Backed by a bounded thread-safe LRU cache.
+      # Backed by a bounded thread-safe LRU cache and single-RPC `get_if_exists`.
       def load_companion_index(cold_path : String) : CompanionIndex?
         found, cached = @cidx_cache.fetch_if_present(cold_path)
         return cached if found
 
+        @cidx_reads_count.add(1_i64)
         cidx_path = TieredTable.cidx_path_for(cold_path)
-        cidx = @store.exists?(cidx_path) ? CompanionIndex.from_bytes(@store.get(cidx_path)) : nil
+        raw = @store.get_if_exists(cidx_path)
+        cidx = raw ? CompanionIndex.from_bytes(raw) : nil
         @cidx_cache.put(cold_path, cidx)
       end
 
       # Loads the co-located `.fts` persisted `Search::InvertedIndexSegment` for
-      # `cold_path`, or `nil` if absent. Backed by a bounded thread-safe LRU cache.
+      # `cold_path`, or `nil` if absent. Backed by a bounded thread-safe LRU cache
+      # and single-RPC `get_if_exists`.
       def load_fts_segment(cold_path : String) : Search::InvertedIndexSegment?
         found, cached = @fts_cache.fetch_if_present(cold_path)
         return cached if found
 
         fts_path = TieredTable.fts_path_for(cold_path)
-        seg = @store.exists?(fts_path) ? Search::InvertedIndexSegment.from_bytes(@store.get(fts_path)) : nil
+        raw = @store.get_if_exists(fts_path)
+        seg = raw ? Search::InvertedIndexSegment.from_bytes(raw) : nil
         @fts_cache.put(cold_path, seg)
       end
 
@@ -712,8 +1066,20 @@ module Querious
         @vortex_meta_cache.put(cold_path, meta)
       end
 
+      protected def cached_parquet_metadata(store : IOStore::ObjectStore, cold_path : String) : IOFormat::Parquet::FileMetaData
+        found, cached = @parquet_meta_cache.fetch_if_present(cold_path)
+        return cached.not_nil! if found && cached
+
+        meta = IOFormat::Parquet::Reader.read_metadata(store, cold_path)
+        @parquet_meta_cache.put(cold_path, meta)
+      end
+
       def vortex_meta_cache_size : Int32
         @vortex_meta_cache.size
+      end
+
+      def parquet_meta_cache_size : Int32
+        @parquet_meta_cache.size
       end
 
       def cidx_cache_size : Int32
@@ -724,12 +1090,13 @@ module Querious
         @fts_cache.size
       end
 
-      # Time-bucketed streaming compaction with optional fencing token validation
-      # and grace-period retention of superseded files.
+      # Time-bucketed streaming compaction with optional fencing token validation,
+      # 75% target-size eligibility threshold (eliminating infinite compaction loops),
+      # optional `bucket_filter` for consistent-hash compactor sharding, and
+      # grace-period retention of superseded files.
       #
-      # Groups candidate files by `(tenant_id, time_bucket)` and streams batches up
-      # to `target_file_bytes` (default 64 MiB), physically purging tombstoned rows
-      # and rebuilding `.cidx` + `.fts` sidecars.
+      # Runs WITHOUT holding a global flush lock so hot flushes and disjoint-bucket
+      # compactions proceed concurrently.
       def compact_cold(
         pool : Columnar::MemoryPool,
         min_files : Int32 = 2,
@@ -740,59 +1107,126 @@ module Querious
         fencing_token : UInt64? = @config.fencing_token,
         tenant_id : String? = nil,
         now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+        bucket_filter : Proc(String, Int64, Bool)? = nil,
       ) : Int32
-        @flush_mutex.synchronize do
-          # Sweep any previously expired grace-period deletes first
-          gc_pending_deletes_unlocked(now_ns, fencing_token) if @config.use_manifest?
+        # Sweep any previously expired grace-period deletes first
+        gc_pending_deletes_internal(now_ns, fencing_token, tenant_id) if @config.use_manifest?
 
-          snap = latest_manifest
-          entries : Array(ManifestFileEntry) = if snap
-            snap.files.select do |e|
-              (all_nodes || e.node_id == @config.node_id) &&
-                (tenant_id.nil? || e.tenant_id == tenant_id)
-            end
-          else
-            raw_files = all_nodes ? discover_cold_files_legacy : discover_node_cold_files(tenant_id)
-            raw_files.map do |p|
-              cidx = load_companion_index(p)
-              ManifestFileEntry.new(
-                path: p,
-                tenant_id: tenant_id || @config.tenant_id,
-                node_id: @config.node_id,
-                format: p.ends_with?(VTX_SUFFIX) ? "vortex" : "parquet",
-                min_time_ns: cidx.try(&.min_time_ns) || infer_max_time_ns_from_path(p),
-                max_time_ns: cidx.try(&.max_time_ns) || infer_max_time_ns_from_path(p),
-              )
-            end
+        if @config.use_manifest? && @config.multi_tenant? && tenant_id.nil?
+          total = 0
+          discover_all_tenant_ids.each do |tid|
+            total += compact_single_manifest(
+              pool,
+              min_files: min_files,
+              all_nodes: all_nodes,
+              bucket_ns: bucket_ns,
+              target_file_bytes: target_file_bytes,
+              grace_period: grace_period,
+              fencing_token: fencing_token,
+              tenant_id: tid,
+              now_ns: now_ns,
+              bucket_filter: bucket_filter,
+            )
           end
+          return total
+        end
 
-          return 0 if entries.size < min_files
+        compact_single_manifest(
+          pool,
+          min_files: min_files,
+          all_nodes: all_nodes,
+          bucket_ns: bucket_ns,
+          target_file_bytes: target_file_bytes,
+          grace_period: grace_period,
+          fencing_token: fencing_token,
+          tenant_id: tenant_id,
+          now_ns: now_ns,
+          bucket_filter: bucket_filter,
+        )
+      end
 
-          # Group files into `(tenant_id, time_bucket)` partitions
-          eff_bucket_ns = bucket_ns > 0_i64 ? bucket_ns : Int64::MAX
-          buckets = {} of {String, Int64} => Array(ManifestFileEntry)
-          entries.each do |e|
-            t = e.min_time_ns || e.max_time_ns || infer_max_time_ns_from_path(e.path) || 0_i64
-            bid = eff_bucket_ns == Int64::MAX ? 0_i64 : (t // eff_bucket_ns)
-            key = {e.tenant_id, bid}
-            (buckets[key] ||= [] of ManifestFileEntry) << e
+      private def compact_single_manifest(
+        pool : Columnar::MemoryPool,
+        min_files : Int32,
+        all_nodes : Bool,
+        bucket_ns : Int64,
+        target_file_bytes : Int64,
+        grace_period : Time::Span,
+        fencing_token : UInt64?,
+        tenant_id : String?,
+        now_ns : Int64,
+        bucket_filter : Proc(String, Int64, Bool)?,
+      ) : Int32
+        snap = latest_manifest(tenant_id, bypass_cache: true)
+        size_threshold = (target_file_bytes * 3_i64) // 4_i64
+
+        entries : Array(ManifestFileEntry) = if snap
+          snap.files.select do |e|
+            next false unless (all_nodes || e.node_id == @config.node_id)
+            next false unless (tenant_id.nil? || e.tenant_id == tenant_id)
+            # CRITICAL FIX #3: Only compact small files (< 75% target size) or files with tombstones!
+            e.has_deletions? || e.size_bytes < size_threshold
           end
+        else
+          raw_files = all_nodes ? discover_cold_files_legacy : discover_node_cold_files(tenant_id)
+          raw_files.compact_map do |p|
+            fsize = begin
+              @store.head_size(p)
+            rescue
+              0_i64
+            end
+            next nil if fsize >= size_threshold
+            cidx = load_companion_index(p)
+            ManifestFileEntry.new(
+              path: p,
+              tenant_id: tenant_id || @config.tenant_id,
+              node_id: @config.node_id,
+              format: p.ends_with?(VTX_SUFFIX) ? "vortex" : "parquet",
+              min_time_ns: cidx.try(&.min_time_ns) || infer_max_time_ns_from_path(p),
+              max_time_ns: cidx.try(&.max_time_ns) || infer_max_time_ns_from_path(p),
+              size_bytes: fsize,
+            )
+          end
+        end
 
-          total_compacted = 0
-          ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool))
+        return 0 if entries.empty?
 
-          buckets.each do |(b_tenant, _bid), bucket_entries|
-            next if bucket_entries.size < min_files
+        # Group eligible files into `(tenant_id, time_bucket)` partitions
+        eff_bucket_ns = bucket_ns > 0_i64 ? bucket_ns : Int64::MAX
+        buckets = {} of {String, Int64} => Array(ManifestFileEntry)
+        entries.each do |e|
+          t = e.min_time_ns || e.max_time_ns || infer_max_time_ns_from_path(e.path) || 0_i64
+          bid = eff_bucket_ns == Int64::MAX ? 0_i64 : (t // eff_bucket_ns)
+          key = {e.tenant_id, bid}
+          (buckets[key] ||= [] of ManifestFileEntry) << e
+        end
 
+        total_compacted = 0
+        ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool))
+
+        buckets.each do |(b_tenant, bid), bucket_entries|
+          if bf = bucket_filter
+            next unless bf.call(b_tenant, bid)
+          end
+          has_tombstones = bucket_entries.any?(&.has_deletions?)
+          next if bucket_entries.size < min_files && !has_tombstones
+
+          b_mutex = bucket_compact_mutex_for(b_tenant, bid)
+          b_mutex.synchronize do
             new_entries = [] of ManifestFileEntry
             uploaded_paths = [] of String
             acc_batches = [] of Columnar::RecordBatch
             acc_est_bytes = 0_i64
+            old_path_set = bucket_entries.map(&.path).to_set
 
             begin
               bucket_entries.each do |src_entry|
-                next unless @store.exists?(src_entry.path)
-                stream = open_cold_entry_stream(@store, src_entry, @schema, @schema, nil, [] of LogicalExpr, nil, ctx)
+                stream = begin
+                  open_cold_entry_stream(@store, src_entry, @schema, @schema, nil, [] of LogicalExpr, nil, ctx)
+                rescue IOStore::NotFoundError | File::NotFoundError
+                  next
+                end
+
                 stream.each_batch do |b|
                   if b.empty?
                     b.release
@@ -804,7 +1238,7 @@ module Querious
 
                 # Stream out a compacted segment once target_file_bytes is reached
                 if acc_est_bytes >= target_file_bytes && !acc_batches.empty?
-                  out_entry = write_compacted_chunk(acc_batches, b_tenant, pool, uploaded_paths)
+                  out_entry = write_compacted_chunk(acc_batches, b_tenant, pool, uploaded_paths, old_paths: old_path_set)
                   new_entries << out_entry if out_entry
                   acc_batches.each(&.release)
                   acc_batches.clear
@@ -813,18 +1247,17 @@ module Querious
               end
 
               unless acc_batches.empty?
-                out_entry = write_compacted_chunk(acc_batches, b_tenant, pool, uploaded_paths)
+                out_entry = write_compacted_chunk(acc_batches, b_tenant, pool, uploaded_paths, old_paths: old_path_set)
                 new_entries << out_entry if out_entry
                 acc_batches.each(&.release)
                 acc_batches.clear
               end
 
               superseded_paths = bucket_entries.flat_map(&.all_object_paths)
-              old_path_set = bucket_entries.map(&.path).to_set
 
               if @config.use_manifest? && snap
                 begin
-                  @manifest_store.commit(fencing_token: fencing_token) do |cur|
+                  manifest_store_for(b_tenant).commit(fencing_token: fencing_token) do |cur|
                     cur.files.reject! { |f| old_path_set.includes?(f.path) }
                     cur.files.concat(new_entries)
                     if grace_period > Time::Span.zero
@@ -846,7 +1279,7 @@ module Querious
                   evict_cold_caches(bucket_entries.map(&.path))
                 end
               else
-                @transition_mutex.synchronize do
+                transition_mutex_for(b_tenant).synchronize do
                   if grace_period <= Time::Span.zero
                     delete_paths_and_evict_caches(superseded_paths, bucket_entries.map(&.path))
                   end
@@ -859,9 +1292,9 @@ module Querious
               acc_batches.each(&.release)
             end
           end
-
-          total_compacted
         end
+
+        total_compacted
       end
 
       # Physically deletes any superseded files whose compaction grace period has
@@ -869,14 +1302,32 @@ module Querious
       def gc_pending_deletes(
         now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
         fencing_token : UInt64? = @config.fencing_token,
+        tenant_id : String? = nil,
       ) : Int32
-        @flush_mutex.synchronize do
-          gc_pending_deletes_unlocked(now_ns, fencing_token)
-        end
+        gc_pending_deletes_internal(now_ns, fencing_token, tenant_id)
       end
 
-      private def gc_pending_deletes_unlocked(now_ns : Int64, fencing_token : UInt64?) : Int32
-        snap = latest_manifest
+      private def gc_pending_deletes_internal(
+        now_ns : Int64,
+        fencing_token : UInt64?,
+        tenant_id : String? = nil,
+      ) : Int32
+        if @config.multi_tenant? && tenant_id.nil?
+          total = 0
+          discover_all_tenant_ids.each do |tid|
+            total += gc_pending_deletes_for_manifest(now_ns, fencing_token, tid)
+          end
+          return total
+        end
+        gc_pending_deletes_for_manifest(now_ns, fencing_token, tenant_id)
+      end
+
+      private def gc_pending_deletes_for_manifest(
+        now_ns : Int64,
+        fencing_token : UInt64?,
+        tenant_id : String?,
+      ) : Int32
+        snap = latest_manifest(tenant_id, bypass_cache: true)
         return 0 unless snap && !snap.pending_deletes.empty?
 
         to_delete = [] of String
@@ -887,7 +1338,7 @@ module Querious
         end
         return 0 if to_delete.empty?
 
-        @manifest_store.commit(fencing_token: fencing_token) do |cur|
+        manifest_store_for(tenant_id).commit(fencing_token: fencing_token) do |cur|
           cur.pending_deletes.reject! { |pd| pd.delete_after_ns <= now_ns }
           cur
         end
@@ -904,12 +1355,14 @@ module Querious
         file_path : String,
         row_ids : Array(Int64),
         fencing_token : UInt64? = @config.fencing_token,
+        tenant_id : String? = nil,
       ) : Int32
         return 0 if row_ids.empty?
         raise Error.new("delete_rows requires TableManifest (use_manifest: true)") unless @config.use_manifest?
 
+        eff_tid = tenant_id || (@config.multi_tenant? ? (extract_tenant_from_path(file_path) || @config.tenant_id) : nil)
         added = 0
-        @manifest_store.commit(fencing_token: fencing_token) do |cur|
+        manifest_store_for(eff_tid).commit(fencing_token: fencing_token) do |cur|
           entry = cur.files.find { |f| f.path == file_path }
           next nil unless entry
 
@@ -934,7 +1387,7 @@ module Querious
       end
 
       # Evaluates `predicate` across both hot batches and matching cold files,
-      # removing matching rows from the hot `BatchChain` and recording deletion
+      # removing matching rows from the tenant's hot `BatchChain` and recording deletion
       # vectors in the transactional `TableManifest` for every affected cold file.
       # Returns total rows deleted.
       def delete_where_predicate(
@@ -945,59 +1398,72 @@ module Querious
       ) : Int64
         phys_pred = PhysicalExprCompiler.compile(predicate, @schema)
         total_deleted = 0_i64
+        eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
 
-        # 1. Filter matching rows out of hot BatchChain
-        hot_removed = @hot.replace_unflushed do |batch|
-          mask_arr = phys_pred.evaluate(batch, pool)
-          begin
-            rc = batch.row_count
-            keep = [] of UInt32
-            orig_sel = batch.selection
-            rc.times do |i|
-              unless eval_bool_true?(mask_arr, i)
-                keep << (orig_sel ? orig_sel[i] : i.to_u32)
-              end
-            end
+        # 1. Filter matching rows out of target tenant's hot BatchChain(s)
+        target_chains = if tid = eff_tenant
+                          c = @tenant_hot_mutex.synchronize { @tenant_hot[tid]? }
+                          c ? [c] : [] of BatchChain
+                        else
+                          @tenant_hot_mutex.synchronize { @tenant_hot.values }
+                        end
 
-            if keep.size == rc
-              batch # unchanged
-            elsif keep.empty?
-              nil # drop entire batch
-            else
-              sel = Columnar::SelectionVector.from_indices(keep, pool: pool)
-              begin
-                cols = Array(Columnar::ColumnArray).new(batch.column_count) { |ci| batch[ci].retain }
-                Columnar::RecordBatch.new(batch.schema, cols, batch.physical_row_count, sel)
-              rescue ex
-                sel.release
-                raise ex
+        target_chains.each do |chain|
+          hot_removed = chain.replace_unflushed do |batch|
+            mask_arr = phys_pred.evaluate(batch, pool)
+            begin
+              rc = batch.row_count
+              keep = [] of UInt32
+              orig_sel = batch.selection
+              rc.times do |i|
+                unless eval_bool_true?(mask_arr, i)
+                  keep << (orig_sel ? orig_sel[i] : i.to_u32)
+                end
               end
+
+              if keep.size == rc
+                batch # unchanged
+              elsif keep.empty?
+                nil # drop entire batch
+              else
+                sel = Columnar::SelectionVector.from_indices(keep, pool: pool)
+                begin
+                  cols = Array(Columnar::ColumnArray).new(batch.column_count) { |ci| batch[ci].retain }
+                  Columnar::RecordBatch.new(batch.schema, cols, batch.physical_row_count, sel)
+                rescue ex
+                  sel.release
+                  raise ex
+                end
+              end
+            ensure
+              mask_arr.release
             end
-          ensure
-            mask_arr.release
           end
+          total_deleted += hot_removed
         end
-        total_deleted += hot_removed
 
-        # 2. Scan candidate cold files (pruned by manifest + CompanionIndex + FTS) and collect matching row IDs
-        snap = latest_manifest
+        # 2. Scan candidate cold files (pruned by manifest + TraceIndex + CompanionIndex + FTS) and collect matching row IDs
+        snap = latest_manifest(eff_tenant, bypass_cache: true)
         return total_deleted unless snap
 
-        eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
         candidates = snap.files.select { |e| eff_tenant.nil? || e.tenant_id == eff_tenant }
-        matched_entries, _ = filter_cold_entries(candidates, [predicate])
+        matched_entries, _ = filter_cold_entries(candidates, [predicate], tenant_id: eff_tenant)
         return total_deleted if matched_entries.empty?
 
         ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool))
         file_deletes = {} of String => Array(Int64)
 
         matched_entries.each do |entry|
-          next unless @store.exists?(entry.path)
           existing_deleted = load_deleted_row_ids(entry)
           newly_deleted = [] of Int64
           row_offset = 0_i64
 
-          stream = open_cold_file_stream(@store, entry.path, @schema, @schema, nil, [] of LogicalExpr, nil, ctx)
+          stream = begin
+            open_cold_file_stream(@store, entry.path, @schema, @schema, nil, [] of LogicalExpr, nil, ctx)
+          rescue IOStore::NotFoundError | File::NotFoundError
+            next
+          end
+
           stream.each_batch do |batch|
             begin
               rc = batch.row_count
@@ -1027,7 +1493,7 @@ module Querious
         return total_deleted if file_deletes.empty?
 
         # 3. Atomically commit all cold deletion vectors in a single manifest CAS transaction
-        @manifest_store.commit(fencing_token: fencing_token) do |cur|
+        manifest_store_for(eff_tenant).commit(fencing_token: fencing_token) do |cur|
           file_deletes.each do |fpath, new_rids|
             entry = cur.files.find { |f| f.path == fpath }
             next unless entry
@@ -1054,20 +1520,34 @@ module Querious
         total_deleted
       end
 
-      # Atomically removes all cold files belonging to `tenant_id` from the
-      # transactional manifest and bulk-deletes their objects via `ObjectStore#delete_many`.
+      # Atomically purges ALL hot batches AND cold files belonging to `tenant_id`
+      # (including per-tenant manifest entries and `.tidx` trace lookup indexes)
+      # and bulk-deletes their objects via `ObjectStore#delete_many`.
       # Returns the number of cold data files removed.
       def delete_tenant(
         tenant_id : String,
         fencing_token : UInt64? = @config.fencing_token,
       ) : Int32
-        @flush_mutex.synchronize do
+        f_mutex = flush_mutex_for(tenant_id)
+        t_mutex = transition_mutex_for(tenant_id)
+
+        f_mutex.synchronize do
+          # 1. Purge tenant's hot BatchChain so zero hot rows remain for this tenant
+          t_mutex.synchronize do
+            if chain = @tenant_hot_mutex.synchronize { @tenant_hot[tenant_id]? }
+              chain.clear_all
+            end
+          end
+
+          # 2. Remove tenant's TraceLookupIndex entries if enabled
+          @trace_index.try(&.delete_tenant(tenant_id))
+
           paths_to_delete = [] of String
           cold_paths = [] of String
           deleted_files = 0
 
-          if @config.use_manifest? && latest_manifest
-            @manifest_store.commit(fencing_token: fencing_token) do |cur|
+          if @config.use_manifest? && latest_manifest(tenant_id, bypass_cache: true)
+            manifest_store_for(tenant_id).commit(fencing_token: fencing_token) do |cur|
               removed = cur.files.select { |f| f.tenant_id == tenant_id }
               next nil if removed.empty?
               deleted_files = removed.size
@@ -1101,14 +1581,30 @@ module Querious
 
       # Deletes expired cold files whose `max_time_ns < cutoff_ns`.
       # Supports optional per-tenant retention (`tenant_id`), atomic manifest removal,
-      # and batch deletion via `ObjectStore#delete_many`.
+      # trace index cleanup, and batch deletion via `ObjectStore#delete_many`.
       def run_retention(
         cutoff_ns : Int64,
         tenant_id : String? = nil,
         fencing_token : UInt64? = @config.fencing_token,
       ) : Int32
-        @flush_mutex.synchronize do
-          if @config.use_manifest? && (snap = latest_manifest)
+        if @config.use_manifest? && @config.multi_tenant? && tenant_id.nil?
+          total = 0
+          discover_all_tenant_ids.each do |tid|
+            total += run_retention_for_manifest(cutoff_ns, tid, fencing_token)
+          end
+          return total
+        end
+        run_retention_for_manifest(cutoff_ns, tenant_id, fencing_token)
+      end
+
+      private def run_retention_for_manifest(
+        cutoff_ns : Int64,
+        tenant_id : String?,
+        fencing_token : UInt64?,
+      ) : Int32
+        eff_tid = tenant_id || @config.tenant_id
+        flush_mutex_for(eff_tid).synchronize do
+          if @config.use_manifest? && (snap = latest_manifest(tenant_id, bypass_cache: true))
             expired = [] of ManifestFileEntry
             snap.files.each do |entry|
               next if tenant_id && entry.tenant_id != tenant_id
@@ -1123,9 +1619,14 @@ module Querious
             expired_set = expired.map(&.path).to_set
             all_paths = expired.flat_map(&.all_object_paths)
 
-            @manifest_store.commit(fencing_token: fencing_token) do |cur|
+            manifest_store_for(tenant_id).commit(fencing_token: fencing_token) do |cur|
               cur.files.reject! { |f| expired_set.includes?(f.path) }
               cur
+            end
+
+            if ti = @trace_index
+              day_bkts = expired.map { |e| TraceIndexManager.day_bucket_for(e.min_time_ns || e.max_time_ns) }
+              ti.remove_files(eff_tid, expired_set, day_bkts)
             end
 
             delete_paths_and_evict_caches(all_paths, expired.map(&.path))
@@ -1164,8 +1665,9 @@ module Querious
         end
       end
 
-      # Executes flush (if above `hot_max_rows`), compaction (if enough cold
-      # files exist), pending-delete GC, and retention (if `retention_ns` is configured).
+      # Executes flush (if above `hot_max_rows`/`hot_max_bytes`/`hot_max_age_ns`),
+      # compaction (if enough eligible cold files exist), pending-delete GC, and
+      # retention (if `retention_ns` is configured).
       def run_maintenance(
         pool : Columnar::MemoryPool,
         now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
@@ -1173,8 +1675,8 @@ module Querious
       ) : MaintenanceStats
         flushed_batches = 0
         flushed_rows = 0_i64
-        if needs_flush?
-          flushed_batches = @hot.batch_count
+        if needs_flush?(now_ns: now_ns)
+          flushed_batches = hot_batch_count
           flushed_rows = flush_to_cold(pool)
         end
 
@@ -1193,12 +1695,20 @@ module Querious
         )
       end
 
-      def scoped(scope : QueryScope, tenant_id : String? = nil) : TableProvider
-        ScopedTieredTable.new(self, scope, tenant_id: tenant_id)
+      def scoped(
+        scope : QueryScope,
+        tenant_id : String? = nil,
+        assigned_files : Set(String)? = nil,
+      ) : TableProvider
+        ScopedTieredTable.new(self, scope, tenant_id: tenant_id, assigned_files: assigned_files)
       end
 
-      def for_tenant(tenant_id : String, scope : QueryScope = QueryScope::All) : TableProvider
-        ScopedTieredTable.new(self, scope, tenant_id: tenant_id)
+      def for_tenant(
+        tenant_id : String,
+        scope : QueryScope = QueryScope::All,
+        assigned_files : Set(String)? = nil,
+      ) : TableProvider
+        ScopedTieredTable.new(self, scope, tenant_id: tenant_id, assigned_files: assigned_files)
       end
 
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
@@ -1215,8 +1725,9 @@ module Querious
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
         fetch : Int64?,
+        assigned_files : Set(String)? = nil,
       ) : ExecutionPlan
-        scan_with_scope(QueryScope::All, projection, filters, fetch)
+        scan_with_scope(QueryScope::All, projection, filters, fetch, assigned_files: assigned_files)
       end
 
       def scan_with_scope(
@@ -1225,8 +1736,32 @@ module Querious
         filters : Array(LogicalExpr),
         fetch : Int64?,
         tenant_id : String? = nil,
+        assigned_files : Set(String)? = nil,
       ) : ExecutionPlan
-        TieredScanExec.new(self, scope, projection, filters, fetch, tenant_id: tenant_id)
+        TieredScanExec.new(
+          self,
+          scope,
+          projection,
+          filters,
+          fetch,
+          tenant_id: tenant_id,
+          assigned_files: assigned_files,
+        )
+      end
+
+      # Snapshots ONLY the target tenant's hot batches (guaranteeing strict
+      # per-tenant hot isolation!).
+      protected def snapshot_hot_for_scan(
+        scope : QueryScope,
+        tenant_id : String? = nil,
+      ) : Array(Columnar::RecordBatch)
+        return [] of Columnar::RecordBatch unless scope.all? || scope.hot_only?
+        eff_tid = tenant_id || @config.tenant_id
+        t_mutex = transition_mutex_for(eff_tid)
+        t_mutex.synchronize do
+          chain = @tenant_hot_mutex.synchronize { @tenant_hot[eff_tid]? }
+          chain ? chain.snapshot_unflushed_batches : [] of Columnar::RecordBatch
+        end
       end
 
       # Snapshots hot batches + cold manifest entries in a single consistent point-in-time view.
@@ -1234,54 +1769,72 @@ module Querious
         scope : QueryScope,
         filters : Array(LogicalExpr),
         tenant_id : String? = nil,
+        assigned_files : Set(String)? = nil,
       ) : {Array(Columnar::RecordBatch), Array(ManifestFileEntry), Int32}
-        hot_batches = [] of Columnar::RecordBatch
+        hot_batches = snapshot_hot_for_scan(scope, tenant_id: tenant_id)
         cold_candidates = [] of ManifestFileEntry
 
-        @transition_mutex.synchronize do
-          if scope.all? || scope.hot_only?
-            hot_batches = @hot.snapshot_unflushed_batches
-          end
-        end
-
         if scope.all? || scope.cold_only?
-          cold_candidates = discover_cold_entries(tenant_id)
+          cold_candidates = discover_cold_entries(tenant_id, assigned_files: assigned_files)
         end
 
-        matched_cold, pruned = filter_cold_entries(cold_candidates, filters)
+        matched_cold, pruned = filter_cold_entries(cold_candidates, filters, tenant_id: tenant_id)
         {hot_batches, matched_cold, pruned}
       end
 
-      protected def discover_cold_entries(tenant_id : String? = nil) : Array(ManifestFileEntry)
-        if snap = latest_manifest
-          eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
-          entries = snap.files.select { |e| eff_tenant.nil? || e.tenant_id == eff_tenant }
-          entries.sort_by!(&.path)
-          return entries
+      protected def discover_cold_entries(
+        tenant_id : String? = nil,
+        assigned_files : Set(String)? = nil,
+      ) : Array(ManifestFileEntry)
+        entries : Array(ManifestFileEntry) = if @config.use_manifest?
+          if snap = latest_manifest(tenant_id)
+            eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
+            list = snap.files.select { |e| eff_tenant.nil? || e.tenant_id == eff_tenant }
+            list.sort_by!(&.path)
+            list
+          elsif @config.multi_tenant?
+            [] of ManifestFileEntry
+          else
+            discover_cold_files_legacy.map do |p|
+              ManifestFileEntry.new(
+                path: p,
+                tenant_id: @config.tenant_id,
+                node_id: @config.node_id,
+                format: p.ends_with?(VTX_SUFFIX) ? "vortex" : "parquet",
+              )
+            end
+          end
+        else
+          discover_cold_files_legacy.map do |p|
+            ManifestFileEntry.new(
+              path: p,
+              tenant_id: tenant_id || @config.tenant_id,
+              node_id: @config.node_id,
+              format: p.ends_with?(VTX_SUFFIX) ? "vortex" : "parquet",
+            )
+          end
         end
 
-        discover_cold_files_legacy.map do |p|
-          ManifestFileEntry.new(
-            path: p,
-            tenant_id: @config.tenant_id,
-            node_id: @config.node_id,
-            format: p.ends_with?(VTX_SUFFIX) ? "vortex" : "parquet",
-          )
+        if assigned = assigned_files
+          entries = entries.select { |e| assigned.includes?(e.path) }
         end
+        entries
       end
 
       protected def filter_cold_files(
         candidates : Array(String),
         filters : Array(LogicalExpr),
+        tenant_id : String? = nil,
       ) : {Array(String), Int32}
         entries = candidates.map { |p| ManifestFileEntry.new(path: p) }
-        matched, pruned = filter_cold_entries(entries, filters)
+        matched, pruned = filter_cold_entries(entries, filters, tenant_id: tenant_id)
         {matched.map(&.path), pruned}
       end
 
       protected def filter_cold_entries(
         candidates : Array(ManifestFileEntry),
         filters : Array(LogicalExpr),
+        tenant_id : String? = nil,
       ) : {Array(ManifestFileEntry), Int32}
         return {candidates, 0} if candidates.empty? || filters.empty?
 
@@ -1290,6 +1843,28 @@ module Querious
         tc = @config.time_column
         if tc
           min_ns, max_ns = extract_time_bounds(filters, tc)
+        end
+
+        # 0. O(1) Time-Partitioned TraceLookupIndex resolution for `WHERE trace_id = '...'`
+        # Resolves candidate files in 1 .tidx read instead of N serial .cidx S3 requests!
+        tidx_candidates : Set(String)? = nil
+        tidx_indexed : Set(String)? = nil
+        if (ti = @trace_index) && (tcol = @config.trace_id_column)
+          if trace_val = extract_equality_string(filters, tcol)
+            eff_tid = tenant_id || @config.tenant_id
+            day_buckets = Set(Int64).new
+            candidates.each do |entry|
+              if tc && (min_ns || max_ns)
+                if (fmin = entry.min_time_ns) && (fmax = entry.max_time_ns)
+                  next if (min_ns && fmax < min_ns) || (max_ns && fmin > max_ns)
+                end
+              end
+              day_buckets << TraceIndexManager.day_bucket_for(entry.min_time_ns || entry.max_time_ns)
+            end
+            unless day_buckets.empty?
+              tidx_candidates, tidx_indexed = ti.lookup_candidates(eff_tid, trace_val, day_buckets.to_a)
+            end
+          end
         end
 
         matched = [] of ManifestFileEntry
@@ -1304,6 +1879,14 @@ module Querious
                 pruned += 1
                 next
               end
+            end
+          end
+
+          # 1b. TraceLookupIndex pruning BEFORE any .cidx or .fts S3 reads!
+          if (t_idx = tidx_indexed) && (t_cand = tidx_candidates)
+            if t_idx.includes?(cold_path) && !t_cand.includes?(cold_path)
+              pruned += 1
+              next
             end
           end
 
@@ -1333,6 +1916,28 @@ module Querious
           matched << entry
         end
         {matched, pruned}
+      end
+
+      private def extract_equality_string(filters : Array(LogicalExpr), col_name : String) : String?
+        filters.each do |filter|
+          filter.split_conjuncts.each do |conj|
+            next unless conj.is_a?(BinaryExpr) && conj.op.eq?
+            if conj.left.is_a?(ColumnExpr) && conj.right.is_a?(LiteralExpr)
+              if conj.left.as(ColumnExpr).name == col_name
+                if v = conj.right.as(LiteralExpr).value.value
+                  return v.to_s
+                end
+              end
+            elsif conj.left.is_a?(LiteralExpr) && conj.right.is_a?(ColumnExpr)
+              if conj.right.as(ColumnExpr).name == col_name
+                if v = conj.left.as(LiteralExpr).value.value
+                  return v.to_s
+                end
+              end
+            end
+          end
+        end
+        nil
       end
 
       private def fts_pruned?(entry : ManifestFileEntry, filters : Array(LogicalExpr)) : Bool
@@ -1473,31 +2078,31 @@ module Querious
         {min_ns, max_ns}
       end
 
-      def stats : StorageStats
+      def stats(tenant_id : String? = nil) : StorageStats
         cold_files_count = 0
         cold_bytes = 0_i64
+        eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
 
-        if snap = latest_manifest
-          eff_tenant = @config.multi_tenant? ? @config.tenant_id : nil
+        if snap = latest_manifest(eff_tenant)
           snap.files.each do |entry|
             next if eff_tenant && entry.tenant_id != eff_tenant
             cold_files_count += 1
             cold_bytes += entry.size_bytes
           end
-        else
+        elsif !@config.multi_tenant?
           cold_files = discover_cold_files_legacy
           cold_files_count = cold_files.size
           cold_files.each do |path|
-            cold_bytes += @store.head_size(path) if @store.exists?(path)
+            cold_bytes += (@store.head_size(path) rescue 0_i64)
           end
         end
 
         wal_segs = @wal.try(&.segment_count) || 0
-        durable_wm = durable_wal_watermark
+        durable_wm = durable_wal_watermark(eff_tenant)
 
         StorageStats.new(
-          hot_batches: @hot.batch_count,
-          hot_rows: @hot.row_count,
+          hot_batches: hot_batch_count(eff_tenant),
+          hot_rows: hot_row_count(eff_tenant),
           cold_files: cold_files_count,
           cold_bytes: cold_bytes,
           wal_segments: wal_segs,
@@ -1506,15 +2111,16 @@ module Querious
       end
 
       def release : Nil
-        @hot.release_all
+        chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
+        chains.each(&.release_all)
       end
 
       protected def load_deleted_row_ids(entry : ManifestFileEntry) : Set(Int64)
         ids = Set(Int64).new
         entry.deleted_row_ids.each { |rid| ids << rid }
         if tpath = entry.tombstone_path
-          if @store.exists?(tpath)
-            ManifestStore.decode_tombstone(@store.get(tpath)).each { |rid| ids << rid }
+          if raw = @store.get_if_exists(tpath)
+            ManifestStore.decode_tombstone(raw).each { |rid| ids << rid }
           end
         end
         ids
@@ -1599,7 +2205,7 @@ module Querious
             SchemaAdaptStream.new(out_schema, vtx_exec.execute(0, sub_ctx), col_map, context.memory_pool)
           end
         else
-          meta = IOFormat::Parquet::Reader.read_metadata(store, cold_path)
+          meta = cached_parquet_metadata(store, cold_path)
           pq_exec = IOFormat::Parquet::ParquetScanExec.new(
             store,
             cold_path,
@@ -1618,6 +2224,7 @@ module Querious
         tenant_id : String,
         pool : Columnar::MemoryPool,
         uploaded_paths : Array(String),
+        old_paths : Set(String)? = nil,
       ) : ManifestFileEntry?
         dense = Columnar::Kernels.concat_batches(batches, @schema, pool)
         begin
@@ -1636,6 +2243,15 @@ module Querious
           end
           @store.put(new_cold_path, cold_bytes)
           uploaded_paths << new_cold_path
+
+          if (ti = @trace_index) && (tcol = @config.trace_id_column)
+            day_bkt = TraceIndexManager.day_bucket_for(min_t || ts_ns)
+            if olds = old_paths
+              ti.replace_files(tenant_id, day_bkt, olds, new_cold_path, dense, tcol)
+            else
+              ti.index_file(tenant_id, day_bkt, new_cold_path, dense, tcol)
+            end
+          end
 
           ManifestFileEntry.new(
             path: new_cold_path,
@@ -1704,48 +2320,154 @@ module Querious
         dense : Columnar::RecordBatch,
         pool : Columnar::MemoryPool,
       ) : {Bytes, Bytes?, Bytes?, Int64?, Int64?, Hash(String, ColumnStatSummary)}
-        io = IO::Memory.new
-        stream = SingleBatchStream.new(@schema, dense.retain)
-        case @config.cold_format
-        when .vortex?
-          Vortex::Writer.write_stream(stream, io, pool, @config.vortex_options)
-        else
-          IOFormat::Parquet::Writer.write_stream(stream, io, pool, @config.parquet_options)
-        end
-        cold_bytes = io.to_slice
+        sorted_batch = sort_batch_for_cold(dense, pool)
+        begin
+          io = IO::Memory.new
+          stream = SingleBatchStream.new(@schema, sorted_batch.retain)
+          case @config.cold_format
+          when .vortex?
+            Vortex::Writer.write_stream(stream, io, pool, @config.vortex_options)
+          else
+            IOFormat::Parquet::Writer.write_stream(stream, io, pool, @config.parquet_options)
+          end
+          cold_bytes = io.to_slice
 
-        col_stats = ColumnStatSummary.compute_for_batch(dense)
-        min_t : Int64? = nil
-        max_t : Int64? = nil
-        if tc = @config.time_column
-          if st = col_stats[tc]?
-            min_t = st.min_i64
-            max_t = st.max_i64
+          col_stats = ColumnStatSummary.compute_for_batch(sorted_batch)
+          min_t : Int64? = nil
+          max_t : Int64? = nil
+          if tc = @config.time_column
+            if st = col_stats[tc]?
+              min_t = st.min_i64
+              max_t = st.max_i64
+            end
+          end
+
+          cidx_bytes = if @config.write_companion_index?
+                         cidx = CompanionIndex.build(
+                           sorted_batch,
+                           @config.bloom_columns,
+                           @config.trigram_columns,
+                           @config.time_column,
+                           file_size_bytes: cold_bytes.size.to_i64,
+                         )
+                         min_t ||= cidx.min_time_ns
+                         max_t ||= cidx.max_time_ns
+                         cidx.to_bytes
+                       else
+                         nil
+                       end
+
+          fts_bytes = if @config.write_fts_index? && !@config.fts_columns.empty?
+                        build_fts_segment_bytes(sorted_batch)
+                      else
+                        nil
+                      end
+
+          {cold_bytes, cidx_bytes, fts_bytes, min_t, max_t, col_stats}
+        ensure
+          sorted_batch.release
+        end
+      end
+
+      # Sorts `dense` by `@config.sort_columns` (if any exist in schema) before writing
+      # cold files so zone maps, run-end/FOR compression, and range pruning are tight.
+      # Returns a retained `RecordBatch` owned by the caller.
+      private def sort_batch_for_cold(
+        dense : Columnar::RecordBatch,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::RecordBatch
+        return dense.retain if @config.sort_columns.empty? || dense.row_count <= 1
+
+        sort_cols = [] of Int32
+        @config.sort_columns.each do |cname|
+          if ci = @schema.index_of?(cname)
+            sort_cols << ci
           end
         end
+        return dense.retain if sort_cols.empty?
 
-        cidx_bytes = if @config.write_companion_index?
-                       cidx = CompanionIndex.build(
-                         dense,
-                         @config.bloom_columns,
-                         @config.trigram_columns,
-                         @config.time_column,
-                         file_size_bytes: cold_bytes.size.to_i64,
-                       )
-                       min_t ||= cidx.min_time_ns
-                       max_t ||= cidx.max_time_ns
-                       cidx.to_bytes
-                     else
-                       nil
-                     end
+        rc = dense.row_count
+        # Fast O(N) check: skip sort + gather if already ordered
+        already_sorted = true
+        (1...rc).each do |i|
+          if compare_batch_rows(dense, sort_cols, i - 1, i) > 0
+            already_sorted = false
+            break
+          end
+        end
+        return dense.retain if already_sorted
 
-        fts_bytes = if @config.write_fts_index? && !@config.fts_columns.empty?
-                      build_fts_segment_bytes(dense)
-                    else
-                      nil
-                    end
+        order = Array(UInt32).new(rc) { |i| i.to_u32 }
+        order.sort! { |a, b| compare_batch_rows(dense, sort_cols, a.to_i32, b.to_i32) }
 
-        {cold_bytes, cidx_bytes, fts_bytes, min_t, max_t, col_stats}
+        sel = Columnar::SelectionVector.from_indices(order, pool: pool)
+        begin
+          cols = Array(Columnar::ColumnArray).new(dense.column_count)
+          begin
+            dense.column_count.times do |ci|
+              cols << Columnar::Kernels.take(dense[ci], sel, pool)
+            end
+            Columnar::RecordBatch.new(@schema, cols, rc, nil)
+          rescue ex
+            cols.each(&.release)
+            raise ex
+          end
+        ensure
+          sel.release
+        end
+      end
+
+      private def compare_batch_rows(
+        batch : Columnar::RecordBatch,
+        sort_cols : Array(Int32),
+        a : Int32,
+        b : Int32,
+      ) : Int32
+        sort_cols.each do |ci|
+          col = batch[ci]
+          na = col.null?(a)
+          nb = col.null?(b)
+          if na || nb
+            next if na && nb
+            return na ? 1 : -1 # NULLS LAST
+          end
+
+          cmp = case col
+                when Columnar::Int64Array   then col.raw_value(a) <=> col.raw_value(b)
+                when Columnar::Int32Array   then col.raw_value(a) <=> col.raw_value(b)
+                when Columnar::Int16Array   then col.raw_value(a) <=> col.raw_value(b)
+                when Columnar::Int8Array    then col.raw_value(a) <=> col.raw_value(b)
+                when Columnar::UInt64Array  then col.raw_value(a) <=> col.raw_value(b)
+                when Columnar::UInt32Array  then col.raw_value(a) <=> col.raw_value(b)
+                when Columnar::UInt16Array  then col.raw_value(a) <=> col.raw_value(b)
+                when Columnar::UInt8Array   then col.raw_value(a) <=> col.raw_value(b)
+                when Columnar::Float64Array then compare_floats(col.raw_value(a), col.raw_value(b))
+                when Columnar::Float32Array then compare_floats(col.raw_value(a).to_f64, col.raw_value(b).to_f64)
+                when Columnar::BooleanArray then (col.raw_value(a) ? 1 : 0) <=> (col.raw_value(b) ? 1 : 0)
+                when Columnar::Utf8ViewArray
+                  compare_byte_slices(col.raw_bytes(a), col.raw_bytes(b))
+                else
+                  0
+                end
+          return cmp if cmp != 0
+        end
+        a <=> b
+      end
+
+      private def compare_floats(a : Float64, b : Float64) : Int32
+        return 0 if a.nan? && b.nan?
+        return 1 if a.nan?
+        return -1 if b.nan?
+        (a <=> b) || 0
+      end
+
+      private def compare_byte_slices(a : Bytes, b : Bytes) : Int32
+        lim = Math.min(a.size, b.size)
+        if lim > 0
+          c = Columnar::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), lim.to_u64)
+          return c if c != 0
+        end
+        a.size <=> b.size
       end
 
       private def build_fts_segment_bytes(batch : Columnar::RecordBatch) : Bytes?
@@ -1853,6 +2575,7 @@ module Querious
         end
         cold_paths.each do |p|
           @vortex_meta_cache.delete(p)
+          @parquet_meta_cache.delete(p)
           @vortex_time_range_cache.delete(p)
           @cidx_cache.delete(p)
           @fts_cache.delete(p)
@@ -1887,15 +2610,22 @@ module Querious
     end
 
     # Lightweight `TableProvider` facade over a `TieredTable` pinned to a
-    # specific `QueryScope` (`All`, `HotOnly`, or `ColdOnly`) and optional `tenant_id`.
+    # specific `QueryScope` (`All`, `HotOnly`, or `ColdOnly`), optional `tenant_id`,
+    # and optional coordinator-assigned cold file split (`assigned_files`).
     class ScopedTieredTable
       include TableProvider
 
       getter table : TieredTable
       getter scope : QueryScope
       getter tenant_id : String?
+      getter assigned_files : Set(String)?
 
-      def initialize(@table : TieredTable, @scope : QueryScope, @tenant_id : String? = nil)
+      def initialize(
+        @table : TieredTable,
+        @scope : QueryScope,
+        @tenant_id : String? = nil,
+        @assigned_files : Set(String)? = nil,
+      )
       end
 
       def schema : Columnar::Schema
@@ -1907,18 +2637,19 @@ module Querious
       end
 
       def statistics : TableStatistics?
-        if snap = @table.latest_manifest
-          hot_r = (@scope.all? || @scope.hot_only?) ? @table.hot.row_count : 0_i64
+        eff_tid = @tenant_id || (@table.config.multi_tenant? ? @table.config.tenant_id : nil)
+        if snap = @table.latest_manifest(eff_tid)
+          hot_r = (@scope.all? || @scope.hot_only?) ? @table.hot_row_count(eff_tid) : 0_i64
           if @scope.hot_only?
             return TableStatistics.new(row_count: hot_r)
           end
           return snap.to_table_statistics(
             @table.schema,
             hot_rows: hot_r,
-            tenant_id: @tenant_id || (@table.config.multi_tenant? ? @table.config.tenant_id : nil),
+            tenant_id: eff_tid,
           )
         end
-        @table.statistics
+        @table.statistics(eff_tid)
       end
 
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
@@ -1930,16 +2661,19 @@ module Querious
         filters : Array(LogicalExpr),
         fetch : Int64?,
       ) : ExecutionPlan
-        @table.scan_with_scope(@scope, projection, filters, fetch, tenant_id: @tenant_id)
+        @table.scan_with_scope(@scope, projection, filters, fetch, tenant_id: @tenant_id, assigned_files: @assigned_files)
       end
     end
 
     # Physical execution operator uniting hot `BatchChain` batches and cold
-    # Parquet/Vortex streams according to `QueryScope` and optional `tenant_id`.
+    # Parquet/Vortex streams according to `QueryScope`, optional `tenant_id`,
+    # optional coordinator-assigned `assigned_files` split, and multi-partition
+    # parallel execution (`with_target_partitions`).
     class TieredScanExec < ExecutionPlan
       getter table : TieredTable
       getter scope : QueryScope
       getter tenant_id : String?
+      getter assigned_files : Set(String)?
       getter full_schema : Columnar::Schema
       getter schema : Columnar::Schema
       getter projection : Array(Int32)?
@@ -1948,7 +2682,10 @@ module Querious
       getter total_cold_files : Int32
       getter matched_cold_files : Int32
       getter pruned_cold_files : Int32
+      getter partitions : Int32
 
+      @matched_cold_entries : Array(ManifestFileEntry)
+      @manifest_snapshot_id : UInt64?
       @planned_cold_rows : Int64 = 0_i64
 
       def initialize(
@@ -1958,7 +2695,14 @@ module Querious
         @filters : Array(LogicalExpr) = [] of LogicalExpr,
         @fetch : Int64? = nil,
         @tenant_id : String? = nil,
+        @assigned_files : Set(String)? = nil,
+        @partitions : Int32 = 1,
+        precomputed_cold_entries : Array(ManifestFileEntry)? = nil,
+        total_cold_files : Int32? = nil,
+        pruned_cold_files : Int32? = nil,
+        manifest_snapshot_id : UInt64? = nil,
       )
+        raise ArgumentError.new("TieredScanExec partitions must be >= 1, got #{@partitions}") if @partitions < 1
         @full_schema = @table.schema
         @schema = if proj = @projection
                     @full_schema.project(proj)
@@ -1966,14 +2710,25 @@ module Querious
                     @full_schema
                   end
 
-        if @scope.all? || @scope.cold_only?
-          all_cold = @table.discover_cold_entries(@tenant_id)
-          matched, pruned = @table.filter_cold_entries(all_cold, @filters)
+        if pre = precomputed_cold_entries
+          @matched_cold_entries = pre
+          @total_cold_files = total_cold_files || pre.size
+          @matched_cold_files = pre.size
+          @pruned_cold_files = pruned_cold_files || 0
+          @manifest_snapshot_id = manifest_snapshot_id
+          @planned_cold_rows = pre.sum(&.effective_row_count)
+        elsif @scope.all? || @scope.cold_only?
+          @manifest_snapshot_id = @table.latest_manifest_snapshot_id(@tenant_id)
+          all_cold = @table.discover_cold_entries(@tenant_id, assigned_files: @assigned_files)
+          matched, pruned = @table.filter_cold_entries(all_cold, @filters, tenant_id: @tenant_id)
+          @matched_cold_entries = matched
           @total_cold_files = all_cold.size
           @matched_cold_files = matched.size
           @pruned_cold_files = pruned
           @planned_cold_rows = matched.sum(&.effective_row_count)
         else
+          @matched_cold_entries = [] of ManifestFileEntry
+          @manifest_snapshot_id = nil
           @total_cold_files = 0
           @matched_cold_files = 0
           @pruned_cold_files = 0
@@ -1984,10 +2739,36 @@ module Querious
         Boundedness::Bounded
       end
 
+      def output_partitioning : Partitioning
+        Partitioning::Unknown.new(@partitions)
+      end
+
+      def with_target_partitions(target_partitions : Int32) : ExecutionPlan
+        if @partitions == 1 && @fetch.nil? && target_partitions > 1 && @matched_cold_entries.size > 1
+          eff = Math.min(target_partitions, @matched_cold_entries.size)
+          TieredScanExec.new(
+            @table,
+            @scope,
+            @projection,
+            @filters,
+            @fetch,
+            tenant_id: @tenant_id,
+            assigned_files: @assigned_files,
+            partitions: eff,
+            precomputed_cold_entries: @matched_cold_entries,
+            total_cold_files: @total_cold_files,
+            pruned_cold_files: @pruned_cold_files,
+            manifest_snapshot_id: @manifest_snapshot_id,
+          )
+        else
+          self
+        end
+      end
+
       def estimated_row_count : Int64?
         est = 0_i64
         if @scope.all? || @scope.hot_only?
-          est += @table.hot.row_count
+          est += @table.hot_row_count(@tenant_id || @table.config.tenant_id)
         end
         if @scope.all? || @scope.cold_only?
           est += @planned_cold_rows > 0_i64 ? @planned_cold_rows : (@matched_cold_files.to_i64 * 10_000_i64)
@@ -2004,18 +2785,50 @@ module Querious
       end
 
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
-        unless partition == 0
-          raise ArgumentError.new("TieredScanExec only has 1 partition, got #{partition}")
+        if partition < 0 || partition >= @partitions
+          raise ArgumentError.new("TieredScanExec partition #{partition} out of range 0...#{@partitions}")
         end
 
-        hot_batches, cold_entries, _ = @table.snapshot_for_scan(@scope, @filters, tenant_id: @tenant_id)
+        # Snapshot hot batches ONLY on partition 0 (eliminating duplicate/missing hot rows across P partitions)
+        hot_batches = if partition == 0
+                        @table.snapshot_hot_for_scan(@scope, tenant_id: @tenant_id)
+                      else
+                        [] of Columnar::RecordBatch
+                      end
+
+        # Reuse precomputed cold entries when the manifest snapshot hasn't changed,
+        # eliminating the redundant discover_cold_entries + filter_cold_entries pass!
+        cold_entries = if @scope.all? || @scope.cold_only?
+                         cur_snap_id = @table.latest_manifest_snapshot_id(@tenant_id)
+                         if cur_snap_id == @manifest_snapshot_id
+                           @matched_cold_entries
+                         else
+                           all_cold = @table.discover_cold_entries(@tenant_id, assigned_files: @assigned_files)
+                           matched, _ = @table.filter_cold_entries(all_cold, @filters, tenant_id: @tenant_id)
+                           matched
+                         end
+                       else
+                         [] of ManifestFileEntry
+                       end
+
+        shard_cold = if @partitions == 1
+                       cold_entries
+                     else
+                       total = cold_entries.size
+                       base = total // @partitions
+                       rem = total % @partitions
+                       start = partition * base + Math.min(partition, rem)
+                       len = base + (partition < rem ? 1 : 0)
+                       len > 0 ? cold_entries[start, len] : [] of ManifestFileEntry
+                     end
+
         TieredScanStream.new(
           @table,
           @schema,
           @full_schema,
           @table.store,
           hot_batches,
-          cold_entries,
+          shard_cold,
           @projection,
           @filters,
           @fetch,
@@ -2025,11 +2838,12 @@ module Querious
 
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["TieredScanExec: table=#{@table.config.table_name.inspect} scope=#{@scope}"]
+        parts << "partitions=#{@partitions}" if @partitions > 1
         if tid = @tenant_id
           parts << "tenant=#{tid.inspect}"
         end
         if @scope.all? || @scope.hot_only?
-          parts << "hot_batches=#{@table.hot.batch_count}"
+          parts << "hot_batches=#{@table.hot_batch_count(@tenant_id || @table.config.tenant_id)}"
         end
         if @scope.all? || @scope.cold_only?
           parts << "cold_files=#{@matched_cold_files}/#{@total_cold_files}"
@@ -2059,6 +2873,10 @@ module Querious
         @hot_idx = 0
         @cold_idx = 0
         @active_cold_stream : RecordBatchStream? = nil
+        @prefetch_ch : Channel(StreamMessage)? = nil
+        @prefetch_cancel : CancellationToken? = nil
+        @prefetch_done : Channel(Nil)? = nil
+        @prefetch_finished = false
         @emitted = 0_i64
         @watermark_sent = false
         @closed = false
@@ -2075,6 +2893,121 @@ module Querious
           @fetch,
           @context,
         )
+          if @cold_entries.size > 1 && @table.config.scan_prefetch > 0
+            start_prefetcher
+          end
+        end
+
+        private def start_prefetcher : Nil
+          cap = Math.max(2, @table.config.scan_prefetch * 2)
+          ch = Channel(StreamMessage).new(cap)
+          cancel = CancellationToken.new
+          done = Channel(Nil).new(1)
+          @prefetch_ch = ch
+          @prefetch_cancel = cancel
+          @prefetch_done = done
+
+          table = @table
+          store = @store
+          entries = @cold_entries
+          full_schema = @full_schema
+          out_schema = @schema
+          projection = @projection
+          filters = @filters
+          ctx = @context
+
+          @context.spawn_work do
+            active : RecordBatchStream? = nil
+            begin
+              entries.each do |entry|
+                break if cancel.cancelled? || ctx.cancelled?
+                stream = begin
+                  table.open_cold_entry_stream(
+                    store,
+                    entry,
+                    full_schema,
+                    out_schema,
+                    projection,
+                    filters,
+                    nil,
+                    ctx,
+                  )
+                rescue IOStore::NotFoundError | File::NotFoundError
+                  next
+                end
+
+                active = stream
+                aborted = false
+                begin
+                  loop do
+                    if cancel.cancelled? || ctx.cancelled?
+                      aborted = true
+                      break
+                    end
+                    msg = stream.next_message
+                    case msg
+                    when Columnar::RecordBatch
+                      if msg.empty?
+                        msg.release
+                        next
+                      end
+                      if cancel.cancelled? || ctx.cancelled?
+                        msg.release
+                        aborted = true
+                        break
+                      end
+                      begin
+                        ch.send(msg)
+                      rescue Channel::ClosedError
+                        msg.release
+                        aborted = true
+                        break
+                      end
+                    when EndOfStream
+                      break
+                    when StreamError
+                      if msg.exception.is_a?(IOStore::NotFoundError | File::NotFoundError)
+                        break
+                      end
+                      begin
+                        ch.send(msg)
+                      rescue Channel::ClosedError
+                      end
+                      aborted = true
+                      break
+                    else
+                      next
+                    end
+                  end
+                rescue IOStore::NotFoundError | File::NotFoundError
+                  # Gracefully skip cold files removed after metadata was cached
+                end
+
+                stream.close
+                active = nil
+                break if aborted
+              end
+
+              unless cancel.cancelled? || ctx.cancelled?
+                begin
+                  ch.send(EndOfStream.new)
+                rescue Channel::ClosedError
+                end
+              end
+            rescue ex
+              begin
+                ch.send(StreamError.new(ex))
+              rescue Channel::ClosedError
+              end
+            ensure
+              active.try(&.close)
+              ch.close
+              begin
+                done.send(nil)
+              rescue Channel::ClosedError
+              end
+            end
+          end
         end
 
         def next_message : StreamMessage
@@ -2106,57 +3039,111 @@ module Querious
                     end
 
             batch = apply_fetch_limit(batch)
+            record_batch_scan_bytes!(batch)
             @emitted += batch.row_count
             return batch
           end
 
-          # Phase 2: Stream cold Parquet/Vortex files (with deletion vector masking)
-          loop do
-            if (f = @fetch) && @emitted >= f
-              break
-            end
+          # Phase 2: Stream cold Parquet/Vortex files (prefetched via bounded channel when >1 file)
+          if pch = @prefetch_ch
+            unless @prefetch_finished
+              loop do
+                if (f = @fetch) && @emitted >= f
+                  @prefetch_finished = true
+                  break
+                end
 
-            if stream = @active_cold_stream
-              msg = stream.next_message
-              case msg
-              when Columnar::RecordBatch
-                if msg.empty?
-                  msg.release
+                msg = pch.receive?
+                if msg.nil?
+                  @prefetch_finished = true
+                  break
+                end
+
+                case msg
+                when Columnar::RecordBatch
+                  if msg.empty?
+                    msg.release
+                    next
+                  end
+                  batch = apply_fetch_limit(msg)
+                  record_batch_scan_bytes!(batch)
+                  @emitted += batch.row_count
+                  return batch
+                when EndOfStream
+                  @prefetch_finished = true
+                  break
+                when StreamError
+                  @prefetch_finished = true
+                  close
+                  raise msg.exception
+                else
                   next
                 end
-                batch = apply_fetch_limit(msg)
-                @emitted += batch.row_count
-                return batch
-              when EndOfStream
-                stream.close
-                @active_cold_stream = nil
-              when StreamError
-                stream.close
-                @active_cold_stream = nil
-                raise msg.exception
-              else
+              end
+            end
+          else
+            loop do
+              if (f = @fetch) && @emitted >= f
+                break
+              end
+
+              if stream = @active_cold_stream
+                msg = begin
+                  stream.next_message
+                rescue IOStore::NotFoundError | File::NotFoundError
+                  stream.close
+                  @active_cold_stream = nil
+                  next
+                end
+                case msg
+                when Columnar::RecordBatch
+                  if msg.empty?
+                    msg.release
+                    next
+                  end
+                  batch = apply_fetch_limit(msg)
+                  record_batch_scan_bytes!(batch)
+                  @emitted += batch.row_count
+                  return batch
+                when EndOfStream
+                  stream.close
+                  @active_cold_stream = nil
+                when StreamError
+                  stream.close
+                  @active_cold_stream = nil
+                  if msg.exception.is_a?(IOStore::NotFoundError | File::NotFoundError)
+                    next
+                  end
+                  close
+                  raise msg.exception
+                else
+                  next
+                end
+              end
+
+              break if @cold_idx >= @cold_entries.size
+              entry = @cold_entries[@cold_idx]
+              @cold_idx += 1
+
+              rem_fetch = @fetch ? Math.max(0_i64, @fetch.not_nil! - @emitted) : nil
+              break if rem_fetch && rem_fetch <= 0_i64
+
+              @active_cold_stream = begin
+                @table.open_cold_entry_stream(
+                  @store,
+                  entry,
+                  @full_schema,
+                  @schema,
+                  @projection,
+                  @filters,
+                  rem_fetch,
+                  @context,
+                )
+              rescue IOStore::NotFoundError | File::NotFoundError
+                # Gracefully skip cold files removed by retention/compaction GC
                 next
               end
             end
-
-            break if @cold_idx >= @cold_entries.size
-            entry = @cold_entries[@cold_idx]
-            @cold_idx += 1
-            next unless @store.exists?(entry.path)
-
-            rem_fetch = @fetch ? Math.max(0_i64, @fetch.not_nil! - @emitted) : nil
-            break if rem_fetch && rem_fetch <= 0_i64
-
-            @active_cold_stream = @table.open_cold_entry_stream(
-              @store,
-              entry,
-              @full_schema,
-              @schema,
-              @projection,
-              @filters,
-              rem_fetch,
-              @context,
-            )
           end
 
           unless @watermark_sent
@@ -2176,6 +3163,28 @@ module Querious
             @active_cold_stream = nil
             stream.close
           end
+          if cancel = @prefetch_cancel
+            cancel.cancel
+          end
+          if ch = @prefetch_ch
+            @prefetch_ch = nil
+            ch.close
+            while (queued = ch.receive?)
+              queued.release if queued.is_a?(Columnar::RecordBatch)
+            end
+          end
+          if done = @prefetch_done
+            @prefetch_done = nil
+            done.receive?
+          end
+        end
+
+        private def record_batch_scan_bytes!(batch : Columnar::RecordBatch) : Nil
+          @context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
+        rescue ex
+          batch.release
+          close
+          raise ex
         end
 
         private def close_remaining_hot : Nil

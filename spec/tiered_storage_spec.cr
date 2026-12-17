@@ -1084,6 +1084,623 @@ describe Querious::Tiered do
       end
     end
   end
+
+  describe "Wave 2A Multi-Tenant Petabyte-Storage Hardening" do
+    it "isolates per-tenant hot BatchChains, routes tenant_id column, flushes each tenant separately, purges hot+cold on delete_tenant, and triggers reactive/auto flushes" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        mt_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: false),
+        ])
+
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "mt_hot",
+          node_id: "n1",
+          cold_root: "pb",
+          time_column: "ts",
+          multi_tenant: true,
+          tenant_id: "default",
+          hot_max_rows: 100_i64,
+          hot_max_bytes: 512_i64,
+          hot_max_age_ns: 1_000_000_000_i64, # 1s
+        )
+        tbl = Querious::Tiered::TieredTable.new(mt_schema, store, cfg)
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session.register_table("acme", tbl.for_tenant("acme"))
+        session.register_table("globex", tbl.for_tenant("globex"))
+        session.register_table("def_t", tbl.for_tenant("default"))
+
+        begin
+          # Append a single mixed batch containing BOTH acme and globex rows (routed by tenant_id column!)
+          mixed = Querious::Columnar::RecordBatch.new(mt_schema, [
+            Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["acme", "globex", "acme"], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["tr-a1", "tr-g1", "tr-a2"], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["m1", "m2", "m3"], pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          tbl.append(mixed, ingested_at_ns: 10_000_000_000_i64)
+          mixed.release
+
+          # Explicit tenant_id append for globex
+          b_g2 = Querious::Columnar::RecordBatch.new(mt_schema, [
+            Querious::Columnar::Int64Array.from_values([400_i64], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["globex"], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["tr-g2"], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["m4"], pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          tbl.append(b_g2, tenant_id: "globex", ingested_at_ns: 10_000_000_000_i64)
+          b_g2.release
+
+          # Strict hot isolation: acme NEVER sees globex hot rows, default sees ZERO rows!
+          r_acme = session.collect(session.sql("SELECT trace_id FROM acme ORDER BY trace_id"))
+          collect_string_col(r_acme, "trace_id").should eq(["tr-a1", "tr-a2"])
+          r_acme.each(&.release)
+
+          r_globex = session.collect(session.sql("SELECT trace_id FROM globex ORDER BY trace_id"))
+          collect_string_col(r_globex, "trace_id").should eq(["tr-g1", "tr-g2"])
+          r_globex.each(&.release)
+
+          r_def = session.collect(session.sql("SELECT trace_id FROM def_t"))
+          collect_string_col(r_def, "trace_id").should be_empty
+          r_def.each(&.release)
+
+          # Reactive hot_max_age_ns & hot_max_bytes triggers
+          tbl.needs_flush?(tenant_id: "acme", now_ns: 10_500_000_000_i64).should be_false
+          tbl.needs_flush?(tenant_id: "acme", now_ns: 12_000_000_000_i64).should be_true
+
+          # flush_to_cold(pool) with tenant_id=nil flushes EACH tenant into its OWN tenant-tagged cold file & manifest!
+          tbl.flush_to_cold(pool).should eq(4_i64)
+          tbl.hot_row_count("acme").should eq(0_i64)
+          tbl.hot_row_count("globex").should eq(0_i64)
+          tbl.discover_cold_files(tenant_id: "acme").size.should eq(1)
+          tbl.discover_cold_files(tenant_id: "globex").size.should eq(1)
+          tbl.discover_cold_files(tenant_id: "default").should be_empty
+
+          # Per-tenant manifest paths exist under _manifest/tenants/{tid}/latest.json
+          store.exists?("pb/mt_hot/_manifest/tenants/acme/latest.json").should be_true
+          store.exists?("pb/mt_hot/_manifest/tenants/globex/latest.json").should be_true
+          store.exists?("pb/mt_hot/_manifest/latest.json").should be_false
+
+          # Add new hot row for globex, then delete_tenant("globex") -> purges BOTH hot AND cold!
+          b_g_hot = Querious::Columnar::RecordBatch.new(mt_schema, [
+            Querious::Columnar::Int64Array.from_values([500_i64], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["globex"], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["tr-g3-hot"], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["hot-secret"], pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          tbl.append(b_g_hot, tenant_id: "globex")
+          b_g_hot.release
+          tbl.hot_row_count("globex").should eq(1_i64)
+
+          tbl.delete_tenant("globex").should eq(1)
+          tbl.hot_row_count("globex").should eq(0_i64)
+          r_g_after = session.collect(session.sql("SELECT trace_id FROM globex"))
+          collect_string_col(r_g_after, "trace_id").should be_empty
+          r_g_after.each(&.release)
+
+          # acme is completely unaffected!
+          r_a_after = session.collect(session.sql("SELECT trace_id FROM acme ORDER BY trace_id"))
+          collect_string_col(r_a_after, "trace_id").should eq(["tr-a1", "tr-a2"])
+          r_a_after.each(&.release)
+        ensure
+          tbl.release
+        end
+
+        # Verify non-blocking auto_flush triggers background flush on threshold
+        af_cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "auto_flush_tbl",
+          node_id: "n1",
+          hot_max_rows: 2_i64,
+          auto_flush: true,
+        )
+        af_tbl = Querious::Tiered::TieredTable.new(mt_schema, store, af_cfg, auto_flush_pool: pool)
+        begin
+          b_af = Querious::Columnar::RecordBatch.new(mt_schema, [
+            Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["default", "default"], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["af-1", "af-2"], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["x", "y"], pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          af_tbl.append(b_af)
+          b_af.release
+
+          # Poll briefly for background auto-flush fiber to finish
+          50.times do
+            break if af_tbl.discover_cold_files.size >= 1 && af_tbl.hot_row_count == 0_i64
+            sleep 5.milliseconds
+          end
+          af_tbl.discover_cold_files.size.should eq(1)
+          af_tbl.hot_row_count.should eq(0_i64)
+        ensure
+          af_tbl.release
+        end
+      end
+    end
+
+    it "preserves tenant_id in ObjectWal framing across QWAL & SequinsBincode with 1 MiB default group-commit and background timer flush" do
+      Querious::Tiered::ObjectWal::DEFAULT_GROUP_COMMIT_BYTES.should eq(1_048_576_i64)
+
+      [Querious::Tiered::WalFormat::Qwal, Querious::Tiered::WalFormat::SequinsBincode].each do |fmt|
+        store = Querious::IOStore::MemoryObjectStore.new
+        wal = Querious::Tiered::ObjectWal.new(
+          store,
+          node_id: "wal-mt-#{fmt}",
+          format: fmt,
+          group_commit_bytes: 1_048_576_i64,
+          group_commit_interval: 25.milliseconds,
+        )
+        begin
+          wal.append("logs", "p0".to_slice, timestamp_ns: 100_i64) # default tenant
+          wal.append("logs", "p1".to_slice, timestamp_ns: 200_i64, tenant_id: "tenant-alpha")
+          wal.append("traces", "p2".to_slice, timestamp_ns: 300_i64, tenant_id: "tenant-beta")
+
+          # Background timer flushes without explicit sync!
+          40.times do
+            break if wal.segment_writes_count >= 1_i64
+            sleep 10.milliseconds
+          end
+          wal.segment_writes_count.should be >= 1_i64
+        ensure
+          wal.close
+        end
+
+        # Reopen fresh ObjectWal and verify exact tenant_id restoration!
+        wal2 = Querious::Tiered::ObjectWal.new(store, node_id: "wal-mt-#{fmt}", format: fmt)
+        replayed = [] of Querious::Tiered::WalEntry
+        wal2.replay { |e| replayed << e }
+        replayed.size.should eq(3)
+        replayed.map(&.tenant_id).should eq(["default", "tenant-alpha", "tenant-beta"])
+        replayed.map { |e| String.new(e.payload) }.should eq(["p0", "p1", "p2"])
+        wal2.corrupt_entries_count.should eq(0_i64)
+      end
+    end
+
+    it "eliminates infinite compaction loop (>=75% target size skipped), compacts tombstoned files, and supports sharded bucket_filter" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = make_events_schema
+        hour_ns = 3_600_000_000_000_i64
+
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "no_loop",
+          node_id: "c1",
+          time_column: "ts",
+          compaction_bucket_ns: hour_ns,
+          target_cold_file_bytes: 100_000_i64,
+          compaction_grace_period: 0.seconds,
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+
+        begin
+          # Create 2 small files in bucket 1 and 2 small files in bucket 2
+          [1_i64, 2_i64].each do |bkt|
+            2.times do |i|
+              b = make_events_batch(schema, pool, [bkt * hour_ns + i.to_i64 * 10_i64], ["b#{bkt}-#{i}"], ["svc"], ["msg"], [1_i64])
+              tbl.append(b)
+              b.release
+              tbl.flush_to_cold(pool)
+            end
+          end
+          tbl.discover_cold_files.size.should eq(4)
+
+          # Sharded compaction with bucket_filter: ONLY compact bucket 1!
+          c1 = tbl.compact_cold(
+            pool,
+            min_files: 2,
+            bucket_filter: ->(_tid : String, bid : Int64) { bid == 1_i64 },
+          )
+          c1.should eq(2)
+          tbl.discover_cold_files.size.should eq(3) # 1 compacted in bucket 1 + 2 untouched in bucket 2
+
+          # Now compact bucket 2 with a small target_file_bytes so resulting files are >= 75% target size
+          c2 = tbl.compact_cold(
+            pool,
+            min_files: 2,
+            bucket_filter: ->(_tid : String, bid : Int64) { bid == 2_i64 },
+          )
+          c2.should eq(2)
+          tbl.discover_cold_files.size.should eq(2)
+
+          # Add another file in bucket 1 so there are 2 files in bucket 1, both >= 75% of tiny target_file_bytes=200
+          b_extra = make_events_batch(schema, pool, [hour_ns + 500_i64], ["b1-extra"], ["svc"], ["msg"], [1_i64])
+          tbl.append(b_extra)
+          b_extra.release
+          tbl.flush_to_cold(pool)
+
+          # With target_file_bytes=200 (75% = 150B), both parquet files are > 150B -> ZERO re-compaction!
+          tbl.compact_cold(pool, min_files: 2, target_file_bytes: 200_i64).should eq(0)
+
+          # Mark a tombstone on one large file -> compaction DOES rewrite that tombstoned file!
+          target_path = tbl.discover_cold_files.first
+          tbl.delete_rows(target_path, [0_i64]).should eq(1)
+          tbl.compact_cold(pool, min_files: 2, target_file_bytes: 200_i64).should eq(1)
+        ensure
+          tbl.release
+        end
+      end
+    end
+
+    it "truncates ColumnStatSummary strings to 64 bytes, prevents backwards latest.json overwrites, caches ManifestStore#load_latest, and tracks atomic CAS retries" do
+      with_checked_pool do |pool|
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: false),
+        ])
+        huge_a = "a" * 5_000
+        huge_z = "z" * 5_000
+        b = Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Utf8ViewArray.from_values([huge_a, huge_z], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+        begin
+          stats = Querious::Tiered::ColumnStatSummary.compute_for_batch(b)
+          bs = stats["body"]
+          bs.min_str.not_nil!.bytesize.should be <= 64
+          bs.max_str.not_nil!.bytesize.should be <= 64
+          (bs.min_str.not_nil! <= huge_a).should be_true
+          (bs.max_str.not_nil! >= huge_z).should be_true
+        ensure
+          b.release
+        end
+
+        # ManifestStore TTL cache + invalidation on local commit + concurrent atomic CAS retries
+        base = Querious::IOStore::MemoryObjectStore.new
+        counting = GetCountingObjectStore.new(base)
+        ms = Querious::Tiered::ManifestStore.new(counting, "tbl/_manifest", cache_ttl: 5.seconds, base_backoff_ms: 1)
+
+        ms.commit do |m|
+          m.files << Querious::Tiered::ManifestFileEntry.new(path: "f1.parquet")
+          m
+        end
+
+        counting.reset_gets
+        s1 = ms.load_latest.not_nil!
+        s1.snapshot_id.should eq(1_u64)
+        gets_after_first = counting.get_calls
+        gets_after_first.should be > 0
+
+        # Second load_latest within TTL hits in-memory cache (0 store GETs!)
+        s2 = ms.load_latest.not_nil!
+        s2.snapshot_id.should eq(1_u64)
+        counting.get_calls.should eq(gets_after_first)
+
+        # Local commit immediately invalidates cache!
+        ms.commit do |m|
+          m.files << Querious::Tiered::ManifestFileEntry.new(path: "f2.parquet")
+          m
+        end
+        s3 = ms.load_latest.not_nil!
+        s3.snapshot_id.should eq(2_u64)
+        s3.files.size.should eq(2)
+
+        # Concurrent CAS commits across 8 fibers -> all succeed cleanly, monotonic latest.json!
+        done = Channel(Nil).new(8)
+        8.times do |i|
+          spawn do
+            ms_worker = Querious::Tiered::ManifestStore.new(base, "tbl/_manifest", cache_ttl: 0.seconds, base_backoff_ms: 1)
+            ms_worker.commit(max_retries: 64) do |m|
+              m.files << Querious::Tiered::ManifestFileEntry.new(path: "concurrent-#{i}.parquet")
+              m
+            end
+            done.send(nil)
+          end
+        end
+        8.times { done.receive }
+
+        final_snap = ms.load_latest(bypass_cache: true).not_nil!
+        final_snap.snapshot_id.should eq(10_u64)
+        final_snap.files.size.should eq(10)
+        latest_snap = Querious::Tiered::TableManifest.from_json(String.new(base.get(ms.latest_path)))
+        latest_snap.snapshot_id.should eq(10_u64)
+      end
+    end
+
+    it "writes sorted cold files, runs multi-partition prefetched TieredScanExec, supports assigned_files splits, enforces scan_bytes_limit, and gracefully skips missing files" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = make_events_schema
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "sorted_par",
+          node_id: "n1",
+          time_column: "ts",
+          sort_columns: ["service", "ts"],
+          scan_prefetch: 2,
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+
+        begin
+          # 1. Flush unsorted batch -> verify cold file is physically sorted by (service, ts)!
+          b_unsorted = make_events_batch(
+            schema,
+            pool,
+            [300_i64, 100_i64, 200_i64, 50_i64],
+            ["t1", "t2", "t3", "t4"],
+            ["z-svc", "a-svc", "z-svc", "a-svc"],
+            ["m1", "m2", "m3", "m4"],
+            [1_i64, 2_i64, 3_i64, 4_i64],
+          )
+          tbl.append(b_unsorted)
+          b_unsorted.release
+          tbl.flush_to_cold(pool).should eq(4_i64)
+
+          cold0 = tbl.discover_cold_files.first
+          ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          pq_meta = Querious::IOFormat::Parquet::Reader.read_metadata(store, cold0)
+          raw_batches = Querious::IOFormat::Parquet::ParquetScanExec.new(store, cold0, pq_meta, schema).execute(0, ctx).collect_batches
+          collect_string_col(raw_batches, "service").should eq(["a-svc", "a-svc", "z-svc", "z-svc"])
+          collect_int64_col(raw_batches, "ts").should eq([50_i64, 100_i64, 200_i64, 300_i64])
+          raw_batches.each(&.release)
+
+          # Flush 5 more files so we have 6 cold files total (24 rows)
+          5.times do |i|
+            base_t = (i + 1).to_i64 * 1000_i64
+            b = make_events_batch(
+              schema,
+              pool,
+              [base_t + 30_i64, base_t + 10_i64, base_t + 20_i64, base_t + 40_i64],
+              ["t-#{i}-1", "t-#{i}-2", "t-#{i}-3", "t-#{i}-4"],
+              ["svc-#{i % 2}", "svc-#{i % 2}", "svc-#{i % 2}", "svc-#{i % 2}"],
+              ["b", "b", "b", "b"],
+              [10_i64, 20_i64, 30_i64, 40_i64],
+            )
+            tbl.append(b)
+            b.release
+            tbl.flush_to_cold(pool)
+          end
+
+          all_files = tbl.discover_cold_files
+          all_files.size.should eq(6)
+
+          # 2. Multi-partition parallel SQL scan (with_target_partitions + bounded-channel prefetch!)
+          par_session = Querious::Session.new(Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4))
+          par_session.register_table("sorted_par", tbl)
+          q_par = par_session.sql("SELECT COUNT(*) AS cnt, SUM(latency_ms) AS tot FROM sorted_par")
+          phys = par_session.create_physical_plan(q_par)
+          phys.explain.should contain("partitions=4")
+          res = par_session.collect(q_par)
+          begin
+            res[0]["cnt"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(24_i64)
+            res[0]["tot"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(10_i64 + 5_i64 * 100_i64)
+          ensure
+            res.each(&.release)
+          end
+
+          # 3. Coordinator split assignment (`assigned_files`): 2 disjoint workers scan 3 files each with ZERO overlap!
+          split_a = all_files[0, 3].to_set
+          split_b = all_files[3, 3].to_set
+          s_w = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          s_w.register_table("worker_a", tbl.scoped(Querious::Tiered::QueryScope::ColdOnly, assigned_files: split_a))
+          s_w.register_table("worker_b", tbl.scoped(Querious::Tiered::QueryScope::ColdOnly, assigned_files: split_b))
+
+          ra = s_w.collect(s_w.sql("SELECT trace_id FROM worker_a"))
+          rb = s_w.collect(s_w.sql("SELECT trace_id FROM worker_b"))
+          ids_a = collect_string_col(ra, "trace_id")
+          ids_b = collect_string_col(rb, "trace_id")
+          ra.each(&.release)
+          rb.each(&.release)
+          ids_a.size.should eq(12)
+          ids_b.size.should eq(12)
+          (ids_a.to_set & ids_b.to_set).should be_empty
+
+          # 4. Scan-byte budget enforcement raises ScanLimitError cleanly with zero leaks!
+          tight_s = Querious::Session.new(
+            Querious::RuntimeEnv.new(memory_pool: pool),
+            config: Querious::SessionConfig.new(scan_bytes_limit: 64_i64),
+          )
+          tight_s.register_table("tight_tiered", tbl)
+          expect_raises(Querious::ScanLimitError) do
+            tight_s.collect(tight_s.sql("SELECT trace_id, body FROM tight_tiered"))
+          end
+
+          # 5. Graceful NotFoundError skip if a cold file disappears between plan and execution
+          scan_exec = tbl.scan(nil, [] of Querious::LogicalExpr, nil)
+          store.delete(all_files.last)
+          after_del = scan_exec.execute(0, ctx).collect_batches
+          total_remaining = after_del.sum(&.row_count)
+          after_del.each(&.release)
+          total_remaining.should eq(20)
+        ensure
+          tbl.release
+        end
+      end
+    end
+
+    it "resolves trace_id point lookups in 1 TraceLookupIndex (.tidx) read instead of N serial .cidx reads" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = make_events_schema
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "otel_traces",
+          node_id: "n1",
+          cold_root: "obs",
+          time_column: "ts",
+          bloom_columns: ["trace_id"],
+          trace_id_column: "trace_id",
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session.register_table("otel_traces", tbl)
+
+        begin
+          base_day_ns = Time.utc(2026, 12, 16, 12, 0, 0).to_unix_ns.to_i64
+          25.times do |i|
+            b = make_events_batch(
+              schema,
+              pool,
+              [base_day_ns + i.to_i64 * 1_000_000_i64],
+              ["trace-needle-#{i}"],
+              ["checkout"],
+              ["span payload #{i}"],
+              [(i + 1).to_i64 * 5_i64],
+            )
+            tbl.append(b)
+            b.release
+            tbl.flush_to_cold(pool)
+          end
+
+          # Verify .tidx exists under _trace_index/{tenant_id}/{day_bucket}.tidx
+          day_bkt = Querious::Tiered::TraceIndexManager.day_bucket_for(base_day_ns)
+          tidx_path = tbl.trace_index.not_nil!.index_path("default", day_bkt)
+          tidx_path.should contain("_trace_index/default/#{day_bkt}.tidx")
+          store.exists?(tidx_path).should be_true
+
+          # Cold-cache point lookup: MUST do 1 .tidx read and <= 1 .cidx read (NOT 25!)
+          tbl.trace_index.not_nil!.invalidate_cache
+          tbl.trace_index.not_nil!.reset_metrics
+          tbl.reset_cidx_reads_count
+
+          q = session.sql("SELECT trace_id, body FROM otel_traces WHERE trace_id = 'trace-needle-17'")
+          phys = session.create_physical_plan(q)
+          phys.explain.should contain("cold_files=1/25 pruned=24")
+
+          rows = session.collect(q)
+          collect_string_col(rows, "trace_id").should eq(["trace-needle-17"])
+          collect_string_col(rows, "body").should eq(["span payload 17"])
+          rows.each(&.release)
+
+          tbl.trace_index.not_nil!.reads_count.should eq(1_i64)
+          tbl.cidx_reads_count.should be <= 1_i64
+        ensure
+          tbl.release
+        end
+      end
+    end
+
+    it "computes, persists, selects, and merges pre-aggregated metric rollups (1m/5m/1h) via RollupManager" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        rcfg = Querious::Tiered::RollupConfig.new(
+          table_name: "cpu_metrics",
+          cold_root: "tsdb",
+        )
+        mgr = Querious::Tiered::RollupManager.new(store, rcfg, node_id: "ingester-1")
+
+        # Verify automatic tier selection across short, 12h, 7d, 30d, 90d, 1y windows
+        hour_ns = Querious::Tiered::RollupConfig::ONE_HOUR_NS
+        day_ns = Querious::Tiered::RollupConfig::ONE_DAY_NS
+        mgr.select_rollup_tier(1_i64 * hour_ns).should be_nil
+        mgr.select_rollup_tier(12_i64 * hour_ns).not_nil!.name.should eq("1m")
+        mgr.select_rollup_tier(7_i64 * day_ns).not_nil!.name.should eq("5m")
+        mgr.select_rollup_tier(30_i64 * day_ns).not_nil!.name.should eq("1h")
+        mgr.select_rollup_tier(90_i64 * day_ns).not_nil!.name.should eq("1h")
+        mgr.select_rollup_tier(365_i64 * day_ns).not_nil!.name.should eq("1h")
+
+        raw_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("series_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("value", Querious::Columnar::DataType.float64, nullable: false),
+        ])
+
+        t0 = 1_700_000_000_000_000_000_i64
+        hour_base = (t0 // hour_ns) * hour_ns
+
+        # Batch 1: 3 samples in hour_base for host-1 (values: 10.0, 40.0, 20.0)
+        b1 = Querious::Columnar::RecordBatch.new(raw_schema, [
+          Querious::Columnar::Int64Array.from_values([hour_base + 1_000_i64, hour_base + 2_000_i64, hour_base + 3_000_i64], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["acme", "acme", "acme"], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["host-1", "host-1", "host-1"], pool: pool),
+          Querious::Columnar::Float64Array.from_values([10.0, 40.0, 20.0], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+
+        # Batch 2: overlapping sample in same hour_base (value: 5.0 at later ts -> new min=5.0, last=5.0) + second hour
+        b2 = Querious::Columnar::RecordBatch.new(raw_schema, [
+          Querious::Columnar::Int64Array.from_values([hour_base + 120_000_000_000_i64, hour_base + hour_ns + 5_000_i64], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["acme", "acme"], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["host-1", "host-1"], pool: pool),
+          Querious::Columnar::Float64Array.from_values([5.0, 99.5], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+
+        begin
+          paths1 = mgr.ingest_batch(b1, pool, tenant_id: "acme")
+          paths2 = mgr.ingest_batch(b2, pool, tenant_id: "acme")
+          paths1.keys.sort.should eq(["1h", "1m", "5m"])
+          paths1["1h"].should contain("_rollups/1h/")
+          paths2["1h"].should contain("_rollups/1h/")
+          mgr.list_rollup_files("1h", tenant_id: "acme").size.should eq(2)
+
+          # Query 30-day range -> automatically picks "1h" tier and merges overlapping hour_base across both files!
+          res = mgr.query_rollup(
+            start_ns: hour_base,
+            end_ns: hour_base + 30_i64 * day_ns,
+            pool: pool,
+            tenant_id: "acme",
+            series_id: "host-1",
+          )
+          begin
+            res.row_count.should eq(2)
+            res["bucket_start_ns"].as(Querious::Columnar::Int64Array).to_a.should eq([hour_base, hour_base + hour_ns])
+            res["min_val"].as(Querious::Columnar::Float64Array).to_a.should eq([5.0, 99.5])
+            res["max_val"].as(Querious::Columnar::Float64Array).to_a.should eq([40.0, 99.5])
+            res["sum_val"].as(Querious::Columnar::Float64Array).to_a.should eq([75.0, 99.5])
+            res["count_val"].as(Querious::Columnar::Int64Array).to_a.should eq([4_i64, 1_i64])
+            res["last_val"].as(Querious::Columnar::Float64Array).to_a.should eq([5.0, 99.5])
+          ensure
+            res.release
+          end
+        ensure
+          b1.release
+          b2.release
+        end
+      end
+    end
+  end
+end
+
+private class GetCountingObjectStore
+  include Querious::IOStore::ObjectStore
+
+  getter get_calls = 0
+
+  def initialize(@inner : Querious::IOStore::MemoryObjectStore)
+  end
+
+  def reset_gets : Nil
+    @get_calls = 0
+  end
+
+  def get(path : String) : Bytes
+    @get_calls += 1
+    @inner.get(path)
+  end
+
+  def get_if_exists(path : String) : Bytes?
+    @get_calls += 1
+    @inner.get_if_exists(path)
+  end
+
+  def get_range(path : String, offset : Int64, length : Int64) : Bytes
+    @inner.get_range(path, offset, length)
+  end
+
+  def head_size(path : String) : Int64
+    @inner.head_size(path)
+  end
+
+  def put(path : String, data : Bytes) : Nil
+    @inner.put(path, data)
+  end
+
+  def put_if_absent(path : String, data : Bytes) : Bool
+    @inner.put_if_absent(path, data)
+  end
+
+  def list(prefix : String = "") : Array(String)
+    @inner.list(prefix)
+  end
+
+  def exists?(path : String) : Bool
+    @inner.exists?(path)
+  end
+
+  def delete(path : String) : Nil
+    @inner.delete(path)
+  end
+
+  def delete_many(paths : Array(String)) : Int32
+    @inner.delete_many(paths)
+  end
 end
 
 private class ListCountingObjectStore

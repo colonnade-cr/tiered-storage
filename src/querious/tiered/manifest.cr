@@ -9,6 +9,8 @@ module Querious
     struct ColumnStatSummary
       include JSON::Serializable
 
+      MAX_STAT_STRING_BYTES = 64
+
       property min_i64 : Int64? = nil
       property max_i64 : Int64? = nil
       property min_f64 : Float64? = nil
@@ -26,6 +28,50 @@ module Querious
         @max_str : String? = nil,
         @null_count : Int64 = 0_i64,
       )
+      end
+
+      # Truncates a string to at most `max_bytes` UTF-8 bytes without splitting
+      # a multi-byte character. The result is lexicographically `<= s` (sound lower bound).
+      def self.truncate_min_str(s : String, max_bytes : Int32 = MAX_STAT_STRING_BYTES) : String
+        return s if s.bytesize <= max_bytes
+        utf8_prefix(s, max_bytes)
+      end
+
+      # Truncates a string to at most `max_bytes` UTF-8 bytes and increments the
+      # trailing character so the result is lexicographically `>= s` (sound upper bound
+      # that never causes false-negative pruning).
+      def self.truncate_max_str(s : String, max_bytes : Int32 = MAX_STAT_STRING_BYTES) : String?
+        return s if s.bytesize <= max_bytes
+        prefix = utf8_prefix(s, max_bytes)
+        chars = prefix.chars
+        i = chars.size - 1
+        while i >= 0
+          cp = chars[i].ord
+          if cp < 0x10FFFF
+            next_cp = cp + 1
+            # Skip UTF-16 surrogate range
+            next_cp = 0xE000 if next_cp == 0xD800
+            candidate = String.build do |io|
+              i.times { |k| io << chars[k] }
+              io << next_cp.chr
+            end
+            return candidate if candidate.bytesize <= max_bytes
+          end
+          i -= 1
+        end
+        nil
+      end
+
+      private def self.utf8_prefix(s : String, max_bytes : Int32) : String
+        return "" if max_bytes <= 0
+        bytes = s.to_slice
+        return s if bytes.size <= max_bytes
+        # Walk back from max_bytes so we never cut inside a UTF-8 continuation byte (10xxxxxx)
+        cut = max_bytes
+        while cut > 0 && (bytes[cut] & 0xC0_u8) == 0x80_u8
+          cut -= 1
+        end
+        String.new(bytes[0, cut])
       end
 
       def self.compute_for_batch(batch : Columnar::RecordBatch) : Hash(String, ColumnStatSummary)
@@ -109,7 +155,11 @@ module Querious
                 mx_str = v if mx_str.nil? || v > mx_str
               end
             end
-            out[field.name] = new(min_str: mn_str, max_str: mx_str, null_count: nulls)
+            out[field.name] = new(
+              min_str: mn_str ? truncate_min_str(mn_str) : nil,
+              max_str: mx_str ? truncate_max_str(mx_str) : nil,
+              null_count: nulls,
+            )
           else
             rc.times do |i|
               phys = sel ? sel[i].to_i32 : i
@@ -357,13 +407,41 @@ module Querious
     # under `{manifest_dir}/latest.json` and immutable `{manifest_dir}/v<N>.json`
     # snapshots committed atomically via `ObjectStore#put_if_absent`.
     class ManifestStore
-      LATEST_FILE = "latest.json"
+      LATEST_FILE             = "latest.json"
+      DEFAULT_CACHE_TTL       = 1.second
+      DEFAULT_BASE_BACKOFF_MS =   2
+      DEFAULT_MAX_BACKOFF_MS  = 200
 
       getter store : IOStore::ObjectStore
       getter manifest_dir : String
-      getter cas_retries_total : Int64 = 0_i64
+      getter cache_ttl : Time::Span
 
-      def initialize(@store : IOStore::ObjectStore, @manifest_dir : String)
+      @cas_retries_total = Atomic(Int64).new(0_i64)
+      @cache_mutex = Mutex.new
+      @latest_write_mutex = Mutex.new
+      @cached_manifest : TableManifest? = nil
+      @cached_at : Time::Instant? = nil
+      @base_backoff_ms : Int32
+      @max_backoff_ms : Int32
+
+      def initialize(
+        @store : IOStore::ObjectStore,
+        @manifest_dir : String,
+        @cache_ttl : Time::Span = DEFAULT_CACHE_TTL,
+        @base_backoff_ms : Int32 = DEFAULT_BASE_BACKOFF_MS,
+        @max_backoff_ms : Int32 = DEFAULT_MAX_BACKOFF_MS,
+      )
+      end
+
+      def cas_retries_total : Int64
+        @cas_retries_total.get
+      end
+
+      def invalidate_cache : Nil
+        @cache_mutex.synchronize do
+          @cached_manifest = nil
+          @cached_at = nil
+        end
       end
 
       def latest_path : String
@@ -374,16 +452,28 @@ module Querious
         StorePaths.join(@manifest_dir, "v#{snapshot_id}.json")
       end
 
-      # Reads the latest committed `TableManifest` snapshot in O(1) object-store GETs,
-      # advancing forward if a newer `v<N+1>.json` was committed via `put_if_absent`
-      # before `latest.json` was updated. Returns `nil` if no manifest exists yet.
-      def load_latest : TableManifest?
+      # Reads the latest committed `TableManifest` snapshot in O(1) object-store GETs
+      # using single-RPC `get_if_exists`, advancing forward if a newer `v<N+1>.json`
+      # was committed via `put_if_absent` before `latest.json` was updated.
+      # Cached for `cache_ttl` (default 1s) and invalidated immediately on local commit.
+      # Returns `nil` if no manifest exists yet.
+      def load_latest(bypass_cache : Bool = false) : TableManifest?
+        if !bypass_cache && @cache_ttl > Time::Span.zero
+          @cache_mutex.synchronize do
+            if (cached = @cached_manifest) && (at = @cached_at)
+              if (Time.instant - at) < @cache_ttl
+                return cached
+              end
+            end
+          end
+        end
+
         snap : TableManifest? = nil
         lp = latest_path
-        if @store.exists?(lp)
-          snap = TableManifest.from_json(String.new(@store.get(lp)))
-        elsif @store.exists?(version_path(1_u64))
-          snap = TableManifest.from_json(String.new(@store.get(version_path(1_u64))))
+        if raw = @store.get_if_exists(lp)
+          snap = TableManifest.from_json(String.new(raw))
+        elsif raw_v1 = @store.get_if_exists(version_path(1_u64))
+          snap = TableManifest.from_json(String.new(raw_v1))
         else
           return nil
         end
@@ -392,16 +482,24 @@ module Querious
         cur = snap.not_nil!
         loop do
           next_vp = version_path(cur.snapshot_id + 1_u64)
-          break unless @store.exists?(next_vp)
-          cur = TableManifest.from_json(String.new(@store.get(next_vp)))
+          next_raw = @store.get_if_exists(next_vp)
+          break unless next_raw
+          cur = TableManifest.from_json(String.new(next_raw))
+        end
+
+        if @cache_ttl > Time::Span.zero
+          @cache_mutex.synchronize do
+            @cached_manifest = cur
+            @cached_at = Time.instant
+          end
         end
         cur
       end
 
       # Atomically transforms and commits a new immutable `v<N>.json` snapshot using
-      # `ObjectStore#put_if_absent` CAS, retrying cleanly on concurrent conflicts.
-      # Validates `fencing_token` if provided (raising `IOStore::PreconditionFailedError`
-      # if the caller holds a stale token `< current.fencing_token`).
+      # `ObjectStore#put_if_absent` CAS, retrying with exponential backoff + jitter
+      # on concurrent conflicts. Validates `fencing_token` if provided (raising
+      # `IOStore::PreconditionFailedError` if stale).
       def commit(
         fencing_token : UInt64? = nil,
         max_retries : Int32 = 32,
@@ -409,7 +507,7 @@ module Querious
       ) : TableManifest
         attempt = 0
         while attempt < max_retries
-          cur = load_latest || TableManifest.new
+          cur = load_latest(bypass_cache: true) || TableManifest.new
           if ft = fencing_token
             if ft < cur.fencing_token
               raise IOStore::PreconditionFailedError.new(
@@ -432,15 +530,45 @@ module Querious
 
           json_bytes = candidate.to_json.to_slice
           if @store.put_if_absent(version_path(next_id), json_bytes)
-            @store.put(latest_path, json_bytes)
+            write_latest_monotonic(next_id, json_bytes)
+            invalidate_cache
             return candidate
           end
 
-          @cas_retries_total += 1_i64
+          @cas_retries_total.add(1_i64)
           attempt += 1
+          if attempt < max_retries && @base_backoff_ms > 0
+            exp = Math.min(attempt - 1, 10)
+            cap_ms = Math.min(@max_backoff_ms.to_i64, @base_backoff_ms.to_i64 * (1_i64 << exp))
+            delay_ms = Random.rand(1_i64..Math.max(1_i64, cap_ms))
+            sleep(delay_ms.milliseconds)
+          end
         end
 
         raise IOStore::PreconditionFailedError.new("TableManifest CAS commit failed after #{max_retries} retries")
+      end
+
+      # Prevents backwards `latest.json` overwrites under concurrent writers:
+      # only writes `latest.json` if no newer snapshot_id is already stored there.
+      private def write_latest_monotonic(new_snapshot_id : UInt64, json_bytes : Bytes) : Nil
+        @latest_write_mutex.synchronize do
+          lp = latest_path
+          if existing_raw = @store.get_if_exists(lp)
+            begin
+              existing_id = extract_snapshot_id(existing_raw)
+              return if existing_id && existing_id >= new_snapshot_id
+            rescue
+              # If existing latest.json is malformed, overwrite it cleanly
+            end
+          end
+          @store.put(lp, json_bytes)
+        end
+      end
+
+      private def extract_snapshot_id(raw : Bytes) : UInt64?
+        TableManifest.from_json(String.new(raw)).snapshot_id
+      rescue
+        nil
       end
 
       # Helper to serialize/deserialize external binary tombstone deletion vectors

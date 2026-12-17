@@ -18,12 +18,14 @@ module Querious
       getter tag : String
       getter timestamp_ns : Int64
       getter payload : Bytes
+      getter tenant_id : String
 
       def initialize(
         @seq : UInt64,
         @tag : String,
         @timestamp_ns : Int64,
         @payload : Bytes,
+        @tenant_id : String = "default",
       )
       end
     end
@@ -33,23 +35,29 @@ module Querious
     #
     # Uses group-commit buffering and **immutable micro-segments** to eliminate
     # O(N^2) full-segment rewrites on object stores: each flush writes a new
-    # immutable segment object once and never overwrites it.
+    # immutable segment object once and never overwrites it. Buffer swap happens
+    # under `@mutex`, while object-store PUTs execute outside `@mutex` so caller
+    # appends never stall behind in-flight I/O.
     #
-    # Supports IEEE CRC32 checksums on ALL formats (native `QWAL` and v2
-    # checksummed `SequinsBincode` trailer), remains backward-compatible reading
-    # legacy v1 unchecksummed `SequinsBincode` entries, and surfaces corrupt-entry
+    # Supports IEEE CRC32 checksums and `tenant_id` framing on ALL formats
+    # (native `QWAL`/`QWA2` and checksummed v2/v3 `SequinsBincode`), remains
+    # backward-compatible reading legacy v1/v2 entries, and surfaces corrupt-entry
     # counters instead of silently swallowing errors.
     class ObjectWal
-      ENTRY_MAGIC           = 0x5157414C_u32 # "QWAL"
-      HEADER_SIZE           =             28 # 4 magic + 8 seq + 8 ts + 4 tag_len + 4 payload_len
-      CRC_SIZE              =              4
-      BINCODE_FIXED_HEADER  =             25 # 8 seq + 8 ts + 1 tag + 8 proto_len
-      SEGMENT_PREFIX        = "segment_"
-      SEGMENT_SUFFIX        = ".wal"
-      WATERMARK_TEXT_FILE   = "watermark.txt"
+      ENTRY_MAGIC          = 0x5157414C_u32 # "QWAL" (v1, tenant_id = "default")
+      ENTRY_MAGIC_V2       = 0x51574132_u32 # "QWA2" (v2, carries tenant_id)
+      HEADER_SIZE          =             28 # 4 magic + 8 seq + 8 ts + 4 tag_len + 4 payload_len
+      HEADER_SIZE_V2       =             32 # 4 magic + 8 seq + 8 ts + 4 tag_len + 4 tenant_len + 4 payload_len
+      CRC_SIZE             =              4
+      BINCODE_FIXED_HEADER =             25 # 8 seq + 8 ts + 1 tag + 8 proto_len
+      BINCODE_TENANT_MAGIC = 0x54454E33_u32 # "TEN3" (v3 SequinsBincode tenant extension)
+      SEGMENT_PREFIX       = "segment_"
+      SEGMENT_SUFFIX       = ".wal"
+      WATERMARK_TEXT_FILE  = "watermark.txt"
       WATERMARK_BINARY_FILE = "watermark"
 
-      DEFAULT_GROUP_COMMIT_BYTES = 64_i64 * 1024 # 64 KiB micro-segment batching
+      DEFAULT_GROUP_COMMIT_BYTES    = 1_048_576_i64 # 1 MiB micro-segment batching
+      DEFAULT_GROUP_COMMIT_INTERVAL = 50.milliseconds
 
       getter store : IOStore::ObjectStore
       getter node_id : String
@@ -62,6 +70,7 @@ module Querious
       getter? bincode_checksum : Bool
 
       @mutex = Mutex.new
+      @io_mutex = Mutex.new
       @next_seq : UInt64 = 1_u64
       @next_segment_num : UInt64 = 1_u64
       @pending_buf = IO::Memory.new
@@ -71,6 +80,9 @@ module Querious
       @corrupt_entries_count = Atomic(Int64).new(0_i64)
       @segment_writes_count = Atomic(Int64).new(0_i64)
       @bytes_written_total = Atomic(Int64).new(0_i64)
+      @closed = Atomic(Bool).new(false)
+      @bg_stop : Channel(Nil)? = nil
+      @bg_done : Channel(Nil)? = nil
 
       def initialize(
         @store : IOStore::ObjectStore,
@@ -80,12 +92,34 @@ module Querious
         @format : WalFormat = WalFormat::Qwal,
         @include_legacy_root_wal : Bool = false,
         @group_commit_bytes : Int64 = DEFAULT_GROUP_COMMIT_BYTES,
-        @group_commit_interval : Time::Span? = nil,
+        group_commit_interval : Time::Span? = nil,
         @bincode_checksum : Bool = true,
+        enable_background_flush : Bool = false,
       )
         raise ArgumentError.new("max_segment_bytes must be > 0") if @max_segment_bytes <= 0_i64
         raise ArgumentError.new("group_commit_bytes must be >= 0") if @group_commit_bytes < 0_i64
+        @group_commit_interval = group_commit_interval || (enable_background_flush ? DEFAULT_GROUP_COMMIT_INTERVAL : nil)
         recover_next_seq
+        if iv = @group_commit_interval
+          if iv > Time::Span.zero
+            start_background_flusher(iv)
+          end
+        end
+      end
+
+      # Stops any background flush fiber and synchronously flushes remaining buffered entries.
+      def close : Nil
+        return if @closed.swap(true)
+        if stop = @bg_stop
+          begin
+            stop.close
+          rescue Channel::ClosedError
+          end
+        end
+        if done = @bg_done
+          done.receive?
+        end
+        sync
       end
 
       def corrupt_entries_count : Int64
@@ -129,8 +163,8 @@ module Querious
       # Returns all WAL segment object paths in ascending order.
       # Flushes any pending buffered entries first so callers observe all appended records.
       def segment_paths : Array(String)
-        @mutex.synchronize do
-          flush_pending_unlocked if @pending_count > 0
+        sync
+        @io_mutex.synchronize do
           list_all_segment_paths_unlocked
         end
       end
@@ -163,15 +197,19 @@ module Querious
 
       # Buffers an entry in memory and flushes an immutable micro-segment once
       # the effective group-commit size (`min(group_commit_bytes, max_segment_bytes)`)
-      # or `group_commit_interval` threshold is reached. Never rewrites an already
-      # uploaded segment!
+      # or `group_commit_interval` threshold is reached. Object-store PUTs execute
+      # outside `@mutex` (and asynchronously when background flushing is active)
+      # so caller appends never stall behind in-flight I/O. Never rewrites an
+      # already uploaded segment!
       def append(
         tag : String,
         payload : Bytes,
         timestamp_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+        tenant_id : String = "default",
       ) : UInt64
-        @mutex.synchronize do
-          seq = buffer_entry_unlocked(tag, payload, timestamp_ns)
+        snapshot : {String, Bytes, Int32}? = nil
+        seq = @mutex.synchronize do
+          s = buffer_entry_unlocked(tag, payload, timestamp_ns, tenant_id)
 
           threshold = effective_flush_threshold_bytes
           should_flush = (@pending_buf.size.to_i64 >= threshold)
@@ -179,32 +217,89 @@ module Querious
             should_flush = (Time.instant - since) >= iv
           end
 
-          flush_pending_unlocked if should_flush
-          seq
+          snapshot = take_pending_snapshot_unlocked if should_flush
+          s
         end
+
+        if snap = snapshot
+          if @bg_stop && !@closed.get
+            spawn { write_segment_snapshot(snap) }
+          else
+            write_segment_snapshot(snap)
+          end
+        end
+        seq
       end
 
       # Group-commits multiple `{tag, payload, timestamp_ns}` entries in a single
       # immutable micro-segment flush.
-      def append_batch(entries : Array({String, Bytes, Int64})) : Array(UInt64)
+      def append_batch(
+        entries : Array({String, Bytes, Int64}),
+        tenant_id : String = "default",
+      ) : Array(UInt64)
         return [] of UInt64 if entries.empty?
-        @mutex.synchronize do
-          seqs = Array(UInt64).new(entries.size)
+        snapshots = [] of {String, Bytes, Int32}
+        seqs = @mutex.synchronize do
+          out = Array(UInt64).new(entries.size)
           entries.each do |tag, payload, ts|
-            seqs << buffer_entry_unlocked(tag, payload, ts)
+            out << buffer_entry_unlocked(tag, payload, ts, tenant_id)
             if @pending_buf.size.to_i64 >= @max_segment_bytes
-              flush_pending_unlocked
+              if snap = take_pending_snapshot_unlocked
+                snapshots << snap
+              end
             end
           end
-          flush_pending_unlocked if @pending_count > 0
-          seqs
+          if @pending_count > 0
+            if snap = take_pending_snapshot_unlocked
+              snapshots << snap
+            end
+          end
+          out
         end
+
+        snapshots.each { |snap| write_segment_snapshot(snap) }
+        seqs
+      end
+
+      # Group-commits multiple `{tag, payload, timestamp_ns, tenant_id}` entries
+      # in a single immutable micro-segment flush.
+      def append_batch(entries : Array({String, Bytes, Int64, String})) : Array(UInt64)
+        return [] of UInt64 if entries.empty?
+        snapshots = [] of {String, Bytes, Int32}
+        seqs = @mutex.synchronize do
+          out = Array(UInt64).new(entries.size)
+          entries.each do |tag, payload, ts, tid|
+            out << buffer_entry_unlocked(tag, payload, ts, tid)
+            if @pending_buf.size.to_i64 >= @max_segment_bytes
+              if snap = take_pending_snapshot_unlocked
+                snapshots << snap
+              end
+            end
+          end
+          if @pending_count > 0
+            if snap = take_pending_snapshot_unlocked
+              snapshots << snap
+            end
+          end
+          out
+        end
+
+        snapshots.each { |snap| write_segment_snapshot(snap) }
+        seqs
       end
 
       # Explicitly flushes all buffered entries as a single immutable micro-segment.
       # Returns the number of entries flushed.
       def sync : Int32
-        @mutex.synchronize { flush_pending_unlocked }
+        snap = @mutex.synchronize { take_pending_snapshot_unlocked }
+        if snap
+          write_segment_snapshot(snap)
+          snap[2]
+        else
+          # Acquire and release @io_mutex to ensure any in-flight background flush has landed
+          @io_mutex.synchronize { }
+          0
+        end
       end
 
       # Replays all valid entries across all segments in ascending `seq` order
@@ -213,8 +308,8 @@ module Querious
       def replay(after_seq : UInt64 = 0_u64, &block : WalEntry ->) : Nil
         paths = segment_paths
         paths.each do |path|
-          next unless @store.exists?(path)
-          bytes = @store.get(path)
+          bytes = @store.get_if_exists(path)
+          next unless bytes
           parse_segment(bytes) do |entry|
             yield entry if entry.seq > after_seq
           end
@@ -224,12 +319,12 @@ module Querious
       # Deletes every WAL segment whose maximum valid entry sequence is
       # `<= durable_watermark`. Returns the number of deleted segments.
       def truncate_before(durable_watermark : UInt64) : Int32
-        @mutex.synchronize do
-          flush_pending_unlocked if @pending_count > 0
+        sync
+        @io_mutex.synchronize do
           to_delete = [] of String
           list_all_segment_paths_unlocked.each do |path|
-            next unless @store.exists?(path)
-            bytes = @store.get(path)
+            bytes = @store.get_if_exists(path)
+            next unless bytes
             max_seq = 0_u64
             has_entries = false
             parse_segment(bytes) do |entry|
@@ -249,8 +344,8 @@ module Querious
       end
 
       def persist_watermark(watermark : UInt64) : Nil
-        @mutex.synchronize do
-          flush_pending_unlocked if @pending_count > 0
+        sync
+        @io_mutex.synchronize do
           if @format.sequins_bincode?
             buf = Bytes.new(8)
             IO::ByteFormat::LittleEndian.encode(watermark, buf)
@@ -262,7 +357,7 @@ module Querious
       end
 
       def load_watermark : UInt64
-        @mutex.synchronize do
+        @io_mutex.synchronize do
           load_watermark_unlocked
         end
       end
@@ -292,7 +387,41 @@ module Querious
         Math.min(@group_commit_bytes, @max_segment_bytes)
       end
 
-      private def buffer_entry_unlocked(tag : String, payload : Bytes, timestamp_ns : Int64) : UInt64
+      private def start_background_flusher(interval : Time::Span) : Nil
+        stop = Channel(Nil).new
+        done = Channel(Nil).new(1)
+        @bg_stop = stop
+        @bg_done = done
+
+        spawn do
+          begin
+            loop do
+              select
+              when stop.receive?
+                break
+              when timeout(interval)
+                snap = @mutex.synchronize do
+                  if @pending_count > 0 && (since = @pending_since) && (Time.instant - since) >= interval
+                    take_pending_snapshot_unlocked
+                  else
+                    nil
+                  end
+                end
+                write_segment_snapshot(snap) if snap
+              end
+            end
+          ensure
+            done.send(nil) rescue nil
+          end
+        end
+      end
+
+      private def buffer_entry_unlocked(
+        tag : String,
+        payload : Bytes,
+        timestamp_ns : Int64,
+        tenant_id : String = "default",
+      ) : UInt64
         seq = @next_seq
         @next_seq += 1_u64
 
@@ -302,17 +431,19 @@ module Querious
         end
 
         if @format.sequins_bincode?
-          encode_bincode_entry(@pending_buf, seq, tag, timestamp_ns, payload)
+          encode_bincode_entry(@pending_buf, seq, tag, timestamp_ns, payload, tenant_id)
         else
-          encode_qwal_entry(@pending_buf, seq, tag, timestamp_ns, payload)
+          encode_qwal_entry(@pending_buf, seq, tag, timestamp_ns, payload, tenant_id)
         end
 
         @pending_count += 1
         seq
       end
 
-      private def flush_pending_unlocked : Int32
-        return 0 if @pending_count == 0
+      # Atomically detaches the buffered bytes under `@mutex` so object-store
+      # upload runs completely outside `@mutex`.
+      private def take_pending_snapshot_unlocked : {String, Bytes, Int32}?
+        return nil if @pending_count == 0
         count = @pending_count
         seg_id = if @format.sequins_bincode?
                    num = @next_segment_num
@@ -322,16 +453,24 @@ module Querious
                    @pending_first_seq
                  end
         path = segment_path(seg_id)
-        data = @pending_buf.to_slice
-        @store.put(path, data)
-        @segment_writes_count.add(1_i64)
-        @bytes_written_total.add(data.size.to_i64)
+        slice = @pending_buf.to_slice
+        copy = Bytes.new(slice.size)
+        slice.copy_to(copy) unless slice.empty?
 
         @pending_buf.clear
         @pending_count = 0
         @pending_first_seq = 0_u64
         @pending_since = nil
-        count
+        {path, copy, count}
+      end
+
+      private def write_segment_snapshot(snap : {String, Bytes, Int32}) : Nil
+        path, data, _count = snap
+        @io_mutex.synchronize do
+          @store.put(path, data)
+          @segment_writes_count.add(1_i64)
+          @bytes_written_total.add(data.size.to_i64)
+        end
       end
 
       private def load_watermark_unlocked : UInt64
@@ -356,8 +495,8 @@ module Querious
 
         best = 0_u64
         candidates.each do |path|
-          next unless @store.exists?(path)
-          raw = @store.get(path)
+          raw = @store.get_if_exists(path)
+          next unless raw
           val = decode_watermark_bytes(path, raw)
           best = val if val > best
         end
@@ -397,8 +536,8 @@ module Querious
 
         # Inspect the last segment (fast O(1) startup even with hundreds of segments) to find max_seq
         if last_path = paths.last?
-          if @store.exists?(last_path)
-            parse_segment(@store.get(last_path)) do |entry|
+          if raw = @store.get_if_exists(last_path)
+            parse_segment(raw) do |entry|
               max_seq = entry.seq if entry.seq > max_seq
             end
           end
@@ -414,17 +553,33 @@ module Querious
         tag : String,
         timestamp_ns : Int64,
         payload : Bytes,
+        tenant_id : String = "default",
       ) : Nil
         tag_bytes = tag.to_slice
-        frame_len = HEADER_SIZE + tag_bytes.size + payload.size
-        frame_io = IO::Memory.new(frame_len)
-        frame_io.write_bytes(ENTRY_MAGIC, IO::ByteFormat::LittleEndian)
-        frame_io.write_bytes(seq, IO::ByteFormat::LittleEndian)
-        frame_io.write_bytes(timestamp_ns, IO::ByteFormat::LittleEndian)
-        frame_io.write_bytes(tag_bytes.size.to_u32, IO::ByteFormat::LittleEndian)
-        frame_io.write_bytes(payload.size.to_u32, IO::ByteFormat::LittleEndian)
-        frame_io.write(tag_bytes) if tag_bytes.size > 0
-        frame_io.write(payload) if payload.size > 0
+        if tenant_id == "default"
+          frame_len = HEADER_SIZE + tag_bytes.size + payload.size
+          frame_io = IO::Memory.new(frame_len)
+          frame_io.write_bytes(ENTRY_MAGIC, IO::ByteFormat::LittleEndian)
+          frame_io.write_bytes(seq, IO::ByteFormat::LittleEndian)
+          frame_io.write_bytes(timestamp_ns, IO::ByteFormat::LittleEndian)
+          frame_io.write_bytes(tag_bytes.size.to_u32, IO::ByteFormat::LittleEndian)
+          frame_io.write_bytes(payload.size.to_u32, IO::ByteFormat::LittleEndian)
+          frame_io.write(tag_bytes) if tag_bytes.size > 0
+          frame_io.write(payload) if payload.size > 0
+        else
+          tenant_bytes = tenant_id.to_slice
+          frame_len = HEADER_SIZE_V2 + tag_bytes.size + tenant_bytes.size + payload.size
+          frame_io = IO::Memory.new(frame_len)
+          frame_io.write_bytes(ENTRY_MAGIC_V2, IO::ByteFormat::LittleEndian)
+          frame_io.write_bytes(seq, IO::ByteFormat::LittleEndian)
+          frame_io.write_bytes(timestamp_ns, IO::ByteFormat::LittleEndian)
+          frame_io.write_bytes(tag_bytes.size.to_u32, IO::ByteFormat::LittleEndian)
+          frame_io.write_bytes(tenant_bytes.size.to_u32, IO::ByteFormat::LittleEndian)
+          frame_io.write_bytes(payload.size.to_u32, IO::ByteFormat::LittleEndian)
+          frame_io.write(tag_bytes) if tag_bytes.size > 0
+          frame_io.write(tenant_bytes) if tenant_bytes.size > 0
+          frame_io.write(payload) if payload.size > 0
+        end
 
         frame_slice = frame_io.to_slice
         crc = Digest::CRC32.checksum(frame_slice)
@@ -434,9 +589,11 @@ module Querious
       end
 
       # Encodes Sequins bincode entry:
-      # - v2 checksummed (`@bincode_checksum == true`):
+      # - v3 multi-tenant checksummed (`tenant_id != "default"`):
+      #   `[u64 LE entry_len = 25 + proto_len + 8 + tenant_len + 4][u64 seq][u64 ts][u8 tag][u64 proto_len][proto][u32 "TEN3"][u32 tenant_len][tenant][u32 LE crc32]`
+      # - v2 checksummed (`@bincode_checksum == true`, `tenant_id == "default"`):
       #   `[u64 LE entry_len = 25 + proto_len + 4][u64 seq][u64 ts][u8 tag][u64 proto_len][proto][u32 LE crc32]`
-      # - legacy v1 (`@bincode_checksum == false`):
+      # - legacy v1 (`@bincode_checksum == false`, `tenant_id == "default"`):
       #   `[u64 LE entry_len = 25 + proto_len][u64 seq][u64 ts][u8 tag][u64 proto_len][proto]`
       private def encode_bincode_entry(
         io : IO::Memory,
@@ -444,17 +601,25 @@ module Querious
         tag : String,
         timestamp_ns : Int64,
         payload : Bytes,
+        tenant_id : String = "default",
       ) : Nil
-        body_len = BINCODE_FIXED_HEADER + payload.size
+        has_tenant = tenant_id != "default"
+        tenant_bytes = has_tenant ? tenant_id.to_slice : Bytes.empty
+        body_len = BINCODE_FIXED_HEADER + payload.size + (has_tenant ? (8 + tenant_bytes.size) : 0)
         body_io = IO::Memory.new(body_len)
         body_io.write_bytes(seq, IO::ByteFormat::LittleEndian)
         body_io.write_bytes(timestamp_ns.to_u64!, IO::ByteFormat::LittleEndian)
         body_io.write_byte(ObjectWal.tag_to_bincode_u8(tag))
         body_io.write_bytes(payload.size.to_u64, IO::ByteFormat::LittleEndian)
         body_io.write(payload) unless payload.empty?
+        if has_tenant
+          body_io.write_bytes(BINCODE_TENANT_MAGIC, IO::ByteFormat::LittleEndian)
+          body_io.write_bytes(tenant_bytes.size.to_u32, IO::ByteFormat::LittleEndian)
+          body_io.write(tenant_bytes) unless tenant_bytes.empty?
+        end
         body_slice = body_io.to_slice
 
-        if @bincode_checksum
+        if @bincode_checksum || has_tenant
           entry_len = (body_len + CRC_SIZE).to_u64
           crc = Digest::CRC32.checksum(body_slice)
           io.write_bytes(entry_len, IO::ByteFormat::LittleEndian)
@@ -473,7 +638,7 @@ module Querious
           return
         end
         first_u32 = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4])
-        if first_u32 == ENTRY_MAGIC
+        if first_u32 == ENTRY_MAGIC || first_u32 == ENTRY_MAGIC_V2
           parse_qwal_segment(bytes) { |e| yield e }
         else
           parse_bincode_segment(bytes) { |e| yield e }
@@ -485,53 +650,104 @@ module Querious
         total = bytes.size
 
         while pos < total
-          if pos + HEADER_SIZE + CRC_SIZE > total
+          if pos + 4 > total
             @corrupt_entries_count.add(1_i64)
             break
           end
 
           magic = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos, 4])
-          unless magic == ENTRY_MAGIC
+          if magic == ENTRY_MAGIC
+            if pos + HEADER_SIZE + CRC_SIZE > total
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+
+            seq = IO::ByteFormat::LittleEndian.decode(UInt64, bytes[pos + 4, 8])
+            timestamp_ns = IO::ByteFormat::LittleEndian.decode(Int64, bytes[pos + 12, 8])
+            tag_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 20, 4]).to_i64
+            payload_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 24, 4]).to_i64
+
+            if tag_len < 0 || payload_len < 0
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+
+            frame_len_i64 = HEADER_SIZE.to_i64 + tag_len + payload_len
+            if pos.to_i64 + frame_len_i64 + CRC_SIZE.to_i64 > total.to_i64
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+
+            frame_len = frame_len_i64.to_i32
+            frame_slice = bytes[pos, frame_len]
+            stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + frame_len, CRC_SIZE])
+            actual_crc = Digest::CRC32.checksum(frame_slice)
+            unless stored_crc == actual_crc
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+
+            tag_start = pos + HEADER_SIZE
+            tag = tag_len > 0 ? String.new(bytes[tag_start, tag_len.to_i32]) : ""
+
+            payload_start = tag_start + tag_len.to_i32
+            payload_copy = Bytes.new(payload_len.to_i32)
+            if payload_len > 0
+              bytes[payload_start, payload_len.to_i32].copy_to(payload_copy)
+            end
+
+            yield WalEntry.new(seq, tag, timestamp_ns, payload_copy, tenant_id: "default")
+            pos += frame_len + CRC_SIZE
+          elsif magic == ENTRY_MAGIC_V2
+            if pos + HEADER_SIZE_V2 + CRC_SIZE > total
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+
+            seq = IO::ByteFormat::LittleEndian.decode(UInt64, bytes[pos + 4, 8])
+            timestamp_ns = IO::ByteFormat::LittleEndian.decode(Int64, bytes[pos + 12, 8])
+            tag_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 20, 4]).to_i64
+            tenant_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 24, 4]).to_i64
+            payload_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 28, 4]).to_i64
+
+            if tag_len < 0 || tenant_len < 0 || payload_len < 0
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+
+            frame_len_i64 = HEADER_SIZE_V2.to_i64 + tag_len + tenant_len + payload_len
+            if pos.to_i64 + frame_len_i64 + CRC_SIZE.to_i64 > total.to_i64
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+
+            frame_len = frame_len_i64.to_i32
+            frame_slice = bytes[pos, frame_len]
+            stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + frame_len, CRC_SIZE])
+            actual_crc = Digest::CRC32.checksum(frame_slice)
+            unless stored_crc == actual_crc
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+
+            tag_start = pos + HEADER_SIZE_V2
+            tag = tag_len > 0 ? String.new(bytes[tag_start, tag_len.to_i32]) : ""
+
+            tenant_start = tag_start + tag_len.to_i32
+            tid = tenant_len > 0 ? String.new(bytes[tenant_start, tenant_len.to_i32]) : "default"
+
+            payload_start = tenant_start + tenant_len.to_i32
+            payload_copy = Bytes.new(payload_len.to_i32)
+            if payload_len > 0
+              bytes[payload_start, payload_len.to_i32].copy_to(payload_copy)
+            end
+
+            yield WalEntry.new(seq, tag, timestamp_ns, payload_copy, tenant_id: tid)
+            pos += frame_len + CRC_SIZE
+          else
             @corrupt_entries_count.add(1_i64)
             break
           end
-
-          seq = IO::ByteFormat::LittleEndian.decode(UInt64, bytes[pos + 4, 8])
-          timestamp_ns = IO::ByteFormat::LittleEndian.decode(Int64, bytes[pos + 12, 8])
-          tag_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 20, 4]).to_i64
-          payload_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 24, 4]).to_i64
-
-          if tag_len < 0 || payload_len < 0
-            @corrupt_entries_count.add(1_i64)
-            break
-          end
-
-          frame_len_i64 = HEADER_SIZE.to_i64 + tag_len + payload_len
-          if pos.to_i64 + frame_len_i64 + CRC_SIZE.to_i64 > total.to_i64
-            @corrupt_entries_count.add(1_i64)
-            break
-          end
-
-          frame_len = frame_len_i64.to_i32
-          frame_slice = bytes[pos, frame_len]
-          stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + frame_len, CRC_SIZE])
-          actual_crc = Digest::CRC32.checksum(frame_slice)
-          unless stored_crc == actual_crc
-            @corrupt_entries_count.add(1_i64)
-            break
-          end
-
-          tag_start = pos + HEADER_SIZE
-          tag = tag_len > 0 ? String.new(bytes[tag_start, tag_len.to_i32]) : ""
-
-          payload_start = tag_start + tag_len.to_i32
-          payload_copy = Bytes.new(payload_len.to_i32)
-          if payload_len > 0
-            bytes[payload_start, payload_len.to_i32].copy_to(payload_copy)
-          end
-
-          yield WalEntry.new(seq, tag, timestamp_ns, payload_copy)
-          pos += frame_len + CRC_SIZE
         end
       end
 
@@ -560,6 +776,7 @@ module Querious
           proto_len_u64 = IO::ByteFormat::LittleEndian.decode(UInt64, bytes[entry_start + 17, 8])
 
           body_len_u64 = BINCODE_FIXED_HEADER.to_u64 + proto_len_u64
+          tenant_id = "default"
           if entry_len_u64 == body_len_u64 + CRC_SIZE.to_u64
             # Checksummed v2 SequinsBincode entry: verify IEEE CRC32 trailer
             body_len = body_len_u64.to_i32
@@ -571,6 +788,28 @@ module Querious
             end
           elsif entry_len_u64 == body_len_u64
             # Legacy v1 unchecksummed SequinsBincode entry (backward-compatible)
+          elsif entry_len_u64 >= body_len_u64 + 12_u64
+            # Checksummed v3 SequinsBincode entry with tenant_id extension
+            ext_off = entry_start + body_len_u64.to_i32
+            ext_magic = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[ext_off, 4])
+            unless ext_magic == BINCODE_TENANT_MAGIC
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+            tenant_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[ext_off + 4, 4]).to_u64
+            expected_body_u64 = body_len_u64 + 8_u64 + tenant_len
+            unless entry_len_u64 == expected_body_u64 + CRC_SIZE.to_u64
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+            full_body_len = expected_body_u64.to_i32
+            stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[entry_start + full_body_len, CRC_SIZE])
+            actual_crc = Digest::CRC32.checksum(bytes[entry_start, full_body_len])
+            unless stored_crc == actual_crc
+              @corrupt_entries_count.add(1_i64)
+              break
+            end
+            tenant_id = tenant_len > 0_u64 ? String.new(bytes[ext_off + 8, tenant_len.to_i32]) : "default"
           else
             @corrupt_entries_count.add(1_i64)
             break
@@ -582,7 +821,7 @@ module Querious
             bytes[entry_start + BINCODE_FIXED_HEADER, proto_len].copy_to(payload_copy)
           end
 
-          yield WalEntry.new(seq, ObjectWal.bincode_u8_to_tag(tag_code), ts_u64.to_i64!, payload_copy)
+          yield WalEntry.new(seq, ObjectWal.bincode_u8_to_tag(tag_code), ts_u64.to_i64!, payload_copy, tenant_id: tenant_id)
           pos = entry_start + entry_len
         end
       end

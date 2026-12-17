@@ -7,13 +7,17 @@ module Querious
       getter batch : Columnar::RecordBatch
       getter wal_seq : UInt64
       getter ingested_at_ns : Int64
+      getter estimated_bytes : Int64
+      getter? explicit_tenant : Bool
       getter flushed : Atomic(Bool)
 
       def initialize(
         @batch : Columnar::RecordBatch,
         @wal_seq : UInt64 = 0_u64,
         @ingested_at_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+        @explicit_tenant : Bool = false,
       )
+        @estimated_bytes = ColumnarSpillCodec.estimate_batch_bytes(@batch)
         @flushed = Atomic(Bool).new(false)
       end
 
@@ -55,9 +59,10 @@ module Querious
         batch : Columnar::RecordBatch,
         wal_seq : UInt64 = 0_u64,
         ingested_at_ns : Int64 = Time.utc.to_unix_ns.to_i64,
+        explicit_tenant : Bool = false,
       ) : ChainNode
         owned = batch.retain
-        node = ChainNode.new(owned, wal_seq, ingested_at_ns)
+        node = ChainNode.new(owned, wal_seq, ingested_at_ns, explicit_tenant: explicit_tenant)
         @mutex.synchronize do
           @nodes << node
           if wal_seq > @max_ingested_seq.get
@@ -154,6 +159,45 @@ module Querious
         end
       end
 
+      # Total estimated in-memory bytes across all unflushed hot batches.
+      def estimated_bytes : Int64
+        @mutex.synchronize do
+          total = 0_i64
+          @nodes.each do |node|
+            total += node.estimated_bytes unless node.flushed?
+          end
+          total
+        end
+      end
+
+      # Ingestion timestamp (UTC epoch ns) of the oldest unflushed hot batch, or `nil` if empty.
+      def oldest_unflushed_ns : Int64?
+        @mutex.synchronize do
+          oldest : Int64? = nil
+          @nodes.each do |node|
+            next if node.flushed?
+            ts = node.ingested_at_ns
+            oldest = ts if oldest.nil? || ts < oldest
+          end
+          oldest
+        end
+      end
+
+      # Releases all nodes in the chain and returns the number of unflushed rows cleared.
+      def clear_all : Int64
+        cleared_rows = 0_i64
+        to_release = @mutex.synchronize do
+          nodes = @nodes
+          @nodes = [] of ChainNode
+          nodes
+        end
+        to_release.each do |node|
+          cleared_rows += node.batch.row_count.to_i64 unless node.flushed?
+          node.batch.release
+        end
+        cleared_rows
+      end
+
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -198,7 +242,7 @@ module Querious
               removed_rows += Math.max(0_i64, orig_rows - replacement.row_count.to_i64)
               old_batches << node.batch
               if replacement.row_count > 0
-                new_nodes << ChainNode.new(replacement, node.wal_seq, node.ingested_at_ns)
+                new_nodes << ChainNode.new(replacement, node.wal_seq, node.ingested_at_ns, explicit_tenant: node.explicit_tenant?)
               else
                 replacement.release
               end
@@ -251,7 +295,7 @@ module Querious
           raise ArgumentError.new("BatchChainScanExec only has 1 partition, got #{partition}")
         end
         retained = @chain.snapshot_unflushed_batches
-        BatchChainStream.new(@schema, retained, @projection, @fetch, context.cancellation)
+        BatchChainStream.new(@schema, retained, @projection, @fetch, context)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
@@ -270,13 +314,15 @@ module Querious
         @batches : Array(Columnar::RecordBatch)
         @projection : Array(Int32)?
         @fetch : Int64?
+        @context : TaskContext
         @cancellation : CancellationToken
         @index = 0
         @emitted = 0_i64
         @watermark_sent = false
         @closed = false
 
-        def initialize(@schema, @batches, @projection, @fetch, @cancellation)
+        def initialize(@schema, @batches, @projection, @fetch, @context)
+          @cancellation = @context.cancellation
         end
 
         def next_message : StreamMessage
@@ -312,6 +358,14 @@ module Querious
                 batch.release
                 batch = sliced
               end
+            end
+
+            begin
+              @context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
+            rescue ex
+              batch.release
+              close
+              raise ex
             end
 
             @emitted += batch.row_count
