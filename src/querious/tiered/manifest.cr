@@ -444,6 +444,58 @@ module Querious
         end
       end
 
+      # Deletes obsolete manifest version files (`v1.json .. v<N-keep_last>.json`),
+      # retaining `latest.json` and the most recent `keep_last` immutable snapshots.
+      # Returns the number of deleted version files.
+      def gc_old_versions(keep_last : Int32 = 16) : Int32
+        keep = Math.max(1, keep_last)
+        cur = load_latest(bypass_cache: true)
+        return 0 unless cur
+        return 0 if cur.snapshot_id <= keep.to_u64
+
+        cutoff_id = cur.snapshot_id - keep.to_u64
+        dir = @manifest_dir.rstrip('/')
+        prefix = dir.empty? ? "" : "#{dir}/"
+        to_delete = [] of String
+
+        StorePaths.list_recursive(@store, prefix).each do |p|
+          parent = p.includes?('/') ? File.dirname(p) : ""
+          next unless parent == dir
+          base = File.basename(p)
+          next unless base.starts_with?("v") && base.ends_with?(".json")
+          ver_str = base[1...(base.size - 5)]
+          if ver = ver_str.to_u64?
+            to_delete << p if ver <= cutoff_id
+          end
+        end
+
+        return 0 if to_delete.empty?
+        @store.delete_many(to_delete)
+        to_delete.size
+      end
+
+      # Deletes `latest.json` and all immutable `v<N>.json` snapshot files directly
+      # under `@manifest_dir`, invalidating the local cache. Returns the count deleted.
+      def purge_all : Int32
+        dir = @manifest_dir.rstrip('/')
+        prefix = dir.empty? ? "" : "#{dir}/"
+        to_delete = [] of String
+
+        StorePaths.list_recursive(@store, prefix).each do |p|
+          parent = p.includes?('/') ? File.dirname(p) : ""
+          next unless parent == dir
+          base = File.basename(p)
+          if base == LATEST_FILE || (base.starts_with?("v") && base.ends_with?(".json"))
+            to_delete << p
+          end
+        end
+
+        invalidate_cache
+        return 0 if to_delete.empty?
+        @store.delete_many(to_delete)
+        to_delete.size
+      end
+
       def latest_path : String
         StorePaths.join(@manifest_dir, LATEST_FILE)
       end

@@ -1027,7 +1027,7 @@ describe Querious::Tiered do
             {"tenant-b", 5000_i64, ["b-new-1", "b-new-2"], ["b-msg-3", "b-msg-4"]},
           ].each do |tid, ts, traces, bodies|
             b = make_events_batch(schema, pool, [ts, ts + 10_i64], traces, ["svc", "svc"], bodies.map(&.as(String?)), [1_i64, 2_i64])
-            tbl.append(b)
+            tbl.append(b, tenant_id: tid)
             b.release
             tbl.flush_to_cold(pool, tenant_id: tid).should eq(2_i64)
           end

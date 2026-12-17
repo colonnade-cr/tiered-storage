@@ -69,6 +69,25 @@ module Querious
       getter group_commit_interval : Time::Span?
       getter? bincode_checksum : Bool
 
+      private struct PendingSnapshot
+        getter path : String
+        getter data : Bytes
+        getter count : Int32
+        getter first_seq : UInt64
+        getter last_seq : UInt64
+        getter since : Time::Instant?
+
+        def initialize(
+          @path : String,
+          @data : Bytes,
+          @count : Int32,
+          @first_seq : UInt64,
+          @last_seq : UInt64,
+          @since : Time::Instant?,
+        )
+        end
+      end
+
       @mutex = Mutex.new
       @io_mutex = Mutex.new
       @next_seq : UInt64 = 1_u64
@@ -76,8 +95,10 @@ module Querious
       @pending_buf = IO::Memory.new
       @pending_count : Int32 = 0
       @pending_first_seq : UInt64 = 0_u64
+      @pending_last_seq : UInt64 = 0_u64
       @pending_since : Time::Instant? = nil
       @corrupt_entries_count = Atomic(Int64).new(0_i64)
+      @flush_errors_count = Atomic(Int64).new(0_i64)
       @segment_writes_count = Atomic(Int64).new(0_i64)
       @bytes_written_total = Atomic(Int64).new(0_i64)
       @closed = Atomic(Bool).new(false)
@@ -128,6 +149,14 @@ module Querious
 
       def reset_corrupt_entries_count : Nil
         @corrupt_entries_count.set(0_i64)
+      end
+
+      def flush_errors_count : Int64
+        @flush_errors_count.get
+      end
+
+      def reset_flush_errors_count : Nil
+        @flush_errors_count.set(0_i64)
       end
 
       def segment_writes_count : Int64
@@ -207,7 +236,7 @@ module Querious
         timestamp_ns : Int64 = Time.utc.to_unix_ns.to_i64,
         tenant_id : String = "default",
       ) : UInt64
-        snapshot : {String, Bytes, Int32}? = nil
+        snapshot : PendingSnapshot? = nil
         seq = @mutex.synchronize do
           s = buffer_entry_unlocked(tag, payload, timestamp_ns, tenant_id)
 
@@ -223,7 +252,14 @@ module Querious
 
         if snap = snapshot
           if @bg_stop && !@closed.get
-            spawn { write_segment_snapshot(snap) }
+            spawn do
+              begin
+                write_segment_snapshot(snap)
+              rescue
+                # Failed bytes were already re-queued into @pending_buf and
+                # flush_errors_count incremented inside write_segment_snapshot.
+              end
+            end
           else
             write_segment_snapshot(snap)
           end
@@ -238,7 +274,7 @@ module Querious
         tenant_id : String = "default",
       ) : Array(UInt64)
         return [] of UInt64 if entries.empty?
-        snapshots = [] of {String, Bytes, Int32}
+        snapshots = [] of PendingSnapshot
         seqs = @mutex.synchronize do
           out = Array(UInt64).new(entries.size)
           entries.each do |tag, payload, ts|
@@ -257,7 +293,7 @@ module Querious
           out
         end
 
-        snapshots.each { |snap| write_segment_snapshot(snap) }
+        write_snapshots_or_requeue(snapshots)
         seqs
       end
 
@@ -265,7 +301,7 @@ module Querious
       # in a single immutable micro-segment flush.
       def append_batch(entries : Array({String, Bytes, Int64, String})) : Array(UInt64)
         return [] of UInt64 if entries.empty?
-        snapshots = [] of {String, Bytes, Int32}
+        snapshots = [] of PendingSnapshot
         seqs = @mutex.synchronize do
           out = Array(UInt64).new(entries.size)
           entries.each do |tag, payload, ts, tid|
@@ -284,7 +320,7 @@ module Querious
           out
         end
 
-        snapshots.each { |snap| write_segment_snapshot(snap) }
+        write_snapshots_or_requeue(snapshots)
         seqs
       end
 
@@ -294,7 +330,7 @@ module Querious
         snap = @mutex.synchronize { take_pending_snapshot_unlocked }
         if snap
           write_segment_snapshot(snap)
-          snap[2]
+          snap.count
         else
           # Acquire and release @io_mutex to ensure any in-flight background flush has landed
           @io_mutex.synchronize { }
@@ -400,14 +436,20 @@ module Querious
               when stop.receive?
                 break
               when timeout(interval)
-                snap = @mutex.synchronize do
-                  if @pending_count > 0 && (since = @pending_since) && (Time.instant - since) >= interval
-                    take_pending_snapshot_unlocked
-                  else
-                    nil
+                begin
+                  snap = @mutex.synchronize do
+                    if @pending_count > 0 && (since = @pending_since) && (Time.instant - since) >= interval
+                      take_pending_snapshot_unlocked
+                    else
+                      nil
+                    end
                   end
+                  write_segment_snapshot(snap) if snap
+                rescue
+                  # Transient object-store error: failed snapshot was already
+                  # re-queued into @pending_buf and flush_errors_count incremented.
+                  # Keep the background flusher fiber alive so subsequent ticks retry!
                 end
-                write_segment_snapshot(snap) if snap
               end
             end
           ensure
@@ -429,6 +471,7 @@ module Querious
           @pending_first_seq = seq
           @pending_since = Time.instant
         end
+        @pending_last_seq = seq if seq > @pending_last_seq
 
         if @format.sequins_bincode?
           encode_bincode_entry(@pending_buf, seq, tag, timestamp_ns, payload, tenant_id)
@@ -442,15 +485,18 @@ module Querious
 
       # Atomically detaches the buffered bytes under `@mutex` so object-store
       # upload runs completely outside `@mutex`.
-      private def take_pending_snapshot_unlocked : {String, Bytes, Int32}?
+      private def take_pending_snapshot_unlocked : PendingSnapshot?
         return nil if @pending_count == 0
         count = @pending_count
+        first_seq = @pending_first_seq
+        last_seq = @pending_last_seq
+        since = @pending_since
         seg_id = if @format.sequins_bincode?
                    num = @next_segment_num
                    @next_segment_num += 1_u64
                    num
                  else
-                   @pending_first_seq
+                   first_seq
                  end
         path = segment_path(seg_id)
         slice = @pending_buf.to_slice
@@ -460,16 +506,69 @@ module Querious
         @pending_buf.clear
         @pending_count = 0
         @pending_first_seq = 0_u64
+        @pending_last_seq = 0_u64
         @pending_since = nil
-        {path, copy, count}
+        PendingSnapshot.new(path, copy, count, first_seq, last_seq, since)
       end
 
-      private def write_segment_snapshot(snap : {String, Bytes, Int32}) : Nil
-        path, data, _count = snap
+      private def write_snapshots_or_requeue(snapshots : Array(PendingSnapshot)) : Nil
+        snapshots.each_with_index do |snap, idx|
+          begin
+            write_segment_snapshot(snap)
+          rescue ex
+            ((idx + 1)...snapshots.size).each do |rem_idx|
+              requeue_failed_snapshot(snapshots[rem_idx])
+            end
+            raise ex
+          end
+        end
+      end
+
+      private def requeue_failed_snapshot(snap : PendingSnapshot) : Nil
+        @mutex.synchronize do
+          if @pending_count == 0
+            @pending_buf.clear
+            @pending_buf.write(snap.data) unless snap.data.empty?
+            @pending_count = snap.count
+            @pending_first_seq = snap.first_seq
+            @pending_last_seq = snap.last_seq
+            @pending_since = snap.since || Time.instant
+          elsif snap.first_seq < @pending_first_seq
+            existing = @pending_buf.to_slice
+            existing_copy = Bytes.new(existing.size)
+            existing.copy_to(existing_copy) unless existing.empty?
+            @pending_buf.clear
+            @pending_buf.write(snap.data) unless snap.data.empty?
+            @pending_buf.write(existing_copy) unless existing_copy.empty?
+            @pending_count += snap.count
+            @pending_first_seq = snap.first_seq
+            @pending_last_seq = snap.last_seq if snap.last_seq > @pending_last_seq
+            if s = snap.since
+              cur_s = @pending_since
+              @pending_since = (cur_s.nil? || s < cur_s) ? s : cur_s
+            end
+          else
+            @pending_buf.write(snap.data) unless snap.data.empty?
+            @pending_count += snap.count
+            @pending_last_seq = snap.last_seq if snap.last_seq > @pending_last_seq
+            if @pending_since.nil?
+              @pending_since = snap.since || Time.instant
+            end
+          end
+        end
+      end
+
+      private def write_segment_snapshot(snap : PendingSnapshot) : Nil
         @io_mutex.synchronize do
-          @store.put(path, data)
-          @segment_writes_count.add(1_i64)
-          @bytes_written_total.add(data.size.to_i64)
+          begin
+            @store.put(snap.path, snap.data)
+            @segment_writes_count.add(1_i64)
+            @bytes_written_total.add(snap.data.size.to_i64)
+          rescue ex
+            @flush_errors_count.add(1_i64)
+            requeue_failed_snapshot(snap)
+            raise ex
+          end
         end
       end
 
@@ -534,13 +633,18 @@ module Querious
           end
         end
 
-        # Inspect the last segment (fast O(1) startup even with hundreds of segments) to find max_seq
-        if last_path = paths.last?
-          if raw = @store.get_if_exists(last_path)
-            parse_segment(raw) do |entry|
-              max_seq = entry.seq if entry.seq > max_seq
-            end
+        # Scan backwards from the tail segment until we find a valid entry
+        # (fast O(1) in the normal case, and recovers cleanly if the tail segment is
+        # empty or completely corrupt so sequence numbers never collide).
+        paths.reverse_each do |path|
+          raw = @store.get_if_exists(path)
+          next unless raw && !raw.empty?
+          found_any = false
+          parse_segment(raw) do |entry|
+            found_any = true
+            max_seq = entry.seq if entry.seq > max_seq
           end
+          break if found_any
         end
 
         @next_seq = max_seq + 1_u64
@@ -762,7 +866,8 @@ module Querious
           end
 
           entry_len_u64 = IO::ByteFormat::LittleEndian.decode(UInt64, bytes[pos, 8])
-          if entry_len_u64 < BINCODE_FIXED_HEADER.to_u64 || pos.to_u64 + 8_u64 + entry_len_u64 > total.to_u64
+          remaining_u64 = (total - pos - 8).to_u64
+          if entry_len_u64 < BINCODE_FIXED_HEADER.to_u64 || entry_len_u64 > remaining_u64
             @corrupt_entries_count.add(1_i64)
             break
           end
@@ -775,9 +880,18 @@ module Querious
           tag_code = bytes[entry_start + 16]
           proto_len_u64 = IO::ByteFormat::LittleEndian.decode(UInt64, bytes[entry_start + 17, 8])
 
+          # Bounds-check proto_len_u64 before any arithmetic or slicing to prevent
+          # UInt64 OverflowError / IndexError on corrupted WAL bytes.
+          max_proto_len_u64 = entry_len_u64 - BINCODE_FIXED_HEADER.to_u64
+          if proto_len_u64 > max_proto_len_u64
+            @corrupt_entries_count.add(1_i64)
+            break
+          end
+
           body_len_u64 = BINCODE_FIXED_HEADER.to_u64 + proto_len_u64
+          trailer_len_u64 = entry_len_u64 - body_len_u64
           tenant_id = "default"
-          if entry_len_u64 == body_len_u64 + CRC_SIZE.to_u64
+          if trailer_len_u64 == CRC_SIZE.to_u64
             # Checksummed v2 SequinsBincode entry: verify IEEE CRC32 trailer
             body_len = body_len_u64.to_i32
             stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[entry_start + body_len, CRC_SIZE])
@@ -786,9 +900,9 @@ module Querious
               @corrupt_entries_count.add(1_i64)
               break
             end
-          elsif entry_len_u64 == body_len_u64
+          elsif trailer_len_u64 == 0_u64
             # Legacy v1 unchecksummed SequinsBincode entry (backward-compatible)
-          elsif entry_len_u64 >= body_len_u64 + 12_u64
+          elsif trailer_len_u64 >= 12_u64
             # Checksummed v3 SequinsBincode entry with tenant_id extension
             ext_off = entry_start + body_len_u64.to_i32
             ext_magic = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[ext_off, 4])
@@ -797,11 +911,11 @@ module Querious
               break
             end
             tenant_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[ext_off + 4, 4]).to_u64
-            expected_body_u64 = body_len_u64 + 8_u64 + tenant_len
-            unless entry_len_u64 == expected_body_u64 + CRC_SIZE.to_u64
+            if tenant_len > trailer_len_u64 - 12_u64 || trailer_len_u64 != 8_u64 + tenant_len + CRC_SIZE.to_u64
               @corrupt_entries_count.add(1_i64)
               break
             end
+            expected_body_u64 = body_len_u64 + 8_u64 + tenant_len
             full_body_len = expected_body_u64.to_i32
             stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[entry_start + full_body_len, CRC_SIZE])
             actual_crc = Digest::CRC32.checksum(bytes[entry_start, full_body_len])
