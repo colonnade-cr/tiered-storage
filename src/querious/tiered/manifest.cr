@@ -403,6 +403,51 @@ module Querious
       end
     end
 
+    # Summary metadata for a single immutable `TableManifest` snapshot (`v<N>.json`).
+    struct ManifestSnapshotInfo
+      include JSON::Serializable
+
+      property version : Int64
+      property created_at_ns : Int64
+      property file_count : Int32
+      property total_rows : Int64
+      property total_bytes : Int64
+      property tenant_id : String? = nil
+
+      def initialize(
+        @version : Int64,
+        @created_at_ns : Int64,
+        @file_count : Int32,
+        @total_rows : Int64,
+        @total_bytes : Int64,
+        @tenant_id : String? = nil,
+      )
+      end
+    end
+
+    # Portable self-contained backup descriptor persisted as `{backup_prefix}/backup.json`
+    # alongside copied immutable cold data files and companion sidecars.
+    struct BackupBundle
+      include JSON::Serializable
+
+      property format_version : Int32 = 1
+      property table_name : String
+      property tenant_id : String? = nil
+      property created_at_ns : Int64
+      property manifest : TableManifest
+      property copied_files : Array(String) = [] of String
+
+      def initialize(
+        @table_name : String,
+        @created_at_ns : Int64,
+        @manifest : TableManifest,
+        @copied_files : Array(String) = [] of String,
+        @tenant_id : String? = nil,
+        @format_version : Int32 = 1,
+      )
+      end
+    end
+
     # Transactional CAS store for `TableManifest` persisted in any `ObjectStore`
     # under `{manifest_dir}/latest.json` and immutable `{manifest_dir}/v<N>.json`
     # snapshots committed atomically via `ObjectStore#put_if_absent`.
@@ -444,20 +489,117 @@ module Querious
         end
       end
 
+      # Loads an exact historical manifest snapshot `v<version>.json`, or returns `nil`
+      # if no snapshot exists at that version.
+      def load_version(version : Int64) : TableManifest?
+        return nil if version <= 0_i64
+        raw = @store.get_if_exists(version_path(version.to_u64))
+        return nil unless raw
+        TableManifest.from_json(String.new(raw))
+      end
+
+      # Lists all available immutable `v*.json` manifest snapshots sorted ascending
+      # by `version` with their metadata summaries.
+      def list_snapshots(tenant_id : String? = nil) : Array(ManifestSnapshotInfo)
+        inferred_dir_tenant = infer_tenant_from_manifest_dir
+        snapshots = [] of ManifestSnapshotInfo
+        list_version_entries.each do |ver, path|
+          raw = @store.get_if_exists(path)
+          next unless raw
+          snap = TableManifest.from_json(String.new(raw))
+          tid = tenant_id || inferred_dir_tenant || infer_tenant_from_files(snap)
+          snapshots << ManifestSnapshotInfo.new(
+            version: snap.snapshot_id > 0_u64 ? snap.snapshot_id.to_i64 : ver.to_i64,
+            created_at_ns: snap.updated_at_ns,
+            file_count: snap.files.size,
+            total_rows: snap.files.sum(&.effective_row_count),
+            total_bytes: snap.files.sum(&.size_bytes),
+            tenant_id: tid,
+          )
+        end
+        snapshots.sort_by!(&.version)
+        snapshots
+      end
+
+      # Returns the latest manifest snapshot whose `created_at_ns <= target_time.to_unix_ns`,
+      # or `nil` if no snapshot exists at or before `target_time`.
+      def snapshot_at_time(target_time : Time) : TableManifest?
+        target_ns = target_time.to_unix_ns.to_i64
+        list_version_entries.reverse_each do |_ver, path|
+          raw = @store.get_if_exists(path)
+          next unless raw
+          snap = TableManifest.from_json(String.new(raw))
+          return snap if snap.updated_at_ns <= target_ns
+        end
+        nil
+      end
+
+      # Restores table state to historical snapshot `v<target_version>.json` by committing
+      # a **new monotonic version** `v<latest+1>.json` via CAS whose `files` match
+      # `target.files` while preserving historical snapshots and protecting restored files
+      # from deferred `pending_deletes`. Raises `ArgumentError` if `target_version` is missing.
+      def restore_to_version(target_version : Int64, fencing_token : UInt64? = nil) : TableManifest
+        target = load_version(target_version)
+        raise ArgumentError.new("Manifest snapshot version #{target_version} not found") unless target
+
+        active_paths = Set(String).new
+        target.files.each do |f|
+          f.all_object_paths.each { |p| active_paths << p }
+        end
+
+        commit(fencing_token: fencing_token) do |cur|
+          cur.files = target.files.map(&.clone)
+          unless cur.pending_deletes.empty?
+            filtered_pds = [] of PendingDeleteEntry
+            cur.pending_deletes.each do |pd|
+              rem = pd.paths.reject { |p| active_paths.includes?(p) }
+              filtered_pds << PendingDeleteEntry.new(rem, pd.delete_after_ns) unless rem.empty?
+            end
+            cur.pending_deletes = filtered_pds
+          end
+          cur
+        end
+      end
+
       # Deletes obsolete manifest version files (`v1.json .. v<N-keep_last>.json`),
-      # retaining `latest.json` and the most recent `keep_last` immutable snapshots.
+      # retaining `latest.json`, the most recent `keep_last` immutable snapshots,
+      # and (when `min_retention` is set) any snapshot created within the PITR
+      # retention window (`created_at_ns >= (Time.utc - min_retention).to_unix_ns`).
       # Returns the number of deleted version files.
-      def gc_old_versions(keep_last : Int32 = 16) : Int32
+      def gc_old_versions(keep_last : Int32 = 16, min_retention : Time::Span? = nil) : Int32
         keep = Math.max(1, keep_last)
         cur = load_latest(bypass_cache: true)
         return 0 unless cur
         return 0 if cur.snapshot_id <= keep.to_u64
 
         cutoff_id = cur.snapshot_id - keep.to_u64
+        retention_cutoff_ns : Int64? = if mr = min_retention
+                                         (Time.utc - mr).to_unix_ns.to_i64
+                                       else
+                                         nil
+                                       end
+
+        to_delete = [] of String
+        list_version_entries.each do |ver, path|
+          next unless ver <= cutoff_id
+          if rc_ns = retention_cutoff_ns
+            if raw = @store.get_if_exists(path)
+              snap = TableManifest.from_json(String.new(raw))
+              next if snap.updated_at_ns >= rc_ns
+            end
+          end
+          to_delete << path
+        end
+
+        return 0 if to_delete.empty?
+        @store.delete_many(to_delete)
+        to_delete.size
+      end
+
+      private def list_version_entries : Array({UInt64, String})
         dir = @manifest_dir.rstrip('/')
         prefix = dir.empty? ? "" : "#{dir}/"
-        to_delete = [] of String
-
+        entries = [] of {UInt64, String}
         StorePaths.list_recursive(@store, prefix).each do |p|
           parent = p.includes?('/') ? File.dirname(p) : ""
           next unless parent == dir
@@ -465,13 +607,25 @@ module Querious
           next unless base.starts_with?("v") && base.ends_with?(".json")
           ver_str = base[1...(base.size - 5)]
           if ver = ver_str.to_u64?
-            to_delete << p if ver <= cutoff_id
+            entries << {ver, p}
           end
         end
+        entries.sort_by!(&.[0])
+        entries
+      end
 
-        return 0 if to_delete.empty?
-        @store.delete_many(to_delete)
-        to_delete.size
+      private def infer_tenant_from_manifest_dir : String?
+        if m = @manifest_dir.match(/(?:^|\/)tenants\/([^\/]+)\/?$/)
+          m[1]
+        else
+          nil
+        end
+      end
+
+      private def infer_tenant_from_files(snap : TableManifest) : String?
+        return nil if snap.files.empty?
+        first = snap.files[0].tenant_id
+        snap.files.all? { |f| f.tenant_id == first } ? first : nil
       end
 
       # Deletes `latest.json` and all immutable `v<N>.json` snapshot files directly
@@ -573,7 +727,8 @@ module Querious
 
           next_id = cur.snapshot_id + 1_u64
           candidate.snapshot_id = next_id
-          candidate.updated_at_ns = Time.utc.to_unix_ns.to_i64
+          now_ns = Time.utc.to_unix_ns.to_i64
+          candidate.updated_at_ns = (cur.updated_at_ns > 0_i64 && now_ns < cur.updated_at_ns) ? cur.updated_at_ns : now_ns
           if ft = fencing_token
             candidate.fencing_token = Math.max(cur.fencing_token, ft)
           else

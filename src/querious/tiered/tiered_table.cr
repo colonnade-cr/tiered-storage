@@ -9,6 +9,7 @@ require "./trace_index"
 require "./rollup"
 require "./object_wal"
 require "./batch_chain"
+require "./schema_evolution"
 
 module Querious
   module Tiered
@@ -64,6 +65,7 @@ module Querious
       getter manifest_cache_ttl : Time::Span
       getter scan_prefetch : Int32
       getter? auto_advance_wal_watermark : Bool
+      getter pitr_retention : Time::Span?
 
       def initialize(
         @table_name : String,
@@ -99,6 +101,7 @@ module Querious
         @manifest_cache_ttl : Time::Span = ManifestStore::DEFAULT_CACHE_TTL,
         @scan_prefetch : Int32 = 2,
         @auto_advance_wal_watermark : Bool = true,
+        @pitr_retention : Time::Span? = nil,
       )
         # Companion indexes (.cidx) are enabled by default for ALL layouts including Hive!
         @write_companion_index = write_companion_index.nil? ? true : write_companion_index
@@ -146,8 +149,34 @@ module Querious
       end
     end
 
+    # Zero-IO empty cold stream returned when a predicate on a column missing from
+    # an older cold file is provably false (all-NULL comparison) for every row.
+    private class EmptyColdStream < RecordBatchStream
+      getter schema : Columnar::Schema
+      @watermark_sent = false
+      @closed = false
+
+      def initialize(@schema : Columnar::Schema)
+      end
+
+      def next_message : StreamMessage
+        return EndOfStream.new if @closed
+        unless @watermark_sent
+          @watermark_sent = true
+          return Watermark::MAX
+        end
+        @closed = true
+        EndOfStream.new
+      end
+
+      def close : Nil
+        @closed = true
+      end
+    end
+
     # Schema-adapting wrapper stream that maps a cold file's physical columns by name
-    # into the caller's expected projected schema (filling missing columns with nulls).
+    # into the caller's expected projected schema (filling missing columns with nulls,
+    # reordering columns, and widening compatible numeric types).
     private class SchemaAdaptStream < RecordBatchStream
       getter schema : Columnar::Schema
       @inner : RecordBatchStream
@@ -169,21 +198,7 @@ module Querious
         case msg
         when Columnar::RecordBatch
           begin
-            rc = msg.row_count
-            cols = Array(Columnar::ColumnArray).new(@schema.size)
-            begin
-              @schema.fields.each_with_index do |field, i|
-                if src_idx = @col_map[i]
-                  cols << msg[src_idx].retain
-                else
-                  cols << build_null_column(field.data_type, rc, @pool)
-                end
-              end
-              Columnar::RecordBatch.new(@schema, cols, rc, nil)
-            rescue ex
-              cols.each(&.release)
-              raise ex
-            end
+            TieredSchemaEvolution.align_batch(msg, @schema, @pool, @col_map)
           ensure
             msg.release
           end
@@ -199,49 +214,6 @@ module Querious
         return if @closed
         @closed = true
         @inner.close
-      end
-
-      private def build_null_column(dt : Columnar::DataType, len : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-        vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
-        len.times { vb.append(false) }
-        val = vb.finish
-
-        case dt.kind
-        when .utf8_view?, .binary_view?
-          val.try(&.release)
-          b = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
-          begin
-            len.times { b.append_null }
-            b.finish
-          rescue ex
-            b.release
-            raise ex
-          end
-        when .boolean?
-          words = Columnar::ValidityBitmap.words_for_bits(len)
-          vbuf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(vbuf, 0, len), val, len)
-        when .int8?  then Columnar::Int8Array.new(Columnar::AlignedBuffer.allocate(len, pool: pool, zero: true), len, val, dt)
-        when .int16? then Columnar::Int16Array.new(Columnar::AlignedBuffer.allocate(len * 2, pool: pool, zero: true), len, val, dt)
-        when .int32?, .date32?
-          Columnar::Int32Array.new(Columnar::AlignedBuffer.allocate(len * 4, pool: pool, zero: true), len, val, dt)
-        when .int64?, .timestamp?, .duration?
-          Columnar::Int64Array.new(Columnar::AlignedBuffer.allocate(len * 8, pool: pool, zero: true), len, val, dt)
-        when .uint8?   then Columnar::UInt8Array.new(Columnar::AlignedBuffer.allocate(len, pool: pool, zero: true), len, val, dt)
-        when .uint16?  then Columnar::UInt16Array.new(Columnar::AlignedBuffer.allocate(len * 2, pool: pool, zero: true), len, val, dt)
-        when .uint32?  then Columnar::UInt32Array.new(Columnar::AlignedBuffer.allocate(len * 4, pool: pool, zero: true), len, val, dt)
-        when .uint64?  then Columnar::UInt64Array.new(Columnar::AlignedBuffer.allocate(len * 8, pool: pool, zero: true), len, val, dt)
-        when .float32? then Columnar::Float32Array.new(Columnar::AlignedBuffer.allocate(len * 4, pool: pool, zero: true), len, val, dt)
-        when .float64? then Columnar::Float64Array.new(Columnar::AlignedBuffer.allocate(len * 8, pool: pool, zero: true), len, val, dt)
-        when .list?
-          obuf = Columnar::AlignedBuffer.allocate((len + 1) * 4, pool: pool, zero: true)
-          elem_dt = dt.child_types.try(&.first?) || Columnar::DataType.int64
-          vals = Vortex::Codec.build_empty_array(Vortex::DType.from_data_type(elem_dt, true), pool)
-          Columnar::ListArray.new(obuf, vals, len, val, 0, dt)
-        else
-          val.try(&.release)
-          Vortex::Codec.build_empty_array(Vortex::DType.from_data_type(dt, true), pool)
-        end
       end
     end
 
@@ -1190,17 +1162,310 @@ module Querious
       end
 
       # Deletes obsolete manifest version files (`v1..v<N-keep_last>.json`) for
-      # `tenant_id` (or across all tenants when `multi_tenant?` and `tenant_id` is nil).
-      def gc_manifest_versions(keep_last : Int32 = 16, tenant_id : String? = nil) : Int32
+      # `tenant_id` (or across all tenants when `multi_tenant?` and `tenant_id` is nil),
+      # protecting any snapshot within `min_retention` (defaults to `config.pitr_retention`).
+      def gc_manifest_versions(
+        keep_last : Int32 = 16,
+        tenant_id : String? = nil,
+        min_retention : Time::Span? = @config.pitr_retention,
+      ) : Int32
         return 0 unless @config.use_manifest?
         if @config.multi_tenant? && tenant_id.nil?
           total = 0
           discover_all_tenant_ids.each do |tid|
-            total += manifest_store_for(tid).gc_old_versions(keep_last)
+            total += manifest_store_for(tid).gc_old_versions(keep_last, min_retention: min_retention)
           end
           return total
         end
-        manifest_store_for(tenant_id).gc_old_versions(keep_last)
+        manifest_store_for(tenant_id).gc_old_versions(keep_last, min_retention: min_retention)
+      end
+
+      # Lists all available immutable `TableManifest` snapshots for `tenant_id`
+      # sorted ascending by version.
+      def list_snapshots(tenant_id : String? = nil) : Array(ManifestSnapshotInfo)
+        return [] of ManifestSnapshotInfo unless @config.use_manifest?
+        eff_tid = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
+        manifest_store_for(eff_tid).list_snapshots(tenant_id: eff_tid)
+      end
+
+      # Builds a point-in-time read `ExecutionPlan` over the exact cold files recorded
+      # in historical manifest snapshot `v<version>.json` without reading hot memory or
+      # newer manifest versions. Raises `ArgumentError` if `version` does not exist.
+      def scan_at_version(
+        version : Int64,
+        tenant_id : String? = nil,
+        projection : Array(Int32)? = nil,
+        filters : Array(LogicalExpr) = [] of LogicalExpr,
+        pool : Columnar::MemoryPool = @auto_flush_pool || Columnar::MemoryPool.default,
+        fetch : Int64? = nil,
+      ) : ExecutionPlan
+        raise Error.new("scan_at_version requires TableManifest (use_manifest: true)") unless @config.use_manifest?
+        snap = manifest_store_for(tenant_id).load_version(version)
+        raise ArgumentError.new("Manifest snapshot version #{version} not found") unless snap
+        build_snapshot_scan_plan(snap, tenant_id, projection, filters, fetch)
+      end
+
+      # Resolves the latest manifest snapshot whose `created_at_ns <= target_time.to_unix_ns`
+      # and returns an `ExecutionPlan` scanning strictly that historical snapshot
+      # (or an empty scan plan if no snapshot existed at or before `target_time`).
+      def scan_at_time(
+        target_time : Time,
+        tenant_id : String? = nil,
+        projection : Array(Int32)? = nil,
+        filters : Array(LogicalExpr) = [] of LogicalExpr,
+        pool : Columnar::MemoryPool = @auto_flush_pool || Columnar::MemoryPool.default,
+        fetch : Int64? = nil,
+      ) : ExecutionPlan
+        raise Error.new("scan_at_time requires TableManifest (use_manifest: true)") unless @config.use_manifest?
+        snap = manifest_store_for(tenant_id).snapshot_at_time(target_time)
+        build_snapshot_scan_plan(snap, tenant_id, projection, filters, fetch)
+      end
+
+      # Atomically restores the table's active manifest to historical snapshot
+      # `v<target_version>.json` by committing a new monotonic version `v<latest+1>.json`
+      # via CAS while preserving all historical snapshots, invalidates metadata caches,
+      # and returns the newly committed `TableManifest`.
+      def restore_to_version(
+        target_version : Int64,
+        tenant_id : String? = nil,
+        fencing_token : UInt64? = @config.fencing_token,
+      ) : TableManifest
+        raise Error.new("restore_to_version requires TableManifest (use_manifest: true)") unless @config.use_manifest?
+        mstore = manifest_store_for(tenant_id)
+        restored = mstore.restore_to_version(target_version, fencing_token: fencing_token)
+        mstore.invalidate_cache
+        invalidate_cold_cache
+        restored
+      end
+
+      # Exports a self-contained portable backup of all live manifest files and
+      # companion sidecars (`.cidx`, `.fts`, `.tombstone`) into `dest_store` under
+      # `backup_prefix` and writes `{backup_prefix}/backup.json`.
+      def export_backup(
+        dest_store : IOStore::ObjectStore,
+        backup_prefix : String,
+        tenant_id : String? = nil,
+      ) : BackupBundle
+        raise Error.new("export_backup requires TableManifest (use_manifest: true)") unless @config.use_manifest?
+        clean_prefix = backup_prefix.strip('/')
+        eff_tid = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
+        snap = latest_manifest(eff_tid, bypass_cache: true)
+        manifest_copy = if snap
+                          cloned = snap.clone
+                          if eff_tid
+                            cloned.files.select! { |e| e.tenant_id == eff_tid }
+                          end
+                          cloned.pending_deletes.clear
+                          cloned
+                        else
+                          TableManifest.new
+                        end
+
+        copied_files = [] of String
+        seen = Set(String).new
+        manifest_copy.files.each do |entry|
+          obj_paths = entry.all_object_paths
+          # Also capture co-located sidecars if present even when not explicitly recorded
+          cidx_p = TieredTable.cidx_path_for(entry.path)
+          if entry.cidx_path.nil? && @store.exists?(cidx_p)
+            entry.cidx_path = cidx_p
+            obj_paths << cidx_p
+          end
+          fts_p = TieredTable.fts_path_for(entry.path)
+          if entry.fts_index_path.nil? && @store.exists?(fts_p)
+            entry.fts_index_path = fts_p
+            obj_paths << fts_p
+          end
+
+          obj_paths.each do |rel_path|
+            next unless seen.add?(rel_path)
+            if raw = @store.get_if_exists(rel_path)
+              dest_path = StorePaths.join(clean_prefix, "files", rel_path)
+              dest_store.put(dest_path, raw)
+              copied_files << dest_path
+            end
+          end
+        end
+
+        bundle = BackupBundle.new(
+          table_name: @config.table_name,
+          tenant_id: eff_tid,
+          created_at_ns: Time.utc.to_unix_ns.to_i64,
+          manifest: manifest_copy,
+          copied_files: copied_files,
+          format_version: 1,
+        )
+        backup_json_path = StorePaths.join(clean_prefix, "backup.json")
+        dest_store.put(backup_json_path, bundle.to_json.to_slice)
+        bundle
+      end
+
+      # Restores a portable backup from `src_store` at `{backup_prefix}/backup.json`,
+      # copying any missing data and sidecar objects into `@store` and committing a
+      # new monotonic manifest version via CAS.
+      def restore_backup(
+        src_store : IOStore::ObjectStore,
+        backup_prefix : String,
+        tenant_id : String? = nil,
+        fencing_token : UInt64? = @config.fencing_token,
+      ) : TableManifest
+        raise Error.new("restore_backup requires TableManifest (use_manifest: true)") unless @config.use_manifest?
+        clean_prefix = backup_prefix.strip('/')
+        backup_json_path = StorePaths.join(clean_prefix, "backup.json")
+        raw_bundle = src_store.get_if_exists(backup_json_path)
+        raise IOStore::NotFoundError.new("Backup descriptor not found at #{backup_json_path}") unless raw_bundle
+
+        bundle = BackupBundle.from_json(String.new(raw_bundle))
+        eff_tid = tenant_id || bundle.tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
+
+        restored_entries = bundle.manifest.files.map do |entry|
+          cloned = entry.clone
+          if tid = tenant_id
+            cloned.tenant_id = tid
+          end
+          cloned
+        end
+
+        active_paths = Set(String).new
+        cold_paths = [] of String
+        restored_entries.each do |entry|
+          cold_paths << entry.path
+          entry.all_object_paths.each do |rel_path|
+            active_paths << rel_path
+            next if @store.exists?(rel_path)
+            src_path = StorePaths.join(clean_prefix, "files", rel_path)
+            bytes = src_store.get_if_exists(src_path) || src_store.get_if_exists(StorePaths.join(clean_prefix, rel_path))
+            if bytes
+              @store.put(rel_path, bytes)
+            elsif rel_path == entry.path
+              raise IOStore::NotFoundError.new("Backup object missing at #{src_path}")
+            end
+          end
+        end
+
+        mstore = manifest_store_for(eff_tid)
+        committed = mstore.commit(fencing_token: fencing_token) do |cur|
+          cur.files = restored_entries.map(&.clone)
+          unless cur.pending_deletes.empty?
+            filtered_pds = [] of PendingDeleteEntry
+            cur.pending_deletes.each do |pd|
+              rem = pd.paths.reject { |p| active_paths.includes?(p) }
+              filtered_pds << PendingDeleteEntry.new(rem, pd.delete_after_ns) unless rem.empty?
+            end
+            cur.pending_deletes = filtered_pds
+          end
+          cur
+        end
+
+        mstore.invalidate_cache
+        evict_cold_caches(cold_paths)
+        invalidate_cold_cache
+
+        # Advance local part sequence past any restored part numbers so subsequent
+        # flushes never collide with restored object keys.
+        discovered_seq = discover_max_part_seq
+        loop do
+          cur_seq = @part_seq.get
+          break if cur_seq >= discovered_seq
+          break if @part_seq.compare_and_set(cur_seq, discovered_seq)[1]
+        end
+
+        committed
+      end
+
+      private def build_snapshot_scan_plan(
+        snap : TableManifest?,
+        tenant_id : String?,
+        projection : Array(Int32)?,
+        filters : Array(LogicalExpr),
+        fetch : Int64?,
+      ) : ExecutionPlan
+        eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
+        all_cold = if snap
+                     list = snap.files.select { |e| eff_tenant.nil? || e.tenant_id == eff_tenant }
+                     list.sort_by!(&.path)
+                     list
+                   else
+                     [] of ManifestFileEntry
+                   end
+        matched, pruned = filter_cold_entries(all_cold, filters, tenant_id: tenant_id)
+        snap_id = snap.try(&.snapshot_id)
+
+        if filters.empty?
+          return TieredScanExec.new(
+            self,
+            QueryScope::ColdOnly,
+            projection,
+            filters,
+            fetch,
+            tenant_id: tenant_id,
+            precomputed_cold_entries: matched,
+            total_cold_files: all_cold.size,
+            pruned_cold_files: pruned,
+            manifest_snapshot_id: snap_id,
+            pinned_snapshot: true,
+          )
+        end
+
+        combined_expr = filters.reduce { |acc, f| BinaryExpr.new(acc, BinaryOp::And, f).as(LogicalExpr) }
+        needed_cols = combined_expr.referenced_columns
+
+        if proj = projection
+          proj_set = proj.to_set
+          scan_proj = proj.dup
+          needed_cols.each do |cname|
+            if ci = @schema.index_of?(cname)
+              unless proj_set.includes?(ci)
+                scan_proj << ci
+                proj_set << ci
+              end
+            end
+          end
+
+          scan_exec = TieredScanExec.new(
+            self,
+            QueryScope::ColdOnly,
+            scan_proj,
+            filters,
+            nil,
+            tenant_id: tenant_id,
+            precomputed_cold_entries: matched,
+            total_cold_files: all_cold.size,
+            pruned_cold_files: pruned,
+            manifest_snapshot_id: snap_id,
+            pinned_snapshot: true,
+          )
+          phys_pred = PhysicalExprCompiler.compile(combined_expr, scan_exec.schema)
+          plan : ExecutionPlan = Physical::FilterExec.new(scan_exec, phys_pred)
+          if scan_proj.size > proj.size
+            out_schema = @schema.project(proj)
+            proj_exprs = Array(PhysicalExpr).new(proj.size) do |i|
+              f = scan_exec.schema[i]
+              PhysicalColumn.new(f.name, i, f.data_type, f.nullable?).as(PhysicalExpr)
+            end
+            plan = Physical::ProjectionExec.new(plan, proj_exprs, out_schema)
+          end
+          plan = Physical::LimitExec.new(plan, 0_i64, fetch) if fetch
+          plan
+        else
+          scan_exec = TieredScanExec.new(
+            self,
+            QueryScope::ColdOnly,
+            nil,
+            filters,
+            nil,
+            tenant_id: tenant_id,
+            precomputed_cold_entries: matched,
+            total_cold_files: all_cold.size,
+            pruned_cold_files: pruned,
+            manifest_snapshot_id: snap_id,
+            pinned_snapshot: true,
+          )
+          phys_pred = PhysicalExprCompiler.compile(combined_expr, scan_exec.schema)
+          filtered_plan : ExecutionPlan = Physical::FilterExec.new(scan_exec, phys_pred)
+          filtered_plan = Physical::LimitExec.new(filtered_plan, 0_i64, fetch) if fetch
+          filtered_plan
+        end
       end
 
       private def compact_single_manifest(
@@ -2305,7 +2570,9 @@ module Querious
       end
 
       # Opens a cold `.vortex` or `.parquet` file as a `RecordBatchStream`, adapting
-      # column positions by name if an external file's schema differs from `full_schema`.
+      # column positions by name, filling newly added columns with all-null arrays,
+      # widening compatible numeric types, and sanitizing pushed-down filters if the
+      # on-disk file's schema predates `full_schema`.
       protected def open_cold_file_stream(
         store : IOStore::ObjectStore,
         cold_path : String,
@@ -2320,14 +2587,20 @@ module Querious
         if cold_path.ends_with?(VTX_SUFFIX)
           meta = cached_vortex_metadata(store, cold_path)
           file_schema = meta.schema
-          if file_schema.column_names == full_schema.column_names
+
+          if TieredSchemaEvolution.provably_false_on_missing_columns?(filters, file_schema)
+            return EmptyColdStream.new(out_schema)
+          end
+          file_filters = TieredSchemaEvolution.filters_for_file_schema(filters, file_schema)
+
+          if TieredSchemaEvolution.exact_match?(file_schema, full_schema)
             vtx_exec = Vortex::VortexScanExec.new(
               store,
               cold_path,
               meta,
               file_schema,
               projection,
-              filters,
+              file_filters,
               rem_fetch,
               pool: context.memory_pool,
             )
@@ -2339,24 +2612,14 @@ module Querious
               SchemaAdaptStream.new(out_schema, inner, col_map, context.memory_pool)
             end
           else
-            file_proj = [] of Int32
-            col_map = Array(Int32?).new(out_schema.size) do |i|
-              fname = out_schema[i].name
-              if fidx = file_schema.index_of?(fname)
-                pos = file_proj.size
-                file_proj << fidx
-                pos
-              else
-                nil
-              end
-            end
+            file_proj, col_map = TieredSchemaEvolution.plan_projection(file_schema, out_schema)
             vtx_exec = Vortex::VortexScanExec.new(
               store,
               cold_path,
               meta,
               file_schema,
               file_proj,
-              filters,
+              file_filters,
               rem_fetch,
               pool: context.memory_pool,
             )
@@ -2364,16 +2627,37 @@ module Querious
           end
         else
           meta = cached_parquet_metadata(store, cold_path)
-          pq_exec = IOFormat::Parquet::ParquetScanExec.new(
-            store,
-            cold_path,
-            meta,
-            full_schema,
-            projection,
-            filters,
-            rem_fetch,
-          )
-          pq_exec.execute(0, sub_ctx)
+          file_schema = meta.to_querious_schema
+
+          if TieredSchemaEvolution.provably_false_on_missing_columns?(filters, file_schema)
+            return EmptyColdStream.new(out_schema)
+          end
+          file_filters = TieredSchemaEvolution.filters_for_file_schema(filters, file_schema)
+
+          if TieredSchemaEvolution.exact_match?(file_schema, full_schema)
+            pq_exec = IOFormat::Parquet::ParquetScanExec.new(
+              store,
+              cold_path,
+              meta,
+              full_schema,
+              projection,
+              file_filters,
+              rem_fetch,
+            )
+            pq_exec.execute(0, sub_ctx)
+          else
+            file_proj, col_map = TieredSchemaEvolution.plan_projection(file_schema, out_schema)
+            pq_exec = IOFormat::Parquet::ParquetScanExec.new(
+              store,
+              cold_path,
+              meta,
+              file_schema,
+              file_proj,
+              file_filters,
+              rem_fetch,
+            )
+            SchemaAdaptStream.new(out_schema, pq_exec.execute(0, sub_ctx), col_map, context.memory_pool)
+          end
         end
       end
 
@@ -3015,6 +3299,7 @@ module Querious
 
       @matched_cold_entries : Array(ManifestFileEntry)
       @manifest_snapshot_id : UInt64?
+      @pinned_snapshot : Bool
       @planned_cold_rows : Int64 = 0_i64
       @snapshot_mutex = Mutex.new
       @executed_partitions = Set(Int32).new
@@ -3034,6 +3319,7 @@ module Querious
         total_cold_files : Int32? = nil,
         pruned_cold_files : Int32? = nil,
         manifest_snapshot_id : UInt64? = nil,
+        @pinned_snapshot : Bool = false,
       )
         raise ArgumentError.new("TieredScanExec partitions must be >= 1, got #{@partitions}") if @partitions < 1
         @full_schema = @table.schema
@@ -3092,6 +3378,7 @@ module Querious
             total_cold_files: @total_cold_files,
             pruned_cold_files: @pruned_cold_files,
             manifest_snapshot_id: @manifest_snapshot_id,
+            pinned_snapshot: @pinned_snapshot,
           )
         else
           self
@@ -3136,13 +3423,17 @@ module Querious
 
             snap_hot = @table.snapshot_hot_for_scan(@scope, tenant_id: @tenant_id)
             snap_cold = if @scope.all? || @scope.cold_only?
-                          cur_snap_id = @table.latest_manifest_snapshot_id(@tenant_id)
-                          if cur_snap_id == @manifest_snapshot_id
+                          if @pinned_snapshot
                             @matched_cold_entries
                           else
-                            all_cold = @table.discover_cold_entries(@tenant_id, assigned_files: @assigned_files)
-                            matched, _ = @table.filter_cold_entries(all_cold, @filters, tenant_id: @tenant_id)
-                            matched
+                            cur_snap_id = @table.latest_manifest_snapshot_id(@tenant_id)
+                            if cur_snap_id == @manifest_snapshot_id
+                              @matched_cold_entries
+                            else
+                              all_cold = @table.discover_cold_entries(@tenant_id, assigned_files: @assigned_files)
+                              matched, _ = @table.filter_cold_entries(all_cold, @filters, tenant_id: @tenant_id)
+                              matched
+                            end
                           end
                         else
                           [] of ManifestFileEntry
