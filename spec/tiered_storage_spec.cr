@@ -505,17 +505,19 @@ describe Querious::Tiered do
           end
 
           tbl.discover_cold_files.size.should eq(3)
-          store.list("").size.should eq(6) # 3 .parquet + 3 .cidx
+          data_and_sidecars = store.list("").reject(&.includes?("/_manifest/"))
+          data_and_sidecars.size.should eq(9) # 3 .parquet + 3 .cidx + 3 .fts
 
           before_res = session.collect(session.sql("SELECT ts, trace_id, latency_ms FROM logs ORDER BY ts"))
           before_ids = collect_string_col(before_res, "trace_id")
           before_lat = collect_int64_col(before_res, "latency_ms")
           before_res.each(&.release)
 
-          compacted = tbl.compact_cold(pool, min_files: 2)
+          compacted = tbl.compact_cold(pool, min_files: 2, grace_period: 0.seconds)
           compacted.should eq(3)
           tbl.discover_cold_files.size.should eq(1)
-          store.list("").size.should eq(2) # 1 compacted .parquet + 1 rebuilt .cidx
+          after_sidecars = store.list("").reject(&.includes?("/_manifest/"))
+          after_sidecars.size.should eq(3) # 1 compacted .parquet + 1 rebuilt .cidx + 1 rebuilt .fts
 
           # Verify rebuilt CompanionIndex spans all 6 rows
           cidx = tbl.load_companion_index(tbl.discover_cold_files[0]).not_nil!
@@ -570,14 +572,14 @@ describe Querious::Tiered do
           tbl.flush_to_cold(pool)
 
           tbl.discover_cold_files.size.should eq(3)
-          store.list("").size.should eq(6)
+          store.list("").reject(&.includes?("/_manifest/")).size.should eq(6)
 
           # Expire everything with max_time_ns < 1000 (removes old and mid, keeps new)
           deleted = tbl.run_retention(cutoff_ns: 1_000_i64)
           deleted.should eq(2)
           tbl.discover_cold_files.size.should eq(1)
           # Both .parquet and .cidx of expired files were deleted!
-          store.list("").size.should eq(2)
+          store.list("").reject(&.includes?("/_manifest/")).size.should eq(2)
 
           res = session.collect(session.sql("SELECT ts, trace_id FROM metrics ORDER BY ts"))
           collect_string_col(res, "trace_id").should eq(["new-1", "new-2"])
@@ -743,5 +745,393 @@ describe Querious::Tiered do
         end
       end
     end
+  end
+
+  describe "Production DBaaS Upgrades (Manifest CAS, Group-Commit WAL, Compaction, Multi-Tenancy, GDPR, LRU)" do
+    it "commits TableManifest via atomic CAS with retry, eliminates ListObjectsV2 on scans, and exposes CBO TableStatistics" do
+      with_checked_pool do |pool|
+        base_store = Querious::IOStore::MemoryObjectStore.new
+        counting_store = ListCountingObjectStore.new(base_store)
+        schema = make_events_schema
+
+        cfg_a = Querious::Tiered::TieredConfig.new(
+          table_name: "otel_spans",
+          node_id: "node-a",
+          cold_root: "cluster",
+          time_column: "ts",
+          bloom_columns: ["trace_id"],
+          trigram_columns: ["body"],
+        )
+        cfg_b = Querious::Tiered::TieredConfig.new(
+          table_name: "otel_spans",
+          node_id: "node-b",
+          cold_root: "cluster",
+          time_column: "ts",
+          bloom_columns: ["trace_id"],
+          trigram_columns: ["body"],
+        )
+
+        tbl_a = Querious::Tiered::TieredTable.new(schema, counting_store, cfg_a)
+        tbl_b = Querious::Tiered::TieredTable.new(schema, counting_store, cfg_b)
+
+        begin
+          # Concurrent flushes from two nodes exercising atomic put_if_absent CAS
+          ba = make_events_batch(schema, pool, [1_000_i64, 2_000_i64], ["t-a1", "t-a2"], ["api", "api"], ["hello alpha", "hello beta"], [10_i64, 20_i64])
+          bb = make_events_batch(schema, pool, [3_000_i64, 4_000_i64], ["t-b1", "t-b2"], ["web", "web"], ["hello gamma", "hello delta"], [30_i64, 40_i64])
+          tbl_a.append(ba, wal_seq: 10_u64)
+          tbl_b.append(bb, wal_seq: 20_u64)
+          ba.release
+          bb.release
+
+          tbl_a.flush_to_cold(pool).should eq(2_i64)
+          tbl_b.flush_to_cold(pool).should eq(2_i64)
+
+          snap = tbl_a.latest_manifest.not_nil!
+          snap.snapshot_id.should eq(2_u64)
+          snap.files.size.should eq(2)
+          snap.wal_watermarks["node-a"].should eq(10_u64)
+          snap.wal_watermarks["node-b"].should eq(20_u64)
+          base_store.exists?(tbl_a.manifest_store.version_path(1_u64)).should be_true
+          base_store.exists?(tbl_a.manifest_store.version_path(2_u64)).should be_true
+          base_store.exists?(tbl_a.manifest_store.latest_path).should be_true
+
+          # Simulate crash where latest.json is stale (still at v1) while v2 was committed via put_if_absent
+          v1_bytes = base_store.get(tbl_a.manifest_store.version_path(1_u64))
+          base_store.put(tbl_a.manifest_store.latest_path, v1_bytes)
+          recovered = tbl_a.latest_manifest.not_nil!
+          recovered.snapshot_id.should eq(2_u64)
+          recovered.files.size.should eq(2)
+
+          # Verify ZERO ObjectStore#list calls during SQL scan!
+          counting_store.reset_list_count
+          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          session.register_table("otel_spans", tbl_a)
+          out = session.collect(session.sql("SELECT COUNT(*) AS cnt, MAX(latency_ms) AS mx FROM otel_spans"))
+          begin
+            out[0]["cnt"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(4_i64)
+            out[0]["mx"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(40_i64)
+          ensure
+            out.each(&.release)
+          end
+          counting_store.list_calls.should eq(0)
+
+          # Verify TableProvider#statistics directly from manifest aggregates (for CBO!)
+          tstats = tbl_a.statistics.not_nil!
+          tstats.row_count.should eq(4_i64)
+          tstats.total_byte_size.not_nil!.should be > 0_i64
+          lat_stats = tstats.column("latency_ms").not_nil!
+          lat_stats.min_value.not_nil!.value.should eq(10_i64)
+          lat_stats.max_value.not_nil!.value.should eq(40_i64)
+          lat_stats.null_count.should eq(0_i64)
+        ensure
+          tbl_a.release
+          tbl_b.release
+        end
+      end
+    end
+
+    it "uses O(N) group-commit micro-segments in ObjectWal with CRC32 on SequinsBincode, legacy v1 compat, and corrupt counters" do
+      store = Querious::IOStore::MemoryObjectStore.new
+      wal = Querious::Tiered::ObjectWal.new(
+        store,
+        node_id: "node-gc",
+        format: Querious::Tiered::WalFormat::SequinsBincode,
+        group_commit_bytes: 512_i64,
+        bincode_checksum: true,
+      )
+
+      # Append 50 entries of 64 bytes each (~4.6 KiB raw); group-commit must write O(N) bytes, NOT O(N^2)!
+      payload = Bytes.new(64, 0x42_u8)
+      50.times { |i| wal.append("logs", payload, timestamp_ns: (i + 1).to_i64 * 100_i64) }
+      wal.sync
+
+      # With O(N^2) rewrites, 50 appends of ~100B would write ~125 KiB; micro-segments write ~5 KiB!
+      wal.bytes_written_total.should be < 10_000_i64
+      wal.segment_writes_count.should be <= 12_i64
+
+      replayed = [] of Querious::Tiered::WalEntry
+      wal.replay { |e| replayed << e }
+      replayed.size.should eq(50)
+      wal.corrupt_entries_count.should eq(0_i64)
+
+      # Corrupt a byte inside the last SequinsBincode segment -> CRC32 catches it and increments corrupt_entries_count!
+      last_seg = wal.segment_paths.last
+      raw = store.get(last_seg)
+      tampered = Bytes.new(raw.size)
+      raw.copy_to(tampered)
+      tampered[tampered.size - 10] ^= 0xFF_u8
+      store.put(last_seg, tampered)
+
+      after_tamper = [] of Querious::Tiered::WalEntry
+      wal.replay { |e| after_tamper << e }
+      after_tamper.size.should be < 50
+      wal.corrupt_entries_count.should be >= 1_i64
+
+      # Verify backward compatibility reading legacy v1 unchecksummed SequinsBincode entries
+      v1_store = Querious::IOStore::MemoryObjectStore.new
+      v1_wal = Querious::Tiered::ObjectWal.new(
+        v1_store,
+        node_id: "legacy",
+        format: Querious::Tiered::WalFormat::SequinsBincode,
+        bincode_checksum: false,
+      )
+      v1_wal.append("traces", "legacy-v1-payload".to_slice, timestamp_ns: 999_i64)
+      v1_wal.sync
+
+      v2_reader = Querious::Tiered::ObjectWal.new(
+        v1_store,
+        node_id: "legacy",
+        format: Querious::Tiered::WalFormat::SequinsBincode,
+        bincode_checksum: true,
+      )
+      v1_replayed = [] of Querious::Tiered::WalEntry
+      v2_reader.replay { |e| v1_replayed << e }
+      v1_replayed.size.should eq(1)
+      String.new(v1_replayed[0].payload).should eq("legacy-v1-payload")
+      v2_reader.corrupt_entries_count.should eq(0_i64)
+    end
+
+    it "emits .cidx and persisted InvertedIndexSegment (.fts) by default for Hive Vortex layout and scales Trigram adaptively" do
+      Querious::Tiered::TrigramIndex.for_rows(500).bits.size.should eq(8_192)
+      Querious::Tiered::TrigramIndex.for_rows(5_000).bits.size.should eq(32_768)
+      Querious::Tiered::TrigramIndex.for_rows(30_000).bits.size.should eq(65_536)
+      Querious::Tiered::TrigramIndex.for_rows(100_000).bits.size.should eq(131_072)
+
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = make_events_schema
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "hive_logs",
+          node_id: "node-h",
+          time_column: "ts",
+          bloom_columns: ["trace_id"],
+          trigram_columns: ["body"],
+          cold_format: Querious::Tiered::ColdFormat::Vortex,
+          cold_layout: Querious::Tiered::ColdLayout::HivePartitioned,
+          hive_prefix: "logs",
+        )
+        cfg.write_companion_index?.should be_true
+        cfg.write_fts_index?.should be_true
+
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+        begin
+          ts = Time.utc(2026, 12, 15, 14, 0, 0).to_unix_ns.to_i64
+          b = make_events_batch(schema, pool, [ts], ["tr-hive-1"], ["edge"], ["fatal deadlock in transaction manager"], [99_i64])
+          tbl.append(b)
+          b.release
+          tbl.flush_to_cold(pool).should eq(1_i64)
+
+          cold_path = tbl.discover_cold_files.first
+          cold_path.should start_with("logs/year=2026/month=12/day=15/")
+          cold_path.should end_with(".vortex")
+          store.exists?(Querious::Tiered::TieredTable.cidx_path_for(cold_path)).should be_true
+          store.exists?(Querious::Tiered::TieredTable.fts_path_for(cold_path)).should be_true
+
+          fts_seg = tbl.load_fts_segment(cold_path).not_nil!
+          fts_seg.might_match_query?("deadlock transaction", match_all: true).should be_true
+          fts_seg.might_match_query?("deadlock kubernetes", match_all: true).should be_false
+        ensure
+          tbl.release
+        end
+      end
+    end
+
+    it "compacts per time bucket, validates fencing tokens, and retains superseded files during grace period" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = make_events_schema
+        hour_ns = 3_600_000_000_000_i64
+
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "bucketed",
+          node_id: "node-1",
+          time_column: "ts",
+          compaction_bucket_ns: hour_ns,
+          compaction_grace_period: 30.seconds,
+          fencing_token: 5_u64,
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+
+        begin
+          # Bucket 0 (hour 1): 2 small files
+          2.times do |i|
+            b = make_events_batch(schema, pool, [hour_ns + i.to_i64 * 1000_i64], ["h1-#{i}"], ["s"], ["m"], [1_i64])
+            tbl.append(b)
+            b.release
+            tbl.flush_to_cold(pool)
+          end
+          # Bucket 1 (hour 2): 2 small files
+          2.times do |i|
+            b = make_events_batch(schema, pool, [2_i64 * hour_ns + i.to_i64 * 1000_i64], ["h2-#{i}"], ["s"], ["m"], [2_i64])
+            tbl.append(b)
+            b.release
+            tbl.flush_to_cold(pool)
+          end
+
+          tbl.discover_cold_files.size.should eq(4)
+          old_files = tbl.discover_cold_files.dup
+
+          # Stale fencing token (4 < 5) MUST fail cleanly without mutating manifest!
+          expect_raises(Querious::IOStore::PreconditionFailedError) do
+            tbl.compact_cold(pool, min_files: 2, fencing_token: 4_u64)
+          end
+          tbl.discover_cold_files.size.should eq(4)
+
+          # Valid fencing token compacts each hourly bucket independently -> 2 compacted files!
+          t0 = 10_000_000_000_000_i64
+          compacted = tbl.compact_cold(pool, min_files: 2, fencing_token: 5_u64, now_ns: t0)
+          compacted.should eq(4)
+          tbl.discover_cold_files.size.should eq(2)
+
+          # Grace period: old files STILL exist in ObjectStore so concurrent readers don't fail!
+          old_files.each { |f| store.exists?(f).should be_true }
+          tbl.gc_pending_deletes(now_ns: t0 + 10_000_000_000_i64).should eq(0)
+          old_files.each { |f| store.exists?(f).should be_true }
+
+          # After grace period expires (30s): gc_pending_deletes physically removes superseded objects!
+          deleted_objs = tbl.gc_pending_deletes(now_ns: t0 + 31_000_000_000_i64)
+          deleted_objs.should be >= 4
+          old_files.each { |f| store.exists?(f).should be_false }
+        ensure
+          tbl.release
+        end
+      end
+    end
+
+    it "supports multi-tenancy isolation, per-tenant retention, GDPR row/predicate deletes, tenant deletion, and bounded LRU caches" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = make_events_schema
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "mt_events",
+          node_id: "node-1",
+          cold_root: "cloud",
+          time_column: "ts",
+          bloom_columns: ["trace_id"],
+          trigram_columns: ["body"],
+          multi_tenant: true,
+          tenant_id: "tenant-a",
+          max_cache_entries: 2,
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session.register_table("events_a", tbl.for_tenant("tenant-a"))
+        session.register_table("events_b", tbl.for_tenant("tenant-b"))
+
+        begin
+          # Flush 2 files for tenant-a (old & fresh) and 2 files for tenant-b (old & fresh)
+          [
+            {"tenant-a", 100_i64, ["a-old-1", "a-old-2"], ["drop-me", "keep-me"]},
+            {"tenant-a", 5000_i64, ["a-new-1", "a-new-2"], ["pii-user-42", "ok-row"]},
+            {"tenant-b", 100_i64, ["b-old-1", "b-old-2"], ["b-msg-1", "b-msg-2"]},
+            {"tenant-b", 5000_i64, ["b-new-1", "b-new-2"], ["b-msg-3", "b-msg-4"]},
+          ].each do |tid, ts, traces, bodies|
+            b = make_events_batch(schema, pool, [ts, ts + 10_i64], traces, ["svc", "svc"], bodies.map(&.as(String?)), [1_i64, 2_i64])
+            tbl.append(b)
+            b.release
+            tbl.flush_to_cold(pool, tenant_id: tid).should eq(2_i64)
+          end
+
+          # Verify physical tenant prefixes
+          a_files = tbl.discover_cold_files(tenant_id: "tenant-a")
+          b_files = tbl.discover_cold_files(tenant_id: "tenant-b")
+          a_files.size.should eq(2)
+          b_files.size.should eq(2)
+          a_files.all?(&.starts_with?("cloud/tenants/tenant-a/")).should be_true
+          b_files.all?(&.starts_with?("cloud/tenants/tenant-b/")).should be_true
+
+          # Verify bounded LRU cache never exceeds max_cache_entries (2) even after loading 4 files
+          (a_files + b_files).each { |f| tbl.load_companion_index(f) }
+          tbl.cidx_cache_size.should be <= 2
+
+          # GDPR row-level delete via delete_rows (deletes row 0 "a-old-1" from first file)
+          tbl.delete_rows(a_files[0], [0_i64]).should eq(1)
+
+          # Also add a hot batch containing a PII row and verify delete_where_predicate deletes across BOTH hot + cold!
+          b_hot = make_events_batch(schema, pool, [9000_i64, 9010_i64], ["a-hot-pii", "a-hot-ok"], ["svc", "svc"], ["pii-user-42", "hot-keep"], [1_i64, 2_i64])
+          tbl.append(b_hot)
+          b_hot.release
+
+          # GDPR predicate delete via delete_where_predicate (deletes "a-hot-pii" from hot AND "a-new-1" from cold!)
+          tbl.delete_where_predicate(pool, Querious.col("body").eq("pii-user-42"), tenant_id: "tenant-a").should eq(2_i64)
+
+          # SQL query for tenant-a sees ONLY surviving 3 rows ("a-hot-ok", "a-new-2", "a-old-2")!
+          res_a = session.collect(session.sql("SELECT trace_id FROM events_a ORDER BY trace_id"))
+          collect_string_col(res_a, "trace_id").should eq(["a-hot-ok", "a-new-2", "a-old-2"])
+          res_a.each(&.release)
+
+          # Flush hot batch so tenant-a cold files don't interfere with retention count below
+          tbl.hot.release_all
+
+          # Tenant-b is completely unaffected (still has all 4 rows)!
+          res_b = session.collect(session.sql("SELECT trace_id FROM events_b ORDER BY trace_id"))
+          collect_string_col(res_b, "trace_id").should eq(["b-new-1", "b-new-2", "b-old-1", "b-old-2"])
+          res_b.each(&.release)
+
+          # Per-tenant retention: expire ts < 1000 ONLY for tenant-a (keeps tenant-b's old file!)
+          tbl.run_retention(1_000_i64, tenant_id: "tenant-a").should eq(1)
+          tbl.discover_cold_files(tenant_id: "tenant-a").size.should eq(1)
+          tbl.discover_cold_files(tenant_id: "tenant-b").size.should eq(2)
+
+          # GDPR delete_tenant("tenant-b"): removes all tenant-b files atomically via delete_many
+          tbl.delete_tenant("tenant-b").should eq(2)
+          tbl.discover_cold_files(tenant_id: "tenant-b").should be_empty
+          b_files.each { |f| store.exists?(f).should be_false }
+          tbl.discover_cold_files(tenant_id: "tenant-a").size.should eq(1)
+        ensure
+          tbl.release
+        end
+      end
+    end
+  end
+end
+
+private class ListCountingObjectStore
+  include Querious::IOStore::ObjectStore
+
+  getter list_calls = 0
+
+  def initialize(@inner : Querious::IOStore::MemoryObjectStore)
+  end
+
+  def reset_list_count : Nil
+    @list_calls = 0
+  end
+
+  def get(path : String) : Bytes
+    @inner.get(path)
+  end
+
+  def get_range(path : String, offset : Int64, length : Int64) : Bytes
+    @inner.get_range(path, offset, length)
+  end
+
+  def head_size(path : String) : Int64
+    @inner.head_size(path)
+  end
+
+  def put(path : String, data : Bytes) : Nil
+    @inner.put(path, data)
+  end
+
+  def put_if_absent(path : String, data : Bytes) : Bool
+    @inner.put_if_absent(path, data)
+  end
+
+  def list(prefix : String = "") : Array(String)
+    @list_calls += 1
+    @inner.list(prefix)
+  end
+
+  def exists?(path : String) : Bool
+    @inner.exists?(path)
+  end
+
+  def delete(path : String) : Nil
+    @inner.delete(path)
+  end
+
+  def delete_many(paths : Array(String)) : Int32
+    @inner.delete_many(paths)
   end
 end

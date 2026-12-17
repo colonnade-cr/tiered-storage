@@ -171,6 +171,45 @@ module Querious
         end
         to_release.each { |node| node.batch.release }
       end
+
+      # Replaces unflushed hot batches by yielding each batch to `&transform`.
+      # If `&transform` returns a new `RecordBatch`, the old node is replaced and
+      # released; if it returns `nil`, the node is removed. Returns total rows removed.
+      def replace_unflushed(&transform : Columnar::RecordBatch -> Columnar::RecordBatch?) : Int64
+        old_batches = [] of Columnar::RecordBatch
+        removed_rows = 0_i64
+
+        @mutex.synchronize do
+          new_nodes = Array(ChainNode).new(@nodes.size)
+          @nodes.each do |node|
+            if node.flushed?
+              new_nodes << node
+              next
+            end
+
+            orig_rows = node.batch.row_count.to_i64
+            replacement = yield node.batch
+            if replacement.nil?
+              removed_rows += orig_rows
+              old_batches << node.batch
+            elsif replacement.same?(node.batch)
+              new_nodes << node
+            else
+              removed_rows += Math.max(0_i64, orig_rows - replacement.row_count.to_i64)
+              old_batches << node.batch
+              if replacement.row_count > 0
+                new_nodes << ChainNode.new(replacement, node.wal_seq, node.ingested_at_ns)
+              else
+                replacement.release
+              end
+            end
+          end
+          @nodes = new_nodes
+        end
+
+        old_batches.each(&.release)
+        removed_rows
+      end
     end
 
     # Physical scan over a `BatchChain`'s unflushed hot batches.

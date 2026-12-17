@@ -119,19 +119,39 @@ module Querious
       end
     end
 
-    # Fixed 64-Kbit (8 KiB) bitset indexing lowercase 3-byte trigrams for
-    # skipping cold Parquet files on substring, LIKE, and FTS predicates.
+    # Adaptive power-of-2 bitset (8 KiB .. 128 KiB) indexing lowercase 3-byte
+    # trigrams for skipping cold Parquet/Vortex files on substring, LIKE, and FTS predicates.
     class TrigramIndex
-      BIT_COUNT  = 65_536
-      BYTE_COUNT = BIT_COUNT // 8 # 8 KiB
-      BIT_MASK   = 0xFFFF_u64
+      BIT_COUNT      =  65_536 # default 8 KiB
+      BYTE_COUNT     = BIT_COUNT // 8
+      MIN_BYTE_COUNT =      64
+      MAX_BYTE_COUNT = 131_072 # 128 KiB (1 Mbit)
+      BIT_MASK       = 0xFFFF_u64
 
       getter bits : Bytes
+      getter bit_count : Int32
+      @bit_mask : UInt64
+
+      def self.for_rows(row_count : Int32) : TrigramIndex
+        byte_len = if row_count <= 2_000
+                     BYTE_COUNT # 8 KiB (64 Kbit)
+                   elsif row_count <= 16_000
+                     32_768 # 32 KiB (256 Kbit)
+                   elsif row_count <= 65_536
+                     65_536 # 64 KiB (512 Kbit)
+                   else
+                     MAX_BYTE_COUNT # 128 KiB (1 Mbit)
+                   end
+        new(Bytes.new(byte_len, 0_u8))
+      end
 
       def initialize(@bits : Bytes = Bytes.new(BYTE_COUNT, 0_u8))
-        if @bits.size != BYTE_COUNT
-          raise ArgumentError.new("TrigramIndex requires exactly #{BYTE_COUNT} bytes, got #{@bits.size}")
+        sz = @bits.size
+        if sz < MIN_BYTE_COUNT || (sz & (sz - 1)) != 0
+          raise ArgumentError.new("TrigramIndex requires a power-of-2 byte size >= #{MIN_BYTE_COUNT}, got #{sz}")
         end
+        @bit_count = sz * 8
+        @bit_mask = (@bit_count - 1).to_u64
       end
 
       def add_text(text : String) : Nil
@@ -148,8 +168,8 @@ module Querious
           b2 = ascii_lower(bytes[i + 2])
           h1 = IndexHash.fnv1a_trigram(b0, b1, b2)
           h2 = IndexHash.splitmix64(h1)
-          set_bit((h1 & BIT_MASK).to_i32)
-          set_bit((h2 & BIT_MASK).to_i32)
+          set_bit((h1 & @bit_mask).to_i32)
+          set_bit((h2 & @bit_mask).to_i32)
           i += 1
         end
       end
@@ -165,8 +185,8 @@ module Querious
           b2 = ascii_lower(bytes[i + 2])
           h1 = IndexHash.fnv1a_trigram(b0, b1, b2)
           h2 = IndexHash.splitmix64(h1)
-          return false unless bit_set?((h1 & BIT_MASK).to_i32)
-          return false unless bit_set?((h2 & BIT_MASK).to_i32)
+          return false unless bit_set?((h1 & @bit_mask).to_i32)
+          return false unless bit_set?((h2 & @bit_mask).to_i32)
           i += 1
         end
         true
@@ -277,7 +297,7 @@ module Querious
           next unless col_idx
           col = batch[col_idx]
           next unless col.is_a?(Columnar::Utf8ViewArray)
-          ti = TrigramIndex.new
+          ti = TrigramIndex.for_rows(row_count)
           row_count.times do |i|
             phys = sel ? sel[i].to_i32 : i
             next if col.null?(phys)
