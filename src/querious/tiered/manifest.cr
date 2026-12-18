@@ -11,11 +11,17 @@ module Querious
 
       MAX_STAT_STRING_BYTES = 64
 
+      @[JSON::Field(emit_null: false)]
       property min_i64 : Int64? = nil
+      @[JSON::Field(emit_null: false)]
       property max_i64 : Int64? = nil
+      @[JSON::Field(emit_null: false)]
       property min_f64 : Float64? = nil
+      @[JSON::Field(emit_null: false)]
       property max_f64 : Float64? = nil
+      @[JSON::Field(emit_null: false)]
       property min_str : String? = nil
+      @[JSON::Field(emit_null: false)]
       property max_str : String? = nil
       property null_count : Int64 = 0_i64
 
@@ -181,14 +187,19 @@ module Querious
       property tenant_id : String = "default"
       property node_id : String = "local"
       property format : String = "parquet"
+      @[JSON::Field(emit_null: false)]
       property min_time_ns : Int64? = nil
+      @[JSON::Field(emit_null: false)]
       property max_time_ns : Int64? = nil
       property row_count : Int64 = 0_i64
       property size_bytes : Int64 = 0_i64
+      @[JSON::Field(emit_null: false)]
       property cidx_path : String? = nil
+      @[JSON::Field(emit_null: false)]
       property fts_index_path : String? = nil
       property column_stats : Hash(String, ColumnStatSummary) = {} of String => ColumnStatSummary
       property deleted_row_ids : Array(Int64) = [] of Int64
+      @[JSON::Field(emit_null: false)]
       property tombstone_path : String? = nil
 
       def initialize(
@@ -290,6 +301,29 @@ module Querious
 
       def max_wal_watermark(node_id : String) : UInt64
         @wal_watermarks[node_id]? || 0_u64
+      end
+
+      # Zero-IO manifest-level pruning across tenant, time range, and per-column
+      # zone-map min/max/null statistics (`ManifestFileEntry#column_stats`).
+      def prune_files(
+        filters : Array(LogicalExpr),
+        time_column : String? = nil,
+        tenant_id : String? = nil,
+      ) : {Array(ManifestFileEntry), Int32}
+        zm = ManifestZoneMapFilter.compile(filters, time_column: time_column)
+        matched = [] of ManifestFileEntry
+        pruned = 0
+        @files.each do |entry|
+          if tenant_id && entry.tenant_id != tenant_id
+            next
+          end
+          if zm.might_match?(entry)
+            matched << entry
+          else
+            pruned += 1
+          end
+        end
+        {matched, pruned}
       end
 
       # Computes CBO `TableStatistics` directly from manifest aggregates in O(files)
@@ -773,7 +807,16 @@ module Querious
       end
 
       private def extract_snapshot_id(raw : Bytes) : UInt64?
-        TableManifest.from_json(String.new(raw)).snapshot_id
+        parser = JSON::PullParser.new(String.new(raw))
+        return nil unless parser.kind.begin_object?
+        parser.read_object do |key|
+          if key == "snapshot_id"
+            return parser.read_int.to_u64
+          else
+            parser.skip
+          end
+        end
+        nil
       rescue
         nil
       end
@@ -799,6 +842,397 @@ module Querious
           out << IO::ByteFormat::LittleEndian.decode(Int64, bytes[8 + i * 8, 8])
         end
         out
+      end
+    end
+
+    # Pre-compiled zero-IO manifest zone-map predicate evaluator.
+    # Compiled once per query from `Array(LogicalExpr)` so pruning 100,000+
+    # `ManifestFileEntry` records executes in a single linear pass with zero
+    # per-file allocations and guaranteed soundness (never false-negative prunes).
+    class ManifestZoneMapFilter
+      enum Op : UInt8
+        Eq
+        Lt
+        Lte
+        Gt
+        Gte
+        In
+        IsNull
+        IsNotNull
+      end
+
+      private struct IntPredicate
+        getter col : String
+        getter op : Op
+        getter val : Int64
+        getter in_vals : Array(Int64)?
+
+        def initialize(@col : String, @op : Op, @val : Int64 = 0_i64, @in_vals : Array(Int64)? = nil)
+        end
+      end
+
+      private struct FloatPredicate
+        getter col : String
+        getter op : Op
+        getter val : Float64
+        getter in_vals : Array(Float64)?
+
+        def initialize(@col : String, @op : Op, @val : Float64 = 0.0, @in_vals : Array(Float64)? = nil)
+        end
+      end
+
+      private struct StringPredicate
+        getter col : String
+        getter op : Op
+        getter val : String
+        getter in_vals : Array(String)?
+
+        def initialize(@col : String, @op : Op, @val : String = "", @in_vals : Array(String)? = nil)
+        end
+      end
+
+      private struct NullPredicate
+        getter col : String
+        getter? is_null : Bool
+
+        def initialize(@col : String, @is_null : Bool)
+        end
+      end
+
+      getter min_time_ns : Int64?
+      getter max_time_ns : Int64?
+      @int_preds : Array(IntPredicate)
+      @float_preds : Array(FloatPredicate)
+      @str_preds : Array(StringPredicate)
+      @null_preds : Array(NullPredicate)
+
+      def initialize(
+        @min_time_ns : Int64?,
+        @max_time_ns : Int64?,
+        @int_preds : Array(IntPredicate),
+        @float_preds : Array(FloatPredicate),
+        @str_preds : Array(StringPredicate),
+        @null_preds : Array(NullPredicate),
+      )
+      end
+
+      def empty? : Bool
+        @min_time_ns.nil? && @max_time_ns.nil? &&
+          @int_preds.empty? && @float_preds.empty? && @str_preds.empty? && @null_preds.empty?
+      end
+
+      def has_column_predicates? : Bool
+        !@int_preds.empty? || !@float_preds.empty? || !@str_preds.empty? || !@null_preds.empty?
+      end
+
+      def self.compile(filters : Array(LogicalExpr), time_column : String? = nil) : ManifestZoneMapFilter
+        min_time : Int64? = nil
+        max_time : Int64? = nil
+        int_preds = [] of IntPredicate
+        float_preds = [] of FloatPredicate
+        str_preds = [] of StringPredicate
+        null_preds = [] of NullPredicate
+
+        filters.each do |filter|
+          filter.split_conjuncts.each do |conj|
+            case conj
+            when IsNullExpr
+              if col = conj.expr.as?(ColumnExpr)
+                null_preds << NullPredicate.new(col.name, !conj.negated?)
+              end
+            when InListExpr
+              next if conj.negated?
+              col = conj.expr.as?(ColumnExpr)
+              next unless col
+              next if conj.list.empty?
+
+              all_int = true
+              all_float = true
+              all_str = true
+              i_vals = [] of Int64
+              f_vals = [] of Float64
+              s_vals = [] of String
+              valid = true
+
+              conj.list.each do |item|
+                lit_expr = item.as?(LiteralExpr)
+                unless lit_expr
+                  valid = false
+                  break
+                end
+                sv = lit_expr.value
+                if sv.null?
+                  valid = false
+                  break
+                end
+                if iv = extract_i64(sv)
+                  i_vals << iv
+                  f_vals << iv.to_f64
+                  all_str = false
+                elsif fv = extract_f64(sv)
+                  all_int = false
+                  all_str = false
+                  f_vals << fv unless fv.nan?
+                elsif str = sv.value.as?(String)
+                  all_int = false
+                  all_float = false
+                  s_vals << str
+                else
+                  valid = false
+                  break
+                end
+              end
+
+              next unless valid
+              if all_int && !i_vals.empty?
+                int_preds << IntPredicate.new(col.name, Op::In, in_vals: i_vals)
+              elsif all_float && !f_vals.empty?
+                float_preds << FloatPredicate.new(col.name, Op::In, in_vals: f_vals)
+              elsif all_str && !s_vals.empty?
+                str_preds << StringPredicate.new(col.name, Op::In, in_vals: s_vals)
+              end
+            when BinaryExpr
+              next unless conj.op.comparison?
+              next if conj.op.neq?
+
+              col_name : String? = nil
+              op = conj.op
+              lit : ScalarValue? = nil
+
+              if conj.left.is_a?(ColumnExpr) && conj.right.is_a?(LiteralExpr)
+                col_name = conj.left.as(ColumnExpr).name
+                lit = conj.right.as(LiteralExpr).value
+              elsif conj.left.is_a?(LiteralExpr) && conj.right.is_a?(ColumnExpr)
+                col_name = conj.right.as(ColumnExpr).name
+                lit = conj.left.as(LiteralExpr).value
+                op = case op
+                     when .lt?  then BinaryOp::Gt
+                     when .lte? then BinaryOp::Gte
+                     when .gt?  then BinaryOp::Lt
+                     when .gte? then BinaryOp::Lte
+                     else            op
+                     end
+              end
+
+              next unless col_name && lit && !lit.null?
+              zm_op = case op
+                      when .eq?  then Op::Eq
+                      when .lt?  then Op::Lt
+                      when .lte? then Op::Lte
+                      when .gt?  then Op::Gt
+                      when .gte? then Op::Gte
+                      else            next
+                      end
+
+              if iv = extract_i64(lit)
+                if time_column && col_name == time_column
+                  case op
+                  when .gt?, .gte?
+                    lo = op.gt? ? (iv &+ 1_i64) : iv
+                    min_time = min_time ? Math.max(min_time, lo) : lo
+                  when .lt?, .lte?
+                    hi = op.lt? ? (iv &- 1_i64) : iv
+                    max_time = max_time ? Math.min(max_time, hi) : hi
+                  when .eq?
+                    min_time = min_time ? Math.max(min_time, iv) : iv
+                    max_time = max_time ? Math.min(max_time, iv) : iv
+                  end
+                end
+                int_preds << IntPredicate.new(col_name, zm_op, iv)
+              elsif fv = extract_f64(lit)
+                next if fv.nan?
+                float_preds << FloatPredicate.new(col_name, zm_op, fv)
+              elsif sv_str = lit.value.as?(String)
+                str_preds << StringPredicate.new(col_name, zm_op, sv_str)
+              end
+            end
+          end
+        end
+
+        new(min_time, max_time, int_preds, float_preds, str_preds, null_preds)
+      end
+
+      def might_match?(entry : ManifestFileEntry) : Bool
+        # 1. Fast manifest-level time-range check
+        if @min_time_ns || @max_time_ns
+          if (fmin = entry.min_time_ns) && (fmax = entry.max_time_ns)
+            if (lo = @min_time_ns) && fmax < lo
+              return false
+            end
+            if (hi = @max_time_ns) && fmin > hi
+              return false
+            end
+          end
+        end
+
+        stats = entry.column_stats
+        return true if stats.empty?
+
+        # 2. Int64/Int32/Timestamp zone-map checks
+        @int_preds.each do |p|
+          cs = stats[p.col]?
+          next unless cs
+          if entry.row_count > 0 && cs.null_count >= entry.row_count
+            return false
+          end
+          if cs.min_i64 || cs.max_i64
+            mn = cs.min_i64
+            mx = cs.max_i64
+            case p.op
+            when .eq?
+              return false if (mn && p.val < mn) || (mx && p.val > mx)
+            when .lt?
+              return false if mn && mn >= p.val
+            when .lte?
+              return false if mn && mn > p.val
+            when .gt?
+              return false if mx && mx <= p.val
+            when .gte?
+              return false if mx && mx < p.val
+            when .in?
+              if vals = p.in_vals
+                any = false
+                vals.each do |v|
+                  if (mn.nil? || v >= mn) && (mx.nil? || v <= mx)
+                    any = true
+                    break
+                  end
+                end
+                return false unless any
+              end
+            end
+          elsif cs.min_f64 || cs.max_f64
+            # Handle integer literal compared against Float64/Float32 column stats
+            mn = cs.min_f64
+            mx = cs.max_f64
+            fv = p.val.to_f64
+            case p.op
+            when .eq?
+              return false if (mn && fv < mn) || (mx && fv > mx)
+            when .lt?
+              return false if mn && mn >= fv
+            when .lte?
+              return false if mn && mn > fv
+            when .gt?
+              return false if mx && mx <= fv
+            when .gte?
+              return false if mx && mx < fv
+            when .in?
+              if vals = p.in_vals
+                any = false
+                vals.each do |v|
+                  vf = v.to_f64
+                  if (mn.nil? || vf >= mn) && (mx.nil? || vf <= mx)
+                    any = true
+                    break
+                  end
+                end
+                return false unless any
+              end
+            end
+          end
+        end
+
+        # 3. Float64/Float32 zone-map checks
+        @float_preds.each do |p|
+          cs = stats[p.col]?
+          next unless cs
+          if entry.row_count > 0 && cs.null_count >= entry.row_count
+            return false
+          end
+          mn = cs.min_f64
+          mx = cs.max_f64
+          next unless mn || mx
+          case p.op
+          when .eq?
+            return false if (mn && p.val < mn) || (mx && p.val > mx)
+          when .lt?
+            return false if mn && mn >= p.val
+          when .lte?
+            return false if mn && mn > p.val
+          when .gt?
+            return false if mx && mx <= p.val
+          when .gte?
+            return false if mx && mx < p.val
+          when .in?
+            if vals = p.in_vals
+              any = false
+              vals.each do |v|
+                if (mn.nil? || v >= mn) && (mx.nil? || v <= mx)
+                  any = true
+                  break
+                end
+              end
+              return false unless any
+            end
+          end
+        end
+
+        # 4. String (Utf8View) zone-map checks
+        @str_preds.each do |p|
+          cs = stats[p.col]?
+          next unless cs
+          if entry.row_count > 0 && cs.null_count >= entry.row_count
+            return false
+          end
+          mn = cs.min_str
+          mx = cs.max_str
+          next unless mn || mx
+          case p.op
+          when .eq?
+            return false if (mn && p.val < mn) || (mx && p.val > mx)
+          when .lt?
+            return false if mn && mn >= p.val
+          when .lte?
+            return false if mn && mn > p.val
+          when .gt?
+            return false if mx && mx <= p.val
+          when .gte?
+            return false if mx && mx < p.val
+          when .in?
+            if vals = p.in_vals
+              any = false
+              vals.each do |v|
+                if (mn.nil? || v >= mn) && (mx.nil? || v <= mx)
+                  any = true
+                  break
+                end
+              end
+              return false unless any
+            end
+          end
+        end
+
+        # 5. IS NULL / IS NOT NULL checks
+        @null_preds.each do |p|
+          cs = stats[p.col]?
+          next unless cs
+          if p.is_null?
+            return false if cs.null_count == 0_i64
+          else
+            return false if entry.row_count > 0 && cs.null_count >= entry.row_count
+          end
+        end
+
+        true
+      end
+
+      private def self.extract_i64(lit : ScalarValue) : Int64?
+        case raw = lit.value
+        when Int64  then raw
+        when Int32  then raw.to_i64
+        when UInt64 then raw <= Int64::MAX.to_u64 ? raw.to_i64 : nil
+        when UInt32 then raw.to_i64
+        else             nil
+        end
+      end
+
+      private def self.extract_f64(lit : ScalarValue) : Float64?
+        case raw = lit.value
+        when Float64 then raw
+        when Float32 then raw.to_f64
+        else              nil
+        end
       end
     end
   end

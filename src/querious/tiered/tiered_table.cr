@@ -2198,22 +2198,28 @@ module Querious
         cold_candidates = [] of ManifestFileEntry
 
         if scope.all? || scope.cold_only?
-          cold_candidates = discover_cold_entries(tenant_id, assigned_files: assigned_files)
+          cold_candidates = discover_cold_entries(tenant_id, assigned_files: assigned_files, sort: false)
         end
 
         matched_cold, pruned = filter_cold_entries(cold_candidates, filters, tenant_id: tenant_id)
+        matched_cold.sort_by!(&.path) if matched_cold.size > 1
         {hot_batches, matched_cold, pruned}
       end
 
       protected def discover_cold_entries(
         tenant_id : String? = nil,
         assigned_files : Set(String)? = nil,
+        sort : Bool = true,
       ) : Array(ManifestFileEntry)
         entries : Array(ManifestFileEntry) = if @config.use_manifest?
           if snap = latest_manifest(tenant_id)
             eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
-            list = snap.files.select { |e| eff_tenant.nil? || e.tenant_id == eff_tenant }
-            list.sort_by!(&.path)
+            list = if eff_tenant.nil?
+                     sort ? snap.files.dup : snap.files
+                   else
+                     snap.files.select { |e| e.tenant_id == eff_tenant }
+                   end
+            list.sort_by!(&.path) if sort && list.size > 1
             list
           elsif @config.multi_tenant?
             [] of ManifestFileEntry
@@ -2259,14 +2265,13 @@ module Querious
         filters : Array(LogicalExpr),
         tenant_id : String? = nil,
       ) : {Array(ManifestFileEntry), Int32}
-        return {candidates, 0} if candidates.empty? || filters.empty?
+        return {candidates.dup, 0} if candidates.empty? || filters.empty?
 
-        min_ns : Int64? = nil
-        max_ns : Int64? = nil
         tc = @config.time_column
-        if tc
-          min_ns, max_ns = extract_time_bounds(filters, tc)
-        end
+        zm_filter = ManifestZoneMapFilter.compile(filters, time_column: tc)
+        min_ns = zm_filter.min_time_ns
+        max_ns = zm_filter.max_time_ns
+        fts_queries = extract_fts_queries(filters)
 
         # 0. O(1) Time-Partitioned TraceLookupIndex resolution for `WHERE trace_id = '...'`
         # Resolves candidate files in 1 .tidx read instead of N serial .cidx S3 requests!
@@ -2277,11 +2282,7 @@ module Querious
             eff_tid = tenant_id || @config.tenant_id
             day_buckets = Set(Int64).new
             candidates.each do |entry|
-              if tc && (min_ns || max_ns)
-                if (fmin = entry.min_time_ns) && (fmax = entry.max_time_ns)
-                  next if (min_ns && fmax < min_ns) || (max_ns && fmin > max_ns)
-                end
-              end
+              next unless zm_filter.might_match?(entry)
               day_buckets << TraceIndexManager.day_bucket_for(entry.min_time_ns || entry.max_time_ns)
             end
             unless day_buckets.empty?
@@ -2293,17 +2294,13 @@ module Querious
         matched = [] of ManifestFileEntry
         pruned = 0
         candidates.each do |entry|
-          cold_path = entry.path
-
-          # 1. Zero-IO manifest time-range pruning!
-          if tc && (min_ns || max_ns)
-            if (fmin = entry.min_time_ns) && (fmax = entry.max_time_ns)
-              if (min_ns && fmax < min_ns) || (max_ns && fmin > max_ns)
-                pruned += 1
-                next
-              end
-            end
+          # 1. Zero-IO manifest time-range + column zone-map (min/max/null) pruning!
+          unless zm_filter.might_match?(entry)
+            pruned += 1
+            next
           end
+
+          cold_path = entry.path
 
           # 1b. TraceLookupIndex pruning BEFORE any .cidx or .fts S3 reads!
           if (t_idx = tidx_indexed) && (t_cand = tidx_candidates)
@@ -2314,19 +2311,19 @@ module Querious
           end
 
           # 2. Exact persisted FTS InvertedIndexSegment pruning for fts_match / fts_match_any!
-          if fts_pruned?(entry, filters)
+          if !fts_queries.empty? && fts_pruned_queries?(entry, fts_queries)
             pruned += 1
             next
           end
 
           # 3. CompanionIndex (.cidx) Bloom + Trigram + time pruning
-          cidx = load_companion_index(cold_path)
+          cidx = (entry.cidx_path || @config.write_companion_index?) ? load_companion_index(cold_path) : nil
           if cidx
             if !cidx.matches_filters?(filters)
               pruned += 1
               next
             end
-          elsif tc && (min_ns || max_ns) && cold_path.ends_with?(VTX_SUFFIX)
+          elsif tc && (min_ns || max_ns) && entry.min_time_ns.nil? && cold_path.ends_with?(VTX_SUFFIX)
             if range = cached_vortex_time_range(cold_path, tc)
               file_min, file_max = range
               if (min_ns && file_max < min_ns) || (max_ns && file_min > max_ns)
@@ -2363,7 +2360,7 @@ module Querious
         nil
       end
 
-      private def fts_pruned?(entry : ManifestFileEntry, filters : Array(LogicalExpr)) : Bool
+      private def extract_fts_queries(filters : Array(LogicalExpr)) : Array({String, Bool})
         fts_queries = [] of {String, Bool} # {query, match_all}
         filters.each do |filter|
           filter.split_conjuncts.each do |conj|
@@ -2383,11 +2380,18 @@ module Querious
             end
           end
         end
-        return false if fts_queries.empty?
+        fts_queries
+      end
 
+      private def fts_pruned_queries?(entry : ManifestFileEntry, fts_queries : Array({String, Bool})) : Bool
+        return false if fts_queries.empty?
         seg = load_fts_segment(entry.path)
         return false unless seg
         fts_queries.any? { |q, match_all| !seg.might_match_query?(q, match_all: match_all) }
+      end
+
+      private def fts_pruned?(entry : ManifestFileEntry, filters : Array(LogicalExpr)) : Bool
+        fts_pruned_queries?(entry, extract_fts_queries(filters))
       end
 
       private def cached_vortex_time_range(cold_path : String, time_col : String) : {Int64, Int64}?
@@ -3338,8 +3342,9 @@ module Querious
           @planned_cold_rows = pre.sum(&.effective_row_count)
         elsif @scope.all? || @scope.cold_only?
           @manifest_snapshot_id = @table.latest_manifest_snapshot_id(@tenant_id)
-          all_cold = @table.discover_cold_entries(@tenant_id, assigned_files: @assigned_files)
+          all_cold = @table.discover_cold_entries(@tenant_id, assigned_files: @assigned_files, sort: false)
           matched, pruned = @table.filter_cold_entries(all_cold, @filters, tenant_id: @tenant_id)
+          matched.sort_by!(&.path) if matched.size > 1
           @matched_cold_entries = matched
           @total_cold_files = all_cold.size
           @matched_cold_files = matched.size
