@@ -756,10 +756,10 @@ module Querious
 
         cutoff_id = cur.snapshot_id - keep.to_u64
         retention_cutoff_ns : Int64? = if mr = min_retention
-                                         (Time.utc - mr).to_unix_ns.to_i64
-                                       else
-                                         nil
-                                       end
+          (Time.utc - mr).to_unix_ns.to_i64
+        else
+          nil
+        end
 
         to_delete = [] of String
         list_version_entries.each do |ver, path|

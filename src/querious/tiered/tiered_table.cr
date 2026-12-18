@@ -318,12 +318,12 @@ module Querious
     class TieredTable
       include TableProvider
 
-      PART_PREFIX      = "part-"
-      PQ_SUFFIX        = ".parquet"
-      VTX_SUFFIX       = ".vortex"
-      CIDX_SUFFIX      = ".cidx"
-      FTS_SUFFIX       = ".fts"
-      TOMBSTONE_SUFFIX = ".tombstone"
+      PART_PREFIX            = "part-"
+      PQ_SUFFIX              = ".parquet"
+      VTX_SUFFIX             = ".vortex"
+      CIDX_SUFFIX            = ".cidx"
+      FTS_SUFFIX             = ".fts"
+      TOMBSTONE_SUFFIX       = ".tombstone"
       INLINE_TOMBSTONE_LIMIT = 10_000
 
       getter schema : Columnar::Schema
@@ -926,14 +926,14 @@ module Querious
         all_tenants : Bool = false,
       ) : Array(String)
         eff_tenant : String? = if all_tenants && tenant_id.nil?
-                                 nil
-                               elsif tenant_id
-                                 tenant_id
-                               elsif @config.multi_tenant?
-                                 @config.tenant_id
-                               else
-                                 nil
-                               end
+          nil
+        elsif tenant_id
+          tenant_id
+        elsif @config.multi_tenant?
+          @config.tenant_id
+        else
+          nil
+        end
 
         use_cache = @store.is_a?(IOStore::LocalObjectStore)
         if use_cache
@@ -2487,12 +2487,12 @@ module Querious
 
         return {min_ns, max_ns} unless col_name == time_col && lit && !lit.null?
         val : Int64? = case raw = lit.value
-                       when Int64  then raw
-                       when Int32  then raw.to_i64
-                       when UInt64 then raw <= Int64::MAX.to_u64 ? raw.to_i64 : nil
-                       when UInt32 then raw.to_i64
-                       else             nil
-                       end
+        when Int64  then raw
+        when Int32  then raw.to_i64
+        when UInt64 then raw <= Int64::MAX.to_u64 ? raw.to_i64 : nil
+        when UInt32 then raw.to_i64
+        else             nil
+        end
         return {min_ns, max_ns} unless val
 
         case op

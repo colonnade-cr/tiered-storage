@@ -186,10 +186,10 @@ module Querious
     # Adaptive power-of-2 bitset (8 KiB .. 128 KiB) indexing lowercase 3-byte
     # trigrams for skipping cold Parquet/Vortex files on substring, LIKE, and FTS predicates.
     class TrigramIndex
-      BIT_COUNT      =  65_536 # default 8 KiB
+      BIT_COUNT      = 65_536 # default 8 KiB
       BYTE_COUNT     = BIT_COUNT // 8
-      MIN_BYTE_COUNT =      64
-      MAX_BYTE_COUNT = 131_072 # 128 KiB (1 Mbit)
+      MIN_BYTE_COUNT =         64
+      MAX_BYTE_COUNT =    131_072 # 128 KiB (1 Mbit)
       BIT_MASK       = 0xFFFF_u64
 
       getter bits : Bytes

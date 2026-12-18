@@ -82,12 +82,12 @@ module Querious
             next unless strict_null_propagating_comparison?(conj.op)
 
             col_name : String? = if conj.left.is_a?(ColumnExpr) && conj.right.is_a?(LiteralExpr)
-                                   conj.left.as(ColumnExpr).name
-                                 elsif conj.left.is_a?(LiteralExpr) && conj.right.is_a?(ColumnExpr)
-                                   conj.right.as(ColumnExpr).name
-                                 else
-                                   nil
-                                 end
+              conj.left.as(ColumnExpr).name
+            elsif conj.left.is_a?(LiteralExpr) && conj.right.is_a?(ColumnExpr)
+              conj.right.as(ColumnExpr).name
+            else
+              nil
+            end
 
             if cname = col_name
               return true if file_schema.index_of?(cname).nil?
@@ -160,22 +160,22 @@ module Querious
         case col
         when Columnar::Int8Array
           case target_dt.kind
-          when .int8?                      then Columnar::Int8Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .int16?                     then Columnar::Kernels.cast_numeric(col, Int16, pool)
-          when .int32?, .date32?           then retag_int32(Columnar::Kernels.cast_numeric(col, Int32, pool), target_dt)
+          when .int8?                           then Columnar::Int8Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .int16?                          then Columnar::Kernels.cast_numeric(col, Int16, pool)
+          when .int32?, .date32?                then retag_int32(Columnar::Kernels.cast_numeric(col, Int32, pool), target_dt)
           when .int64?, .timestamp?, .duration? then retag_int64(Columnar::Kernels.cast_numeric(col, Int64, pool), target_dt)
-          when .float32?                   then Columnar::Kernels.cast_numeric(col, Float32, pool)
-          when .float64?                   then Columnar::Kernels.cast_numeric(col, Float64, pool)
-          else                                  raise unsupported_cast(col.data_type, target_dt)
+          when .float32?                        then Columnar::Kernels.cast_numeric(col, Float32, pool)
+          when .float64?                        then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          else                                       raise unsupported_cast(col.data_type, target_dt)
           end
         when Columnar::Int16Array
           case target_dt.kind
-          when .int16?                     then Columnar::Int16Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .int32?, .date32?           then retag_int32(Columnar::Kernels.cast_numeric(col, Int32, pool), target_dt)
+          when .int16?                          then Columnar::Int16Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .int32?, .date32?                then retag_int32(Columnar::Kernels.cast_numeric(col, Int32, pool), target_dt)
           when .int64?, .timestamp?, .duration? then retag_int64(Columnar::Kernels.cast_numeric(col, Int64, pool), target_dt)
-          when .float32?                   then Columnar::Kernels.cast_numeric(col, Float32, pool)
-          when .float64?                   then Columnar::Kernels.cast_numeric(col, Float64, pool)
-          else                                  raise unsupported_cast(col.data_type, target_dt)
+          when .float32?                        then Columnar::Kernels.cast_numeric(col, Float32, pool)
+          when .float64?                        then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          else                                       raise unsupported_cast(col.data_type, target_dt)
           end
         when Columnar::Int32Array
           case target_dt.kind
@@ -199,52 +199,52 @@ module Querious
           end
         when Columnar::UInt8Array
           case target_dt.kind
-          when .uint8?                     then Columnar::UInt8Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .uint16?                    then Columnar::Kernels.cast_numeric(col, UInt16, pool)
-          when .uint32?                    then Columnar::Kernels.cast_numeric(col, UInt32, pool)
-          when .uint64?                    then Columnar::Kernels.cast_numeric(col, UInt64, pool)
-          when .int16?                     then Columnar::Kernels.cast_numeric(col, Int16, pool)
-          when .int32?                     then Columnar::Kernels.cast_numeric(col, Int32, pool)
-          when .int64?                     then Columnar::Kernels.cast_numeric(col, Int64, pool)
-          when .float32?                   then Columnar::Kernels.cast_numeric(col, Float32, pool)
-          when .float64?                   then Columnar::Kernels.cast_numeric(col, Float64, pool)
-          else                                  raise unsupported_cast(col.data_type, target_dt)
+          when .uint8?   then Columnar::UInt8Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .uint16?  then Columnar::Kernels.cast_numeric(col, UInt16, pool)
+          when .uint32?  then Columnar::Kernels.cast_numeric(col, UInt32, pool)
+          when .uint64?  then Columnar::Kernels.cast_numeric(col, UInt64, pool)
+          when .int16?   then Columnar::Kernels.cast_numeric(col, Int16, pool)
+          when .int32?   then Columnar::Kernels.cast_numeric(col, Int32, pool)
+          when .int64?   then Columnar::Kernels.cast_numeric(col, Int64, pool)
+          when .float32? then Columnar::Kernels.cast_numeric(col, Float32, pool)
+          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          else                raise unsupported_cast(col.data_type, target_dt)
           end
         when Columnar::UInt16Array
           case target_dt.kind
-          when .uint16?                    then Columnar::UInt16Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .uint32?                    then Columnar::Kernels.cast_numeric(col, UInt32, pool)
-          when .uint64?                    then Columnar::Kernels.cast_numeric(col, UInt64, pool)
-          when .int32?                     then Columnar::Kernels.cast_numeric(col, Int32, pool)
-          when .int64?                     then Columnar::Kernels.cast_numeric(col, Int64, pool)
-          when .float32?                   then Columnar::Kernels.cast_numeric(col, Float32, pool)
-          when .float64?                   then Columnar::Kernels.cast_numeric(col, Float64, pool)
-          else                                  raise unsupported_cast(col.data_type, target_dt)
+          when .uint16?  then Columnar::UInt16Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .uint32?  then Columnar::Kernels.cast_numeric(col, UInt32, pool)
+          when .uint64?  then Columnar::Kernels.cast_numeric(col, UInt64, pool)
+          when .int32?   then Columnar::Kernels.cast_numeric(col, Int32, pool)
+          when .int64?   then Columnar::Kernels.cast_numeric(col, Int64, pool)
+          when .float32? then Columnar::Kernels.cast_numeric(col, Float32, pool)
+          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          else                raise unsupported_cast(col.data_type, target_dt)
           end
         when Columnar::UInt32Array
           case target_dt.kind
-          when .uint32?                    then Columnar::UInt32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .uint64?                    then Columnar::Kernels.cast_numeric(col, UInt64, pool)
-          when .int64?                     then Columnar::Kernels.cast_numeric(col, Int64, pool)
-          when .float64?                   then Columnar::Kernels.cast_numeric(col, Float64, pool)
-          else                                  raise unsupported_cast(col.data_type, target_dt)
+          when .uint32?  then Columnar::UInt32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .uint64?  then Columnar::Kernels.cast_numeric(col, UInt64, pool)
+          when .int64?   then Columnar::Kernels.cast_numeric(col, Int64, pool)
+          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          else                raise unsupported_cast(col.data_type, target_dt)
           end
         when Columnar::UInt64Array
           case target_dt.kind
-          when .uint64?                    then Columnar::UInt64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .float64?                   then Columnar::Kernels.cast_numeric(col, Float64, pool)
-          else                                  raise unsupported_cast(col.data_type, target_dt)
+          when .uint64?  then Columnar::UInt64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          else                raise unsupported_cast(col.data_type, target_dt)
           end
         when Columnar::Float32Array
           case target_dt.kind
-          when .float32?                   then Columnar::Float32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .float64?                   then Columnar::Kernels.cast_numeric(col, Float64, pool)
-          else                                  raise unsupported_cast(col.data_type, target_dt)
+          when .float32? then Columnar::Float32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          else                raise unsupported_cast(col.data_type, target_dt)
           end
         when Columnar::Float64Array
           case target_dt.kind
-          when .float64?                   then Columnar::Float64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          else                                  raise unsupported_cast(col.data_type, target_dt)
+          when .float64? then Columnar::Float64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          else                raise unsupported_cast(col.data_type, target_dt)
           end
         when Columnar::Utf8ViewArray
           if target_dt.kind.utf8_view? || target_dt.kind.binary_view?

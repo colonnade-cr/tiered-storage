@@ -259,12 +259,12 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
 
       # Craft corrupt bincode segment #3 with proto_len = UInt64::MAX (would overflow body_len_u64 without bounds check!)
       corrupt_proto = IO::Memory.new
-      corrupt_proto.write_bytes(29_u64, IO::ByteFormat::LittleEndian)        # entry_len = 29 (25 header + 4 crc)
-      corrupt_proto.write_bytes(99_u64, IO::ByteFormat::LittleEndian)        # seq
-      corrupt_proto.write_bytes(30_u64, IO::ByteFormat::LittleEndian)        # ts
-      corrupt_proto.write_byte(0_u8)                                         # tag
-      corrupt_proto.write_bytes(UInt64::MAX, IO::ByteFormat::LittleEndian)   # corrupt proto_len!
-      corrupt_proto.write_bytes(0_u32, IO::ByteFormat::LittleEndian)         # dummy crc
+      corrupt_proto.write_bytes(29_u64, IO::ByteFormat::LittleEndian)      # entry_len = 29 (25 header + 4 crc)
+      corrupt_proto.write_bytes(99_u64, IO::ByteFormat::LittleEndian)      # seq
+      corrupt_proto.write_bytes(30_u64, IO::ByteFormat::LittleEndian)      # ts
+      corrupt_proto.write_byte(0_u8)                                       # tag
+      corrupt_proto.write_bytes(UInt64::MAX, IO::ByteFormat::LittleEndian) # corrupt proto_len!
+      corrupt_proto.write_bytes(0_u32, IO::ByteFormat::LittleEndian)       # dummy crc
       store.put(wal.segment_path(3_u64), corrupt_proto.to_slice)
 
       # Craft corrupt bincode segment #4 with entry_len = UInt64::MAX (would overflow pos + 8 + entry_len)

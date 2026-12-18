@@ -44,16 +44,16 @@ module Querious
     # backward-compatible reading legacy v1/v2 entries, and surfaces corrupt-entry
     # counters instead of silently swallowing errors.
     class ObjectWal
-      ENTRY_MAGIC          = 0x5157414C_u32 # "QWAL" (v1, tenant_id = "default")
-      ENTRY_MAGIC_V2       = 0x51574132_u32 # "QWA2" (v2, carries tenant_id)
-      HEADER_SIZE          =             28 # 4 magic + 8 seq + 8 ts + 4 tag_len + 4 payload_len
-      HEADER_SIZE_V2       =             32 # 4 magic + 8 seq + 8 ts + 4 tag_len + 4 tenant_len + 4 payload_len
-      CRC_SIZE             =              4
-      BINCODE_FIXED_HEADER =             25 # 8 seq + 8 ts + 1 tag + 8 proto_len
-      BINCODE_TENANT_MAGIC = 0x54454E33_u32 # "TEN3" (v3 SequinsBincode tenant extension)
-      SEGMENT_PREFIX       = "segment_"
-      SEGMENT_SUFFIX       = ".wal"
-      WATERMARK_TEXT_FILE  = "watermark.txt"
+      ENTRY_MAGIC           = 0x5157414C_u32 # "QWAL" (v1, tenant_id = "default")
+      ENTRY_MAGIC_V2        = 0x51574132_u32 # "QWA2" (v2, carries tenant_id)
+      HEADER_SIZE           =             28 # 4 magic + 8 seq + 8 ts + 4 tag_len + 4 payload_len
+      HEADER_SIZE_V2        =             32 # 4 magic + 8 seq + 8 ts + 4 tag_len + 4 tenant_len + 4 payload_len
+      CRC_SIZE              =              4
+      BINCODE_FIXED_HEADER  =             25 # 8 seq + 8 ts + 1 tag + 8 proto_len
+      BINCODE_TENANT_MAGIC  = 0x54454E33_u32 # "TEN3" (v3 SequinsBincode tenant extension)
+      SEGMENT_PREFIX        = "segment_"
+      SEGMENT_SUFFIX        = ".wal"
+      WATERMARK_TEXT_FILE   = "watermark.txt"
       WATERMARK_BINARY_FILE = "watermark"
 
       DEFAULT_GROUP_COMMIT_BYTES    = 1_048_576_i64 # 1 MiB micro-segment batching
