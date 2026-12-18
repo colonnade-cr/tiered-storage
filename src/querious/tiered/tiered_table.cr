@@ -802,7 +802,11 @@ module Querious
               return 0_i64
             end
 
-            dense = Columnar::Kernels.concat_batches(non_empty, @schema, pool)
+            dense = if non_empty.size == 1 && non_empty[0].selection.nil?
+                      non_empty[0].retain
+                    else
+                      Columnar::Kernels.concat_batches(non_empty, @schema, pool)
+                    end
             begin
               flushed_rows = dense.row_count.to_i64
               cold_bytes, cidx_bytes, fts_bytes, min_t, max_t, col_stats = encode_cold_artifacts(dense, pool)
@@ -2768,23 +2772,25 @@ module Querious
       ) : {Bytes, Bytes?, Bytes?, Int64?, Int64?, Hash(String, ColumnStatSummary)}
         sorted_batch = sort_batch_for_cold(dense, pool)
         begin
-          io = IO::Memory.new
-          stream = SingleBatchStream.new(@schema, sorted_batch.retain)
+          io = IO::Memory.new(65_536)
           case @config.cold_format
           when .vortex?
+            stream = SingleBatchStream.new(@schema, sorted_batch.retain)
             Vortex::Writer.write_stream(stream, io, pool, @config.vortex_options)
           else
-            IOFormat::Parquet::Writer.write_stream(stream, io, pool, @config.parquet_options)
+            IOFormat::Parquet::Writer.write_batches([sorted_batch], @schema, io, pool, @config.parquet_options)
           end
           cold_bytes = io.to_slice
 
           col_stats = ColumnStatSummary.compute_for_batch(sorted_batch)
           min_t : Int64? = nil
           max_t : Int64? = nil
+          has_time_bounds = false
           if tc = @config.time_column
             if st = col_stats[tc]?
               min_t = st.min_i64
               max_t = st.max_i64
+              has_time_bounds = true
             end
           end
 
@@ -2795,6 +2801,9 @@ module Querious
                            @config.trigram_columns,
                            @config.time_column,
                            file_size_bytes: cold_bytes.size.to_i64,
+                           precomputed_min_time_ns: min_t,
+                           precomputed_max_time_ns: max_t,
+                           has_precomputed_time_bounds: has_time_bounds,
                          )
                          min_t ||= cidx.min_time_ns
                          max_t ||= cidx.max_time_ns

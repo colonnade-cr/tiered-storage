@@ -12,13 +12,42 @@ module Querious
       FNV_PRIME        = 0x00000100000001b3_u64
 
       @[AlwaysInline]
-      def fnv1a_64(bytes : Bytes) : UInt64
+      def fnv1a_64_ptr(ptr : Pointer(UInt8), len : Int32) : UInt64
         h = FNV_OFFSET_BASIS
-        bytes.each do |b|
-          h ^= b.to_u64
+        i = 0
+        while i < len
+          h ^= ptr[i].to_u64
           h &*= FNV_PRIME
+          i += 1
         end
         h
+      end
+
+      @[AlwaysInline]
+      def fnv1a_64(bytes : Bytes) : UInt64
+        fnv1a_64_ptr(bytes.to_unsafe, bytes.size)
+      end
+
+      # Fast 64-bit word-at-a-time hash for exact-match deduplication cache probing.
+      @[AlwaysInline]
+      def fast_hash64(ptr : Pointer(UInt8), len : Int32) : UInt64
+        h = FNV_OFFSET_BASIS ^ (len.to_u64 &* 0x9e3779b97f4a7c15_u64)
+        i = 0
+        limit8 = len - 8
+        while i <= limit8
+          word = 0_u64
+          Intrinsics.memcpy(pointerof(word).as(Void*), (ptr + i).as(Void*), 8_u64, false)
+          h ^= word
+          h &*= 0xbf58476d1ce4e5b9_u64
+          h ^= h >> 27
+          i += 8
+        end
+        while i < len
+          h ^= ptr[i].to_u64
+          h &*= FNV_PRIME
+          i += 1
+        end
+        h ^ (h >> 31)
       end
 
       @[AlwaysInline]
@@ -52,6 +81,10 @@ module Querious
       getter bit_count : Int32
       getter num_hashes : UInt8
       getter bits : Bytes
+      @m : UInt64
+      @recip : UInt128
+      @is_pow2 : Bool
+      @mask : UInt64
 
       def self.for_items(
         expected_items : Int32,
@@ -71,29 +104,60 @@ module Querious
         if @bits.size != expected_bytes
           raise ArgumentError.new("BloomFilter bits size mismatch: expected #{expected_bytes}, got #{@bits.size}")
         end
+        @m = @bit_count.to_u64
+        @is_pow2 = (@m & (@m - 1_u64)) == 0_u64
+        @mask = @m - 1_u64
+        @recip = @m > 1_u64 ? ((1_u128 << 64) // @m.to_u128) : 0_u128
       end
 
-      def add(value : Bytes) : Nil
-        h1 = IndexHash.fnv1a_64(value)
-        h2 = IndexHash.splitmix64(h1) | 1_u64
-        m = @bit_count.to_u64
-        @num_hashes.times do |i|
-          pos = ((h1 &+ (i.to_u64 &* h2)) % m).to_i32
-          @bits[pos >> 3] |= (1_u8 << (pos & 7))
+      @[AlwaysInline]
+      private def reduce_mod(h : UInt64) : Int32
+        if @is_pow2
+          (h & @mask).to_i32
+        else
+          q = ((h.to_u128 * @recip) >> 64).to_u64
+          rem = h &- (q &* @m)
+          rem &-= @m if rem >= @m
+          rem.to_i32
         end
       end
 
+      @[AlwaysInline]
+      def add_ptr(ptr : Pointer(UInt8), len : Int32) : Nil
+        h1 = IndexHash.fnv1a_64_ptr(ptr, len)
+        h2 = IndexHash.splitmix64(h1) | 1_u64
+        bits_ptr = @bits.to_unsafe
+        h = h1
+        k = @num_hashes
+        i = 0_u8
+        while i < k
+          pos = reduce_mod(h)
+          bits_ptr[pos >> 3] |= (1_u8 << (pos & 7))
+          h &+= h2
+          i += 1_u8
+        end
+      end
+
+      def add(value : Bytes) : Nil
+        add_ptr(value.to_unsafe, value.size)
+      end
+
       def add(value : String) : Nil
-        add(value.to_slice)
+        add_ptr(value.to_unsafe, value.bytesize)
       end
 
       def might_contain?(value : Bytes) : Bool
-        h1 = IndexHash.fnv1a_64(value)
+        h1 = IndexHash.fnv1a_64_ptr(value.to_unsafe, value.size)
         h2 = IndexHash.splitmix64(h1) | 1_u64
-        m = @bit_count.to_u64
-        @num_hashes.times do |i|
-          pos = ((h1 &+ (i.to_u64 &* h2)) % m).to_i32
-          return false if (@bits[pos >> 3] & (1_u8 << (pos & 7))) == 0_u8
+        bits_ptr = @bits.to_unsafe
+        h = h1
+        k = @num_hashes
+        i = 0_u8
+        while i < k
+          pos = reduce_mod(h)
+          return false if (bits_ptr[pos >> 3] & (1_u8 << (pos & 7))) == 0_u8
+          h &+= h2
+          i += 1_u8
         end
         true
       end
@@ -155,21 +219,52 @@ module Querious
       end
 
       def add_text(text : String) : Nil
-        add_bytes(text.downcase.to_slice)
+        add_utf8_ptr(text.to_unsafe, text.bytesize)
       end
 
       def add_bytes(bytes : Bytes) : Nil
-        return if bytes.size < 3
-        limit = bytes.size - 2
+        add_bytes_ptr(bytes.to_unsafe, bytes.size)
+      end
+
+      # Zero-allocation ASCII fast path for UTF-8 text; falls back to full Unicode
+      # `.downcase` only if a non-ASCII byte (>= 0x80) is encountered.
+      @[AlwaysInline]
+      def add_utf8_ptr(ptr : Pointer(UInt8), size : Int32) : Nil
+        return if size < 3
+        has_non_ascii = false
         i = 0
-        while i < limit
-          b0 = ascii_lower(bytes[i])
-          b1 = ascii_lower(bytes[i + 1])
-          b2 = ascii_lower(bytes[i + 2])
+        while i < size
+          if ptr[i] >= 0x80_u8
+            has_non_ascii = true
+            break
+          end
+          i += 1
+        end
+        if has_non_ascii
+          lower = String.new(Bytes.new(ptr, size)).downcase
+          add_bytes_ptr(lower.to_unsafe, lower.bytesize)
+        else
+          add_bytes_ptr(ptr, size)
+        end
+      end
+
+      def add_bytes_ptr(ptr : Pointer(UInt8), size : Int32) : Nil
+        return if size < 3
+        bits_ptr = @bits.to_unsafe
+        mask = @bit_mask
+        b0 = ascii_lower(ptr[0])
+        b1 = ascii_lower(ptr[1])
+        i = 2
+        while i < size
+          b2 = ascii_lower(ptr[i])
           h1 = IndexHash.fnv1a_trigram(b0, b1, b2)
           h2 = IndexHash.splitmix64(h1)
-          set_bit((h1 & @bit_mask).to_i32)
-          set_bit((h2 & @bit_mask).to_i32)
+          p1 = (h1 & mask).to_i32
+          p2 = (h2 & mask).to_i32
+          bits_ptr[p1 >> 3] |= (1_u8 << (p1 & 7))
+          bits_ptr[p2 >> 3] |= (1_u8 << (p2 & 7))
+          b0 = b1
+          b1 = b2
           i += 1
         end
       end
@@ -245,6 +340,15 @@ module Querious
       )
       end
 
+      private struct CachedTrigramSlice
+        property ptr : Pointer(UInt8)
+        property len : Int32
+        property hash : UInt64
+
+        def initialize(@ptr : Pointer(UInt8) = Pointer(UInt8).null, @len : Int32 = -1, @hash : UInt64 = 0_u64)
+        end
+      end
+
       # Builds a `CompanionIndex` over `batch` for the configured Bloom columns,
       # trigram text columns, and optional timestamp column.
       def self.build(
@@ -253,24 +357,78 @@ module Querious
         trigram_cols : Array(String),
         time_col : String?,
         file_size_bytes : Int64 = 0_i64,
+        precomputed_min_time_ns : Int64? = nil,
+        precomputed_max_time_ns : Int64? = nil,
+        has_precomputed_time_bounds : Bool = false,
       ) : CompanionIndex
         schema = batch.schema
         sel = batch.selection
         row_count = batch.row_count
 
-        min_time : Int64? = nil
-        max_time : Int64? = nil
+        min_time : Int64? = precomputed_min_time_ns
+        max_time : Int64? = precomputed_max_time_ns
 
-        if tc = time_col
+        if !has_precomputed_time_bounds && (tc = time_col)
           if tc_idx = schema.index_of?(tc)
             col = batch[tc_idx]
-            row_count.times do |i|
-              phys = sel ? sel[i].to_i32 : i
-              next if col.null?(phys)
-              v = extract_int64_time(col, phys)
-              next unless v
-              min_time = v if min_time.nil? || v < min_time
-              max_time = v if max_time.nil? || v > max_time
+            has_nulls = !col.validity.nil? && col.null_count > 0
+            case col
+            when Columnar::Int64Array
+              ptr = col.values_ptr
+              if sel.nil? && !has_nulls
+                if row_count > 0
+                  mn = ptr[0]
+                  mx = mn
+                  i = 1
+                  while i < row_count
+                    v = ptr[i]
+                    if v < mn
+                      mn = v
+                    elsif v > mx
+                      mx = v
+                    end
+                    i += 1
+                  end
+                  min_time = mn
+                  max_time = mx
+                end
+              else
+                row_count.times do |i|
+                  phys = sel ? sel[i].to_i32 : i
+                  next if has_nulls && col.null?(phys)
+                  v = ptr[phys]
+                  min_time = v if min_time.nil? || v < min_time
+                  max_time = v if max_time.nil? || v > max_time
+                end
+              end
+            when Columnar::Int32Array
+              ptr = col.values_ptr
+              if sel.nil? && !has_nulls
+                if row_count > 0
+                  mn = ptr[0].to_i64
+                  mx = mn
+                  i = 1
+                  while i < row_count
+                    v = ptr[i].to_i64
+                    if v < mn
+                      mn = v
+                    elsif v > mx
+                      mx = v
+                    end
+                    i += 1
+                  end
+                  min_time = mn
+                  max_time = mx
+                end
+              else
+                row_count.times do |i|
+                  phys = sel ? sel[i].to_i32 : i
+                  next if has_nulls && col.null?(phys)
+                  v = ptr[phys].to_i64
+                  min_time = v if min_time.nil? || v < min_time
+                  max_time = v if max_time.nil? || v > max_time
+                end
+              end
             end
           end
         end
@@ -281,11 +439,65 @@ module Querious
           next unless col_idx
           col = batch[col_idx]
           bf = BloomFilter.for_items(Math.max(row_count, 64))
-          row_count.times do |i|
-            phys = sel ? sel[i].to_i32 : i
-            next if col.null?(phys)
-            if bytes = extract_bloom_bytes(col, phys)
-              bf.add(bytes)
+          has_nulls = !col.validity.nil? && col.null_count > 0
+
+          case col
+          when Columnar::Utf8ViewArray
+            vptr = col.views_ptr
+            buf_ptrs = col.data_buffers.map(&.data_ptr)
+            bptrs = buf_ptrs.to_unsafe
+            if sel.nil? && !has_nulls
+              i = 0
+              while i < row_count
+                vp = vptr + i
+                slen = vp.value.length
+                src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                        vp.as(Pointer(UInt8)) + 4
+                      else
+                        bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                      end
+                bf.add_ptr(src, slen)
+                i += 1
+              end
+            else
+              row_count.times do |i|
+                phys = sel ? sel[i].to_i32 : i
+                next if has_nulls && col.null?(phys)
+                vp = vptr + phys
+                slen = vp.value.length
+                src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                        vp.as(Pointer(UInt8)) + 4
+                      else
+                        bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                      end
+                bf.add_ptr(src, slen)
+              end
+            end
+          when Columnar::Int64Array
+            ptr = col.values_ptr
+            num_buf = uninitialized StaticArray(UInt8, 24)
+            row_count.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              next if has_nulls && col.null?(phys)
+              start_p, slen = format_i64_buf(ptr[phys], num_buf.to_unsafe)
+              bf.add_ptr(start_p, slen)
+            end
+          when Columnar::Int32Array
+            ptr = col.values_ptr
+            num_buf = uninitialized StaticArray(UInt8, 24)
+            row_count.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              next if has_nulls && col.null?(phys)
+              start_p, slen = format_i64_buf(ptr[phys].to_i64, num_buf.to_unsafe)
+              bf.add_ptr(start_p, slen)
+            end
+          else
+            row_count.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              next if has_nulls && col.null?(phys)
+              if bytes = extract_bloom_bytes(col, phys)
+                bf.add(bytes)
+              end
             end
           end
           blooms[col_name] = bf
@@ -298,10 +510,61 @@ module Querious
           col = batch[col_idx]
           next unless col.is_a?(Columnar::Utf8ViewArray)
           ti = TrigramIndex.for_rows(row_count)
-          row_count.times do |i|
-            phys = sel ? sel[i].to_i32 : i
-            next if col.null?(phys)
-            ti.add_text(String.new(col.raw_bytes(phys)))
+          has_nulls = !col.validity.nil? && col.null_count > 0
+          vptr = col.views_ptr
+          buf_ptrs = col.data_buffers.map(&.data_ptr)
+          bptrs = buf_ptrs.to_unsafe
+
+          # Exact-match direct-mapped cache of already-indexed slices (pinned in Utf8ViewArray
+          # buffers for the duration of this loop) to avoid redundant trigram hashing on
+          # repeated log templates with zero false negatives.
+          seen = StaticArray(CachedTrigramSlice, 256).new { CachedTrigramSlice.new }
+          seen_ptr = seen.to_unsafe
+
+          if sel.nil? && !has_nulls
+            i = 0
+            while i < row_count
+              vp = vptr + i
+              slen = vp.value.length
+              if slen >= 3
+                src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                        vp.as(Pointer(UInt8)) + 4
+                      else
+                        bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                      end
+                h = IndexHash.fast_hash64(src, slen)
+                slot = seen_ptr + (h & 255_u64)
+                if slot.value.len == slen && slot.value.hash == h &&
+                   (slot.value.ptr == src || Columnar::AlignedLibC.memcmp(slot.value.ptr.as(Void*), src.as(Void*), slen.to_u64) == 0)
+                  # Exact byte match already indexed in `ti`
+                else
+                  slot.value = CachedTrigramSlice.new(src, slen, h)
+                  ti.add_utf8_ptr(src, slen)
+                end
+              end
+              i += 1
+            end
+          else
+            row_count.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              next if has_nulls && col.null?(phys)
+              vp = vptr + phys
+              slen = vp.value.length
+              next if slen < 3
+              src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                      vp.as(Pointer(UInt8)) + 4
+                    else
+                      bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                    end
+              h = IndexHash.fast_hash64(src, slen)
+              slot = seen_ptr + (h & 255_u64)
+              if slot.value.len == slen && slot.value.hash == h &&
+                 (slot.value.ptr == src || Columnar::AlignedLibC.memcmp(slot.value.ptr.as(Void*), src.as(Void*), slen.to_u64) == 0)
+                next
+              end
+              slot.value = CachedTrigramSlice.new(src, slen, h)
+              ti.add_utf8_ptr(src, slen)
+            end
           end
           trigrams[col_name] = ti
         end
@@ -315,6 +578,28 @@ module Querious
           bloom_filters: blooms,
           trigram_indexes: trigrams,
         )
+      end
+
+      @[AlwaysInline]
+      private def self.format_i64_buf(val : Int64, buf : Pointer(UInt8)) : {Pointer(UInt8), Int32}
+        pos = 24
+        neg = val < 0_i64
+        u = neg ? (0_u64 &- val.to_u64!) : val.to_u64
+        if u == 0_u64
+          pos -= 1
+          buf[pos] = 48_u8
+        else
+          while u > 0_u64
+            pos -= 1
+            buf[pos] = (48_u64 + (u % 10_u64)).to_u8
+            u //= 10_u64
+          end
+        end
+        if neg
+          pos -= 1
+          buf[pos] = 45_u8
+        end
+        {buf + pos, 24 - pos}
       end
 
       # Returns `false` if the Bloom filter for `col` proves `value` is absent;
