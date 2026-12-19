@@ -430,6 +430,8 @@ module Querious
       @stats_cache_mutex = Mutex.new
       @[JSON::Field(ignore: true)]
       @stats_cache : Hash(String?, TableStatistics)? = nil
+      @[JSON::Field(ignore: true)]
+      @tenant_files_cache : Hash(String, {Int32, Array(ManifestFileEntry)})? = nil
 
       def initialize(
         @snapshot_id : UInt64 = 0_u64,
@@ -454,6 +456,24 @@ module Querious
 
       def max_wal_watermark(node_id : String) : UInt64
         @wal_watermarks[node_id]? || 0_u64
+      end
+
+      # Returns cold files matching `tenant_id` (or all `@files` when `tenant_id` is nil)
+      # without rebuilding `Array(ManifestFileEntry)` on repeated queries against an
+      # immutable manifest snapshot.
+      def files_for_tenant(tenant_id : String?) : Array(ManifestFileEntry)
+        return @files if tenant_id.nil? || @files.empty?
+        cur_size = @files.size
+        @stats_cache_mutex.synchronize do
+          cache = (@tenant_files_cache ||= Hash(String, {Int32, Array(ManifestFileEntry)}).new)
+          if cached = cache[tenant_id]?
+            return cached[1] if cached[0] == cur_size
+          end
+          all_match = @files.all? { |e| e.tenant_id == tenant_id }
+          res = all_match ? @files : @files.select { |e| e.tenant_id == tenant_id }
+          cache[tenant_id] = {cur_size, res}
+          res
+        end
       end
 
       # Zero-IO manifest-level pruning across tenant, time range, and per-column
@@ -1118,7 +1138,7 @@ module Querious
         null_preds = [] of NullPredicate
 
         filters.each do |filter|
-          filter.split_conjuncts.each do |conj|
+          each_conjunct(filter) do |conj|
             case conj
             when IsNullExpr
               if col = conj.expr.as?(ColumnExpr)
@@ -1213,13 +1233,13 @@ module Querious
                   case op
                   when .gt?, .gte?
                     lo = op.gt? ? (iv &+ 1_i64) : iv
-                    min_time = min_time ? Math.max(min_time, lo) : lo
+                    min_time = (cur = min_time) ? Math.max(cur, lo) : lo
                   when .lt?, .lte?
                     hi = op.lt? ? (iv &- 1_i64) : iv
-                    max_time = max_time ? Math.min(max_time, hi) : hi
+                    max_time = (cur = max_time) ? Math.min(cur, hi) : hi
                   when .eq?
-                    min_time = min_time ? Math.max(min_time, iv) : iv
-                    max_time = max_time ? Math.min(max_time, iv) : iv
+                    min_time = (cur = min_time) ? Math.max(cur, iv) : iv
+                    max_time = (cur = max_time) ? Math.min(cur, iv) : iv
                   end
                 end
                 int_preds << IntPredicate.new(col_name, zm_op, iv)
@@ -1402,6 +1422,22 @@ module Querious
         end
 
         true
+      end
+
+      private def self.each_conjunct(expr : LogicalExpr, &) : Nil
+        unless expr.is_a?(BinaryExpr) && expr.op.and?
+          yield expr
+          return
+        end
+        stack = [expr.right, expr.left]
+        while cur = stack.pop?
+          if cur.is_a?(BinaryExpr) && cur.op.and?
+            stack << cur.right
+            stack << cur.left
+          else
+            yield cur
+          end
+        end
       end
 
       private def self.extract_i64(lit : ScalarValue) : Int64?

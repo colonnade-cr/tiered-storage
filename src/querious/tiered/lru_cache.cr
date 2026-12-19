@@ -34,19 +34,27 @@ module Querious
         @mutex.synchronize { @evictions }
       end
 
-      # Returns `{true, value}` on hit (promoting `key` to MRU tail) or
-      # `{false, nil}` on miss.
+      # Returns `{true, value}` on hit (promoting `key` to MRU tail when cache
+      # approaches capacity) or `{false, nil}` on miss.
       def fetch_if_present(key : K) : {Bool, V?}
         return {false, nil} if @max_entries == 0
         @mutex.synchronize do
-          if @map.has_key?(key)
-            val = @map.delete(key).as(V)
-            @map[key] = val
-            @hits += 1_i64
-            {true, val}
-          else
+          missing = false
+          val = @map.fetch(key) do
+            missing = true
+            nil
+          end
+          if missing
             @misses += 1_i64
             {false, nil}
+          else
+            typed_val = val.as(V)
+            if @map.size > (@max_entries >> 1)
+              @map.delete(key)
+              @map[key] = typed_val
+            end
+            @hits += 1_i64
+            {true, typed_val}
           end
         end
       end

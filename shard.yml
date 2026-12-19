@@ -9,6 +9,9 @@ description: |
 crystal: '>= 1.22.0'
 license: MIT
 dependencies:
+  querious-bloom:
+    github: querious-cr/bloom
+    branch: main
   querious-parquet:
     github: querious-cr/parquet
     branch: main

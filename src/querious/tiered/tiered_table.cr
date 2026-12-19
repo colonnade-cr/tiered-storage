@@ -1,8 +1,10 @@
+require "querious-bloom"
 require "querious-parquet"
 require "querious-vortex"
 require "querious-search"
 require "./query_scope"
 require "./lru_cache"
+require "./mmap_reader"
 require "./manifest"
 require "./companion_index"
 require "./trace_index"
@@ -67,6 +69,7 @@ module Querious
       getter? auto_advance_wal_watermark : Bool
       getter pitr_retention : Time::Span?
       getter hot_compact_target_rows : Int32
+      getter? enable_mmap : Bool
 
       def initialize(
         @table_name : String,
@@ -104,6 +107,7 @@ module Querious
         @auto_advance_wal_watermark : Bool = true,
         @pitr_retention : Time::Span? = nil,
         @hot_compact_target_rows : Int32 = 32_768,
+        @enable_mmap : Bool = true,
       )
         # Companion indexes (.cidx) are enabled by default for ALL layouts including Hive!
         @write_companion_index = write_companion_index.nil? ? true : write_companion_index
@@ -336,6 +340,23 @@ module Querious
       getter manifest_store : ManifestStore
       getter trace_index : TraceIndexManager?
 
+      {% if flag?(:execution_context) %}
+        @@flush_ctx_mutex = Mutex.new
+        @@flush_exec_ctx : Fiber::ExecutionContext::Parallel? = nil
+
+        protected def self.shared_flush_execution_context : Fiber::ExecutionContext::Parallel
+          if ctx = @@flush_exec_ctx
+            return ctx
+          end
+          @@flush_ctx_mutex.synchronize do
+            @@flush_exec_ctx ||= begin
+              workers = Math.min(8, Math.max(2, System.cpu_count.to_i32))
+              Fiber::ExecutionContext::Parallel.new("querious-cold-flush", maximum: workers).tap(&.scale_up)
+            end
+          end
+        end
+      {% end %}
+
       @flush_mutex = Mutex.new
       @transition_mutex = Mutex.new
       @cache_mutex = Mutex.new
@@ -360,6 +381,7 @@ module Querious
       @fts_cache : LruCache(String, Search::InvertedIndexSegment?)
       @cidx_reads_count = Atomic(Int64).new(0_i64)
       @auto_flush_pool : Columnar::MemoryPool?
+      @mmap_store : MmapLocalReadStore? = nil
 
       def initialize(
         @schema : Columnar::Schema,
@@ -377,11 +399,33 @@ module Querious
         @vortex_time_range_cache = LruCache(String, {Int64, Int64}?).new(@config.max_cache_entries)
         @cidx_cache = LruCache(String, CompanionIndex?).new(@config.max_cache_entries)
         @fts_cache = LruCache(String, Search::InvertedIndexSegment?).new(@config.max_cache_entries)
+        if @config.enable_mmap? && @store.is_a?(IOStore::LocalObjectStore)
+          @mmap_store = MmapLocalReadStore.new(
+            @store.as(IOStore::LocalObjectStore),
+            max_entries: Math.min(256, @config.max_cache_entries),
+          )
+        end
         @manifest_store = ManifestStore.new(@store, manifest_dir, cache_ttl: @config.manifest_cache_ttl)
         if @config.trace_id_column
           @trace_index = TraceIndexManager.new(@store, table_root_dir, max_cache_entries: Math.max(64, @config.max_cache_entries // 4))
         end
         @part_seq = Atomic(UInt64).new(discover_max_part_seq)
+      end
+
+      def cold_read_store : IOStore::ObjectStore
+        @mmap_store || @store
+      end
+
+      def mmap_enabled? : Bool
+        !@mmap_store.nil?
+      end
+
+      def mmap_cache_size : Int32
+        @mmap_store.try(&.cache.size) || 0
+      end
+
+      def mmap_cache_hits : Int64
+        @mmap_store.try(&.cache.hits) || 0_i64
       end
 
       def cidx_reads_count : Int64
@@ -1098,13 +1142,13 @@ module Querious
 
       # Loads the co-located `.cidx` `CompanionIndex` for `cold_path`, or `nil` if absent.
       # Backed by a bounded thread-safe LRU cache and single-RPC `get_if_exists`.
-      def load_companion_index(cold_path : String) : CompanionIndex?
+      def load_companion_index(cold_path : String, cidx_path : String? = nil) : CompanionIndex?
         found, cached = @cidx_cache.fetch_if_present(cold_path)
         return cached if found
 
         @cidx_reads_count.add(1_i64)
-        cidx_path = TieredTable.cidx_path_for(cold_path)
-        raw = @store.get_if_exists(cidx_path)
+        resolved_cidx = cidx_path || TieredTable.cidx_path_for(cold_path)
+        raw = @store.get_if_exists(resolved_cidx)
         cidx = raw ? CompanionIndex.from_bytes(raw) : nil
         @cidx_cache.put(cold_path, cidx)
       end
@@ -1112,12 +1156,12 @@ module Querious
       # Loads the co-located `.fts` persisted `Search::InvertedIndexSegment` for
       # `cold_path`, or `nil` if absent. Backed by a bounded thread-safe LRU cache
       # and single-RPC `get_if_exists`.
-      def load_fts_segment(cold_path : String) : Search::InvertedIndexSegment?
+      def load_fts_segment(cold_path : String, fts_path : String? = nil) : Search::InvertedIndexSegment?
         found, cached = @fts_cache.fetch_if_present(cold_path)
         return cached if found
 
-        fts_path = TieredTable.fts_path_for(cold_path)
-        raw = @store.get_if_exists(fts_path)
+        resolved_fts = fts_path || TieredTable.fts_path_for(cold_path)
+        raw = @store.get_if_exists(resolved_fts)
         seg = raw ? Search::InvertedIndexSegment.from_bytes(raw) : nil
         @fts_cache.put(cold_path, seg)
       end
@@ -1599,7 +1643,7 @@ module Querious
             begin
               bucket_entries.each do |src_entry|
                 stream = begin
-                  open_cold_entry_stream(@store, src_entry, @schema, @schema, nil, [] of LogicalExpr, nil, ctx)
+                  open_cold_entry_stream(cold_read_store, src_entry, @schema, @schema, nil, [] of LogicalExpr, nil, ctx)
                 rescue IOStore::NotFoundError | File::NotFoundError
                   next
                 end
@@ -1877,7 +1921,7 @@ module Querious
             row_offset = 0_i64
 
             stream = begin
-              open_cold_file_stream(@store, entry.path, @schema, @schema, nil, [] of LogicalExpr, nil, ctx)
+              open_cold_file_stream(cold_read_store, entry.path, @schema, @schema, nil, [] of LogicalExpr, nil, ctx)
             rescue IOStore::NotFoundError | File::NotFoundError
               next
             end
@@ -2259,21 +2303,24 @@ module Querious
         {hot_batches, matched_cold, pruned}
       end
 
-      protected def discover_cold_entries(
+      protected def discover_cold_entries_with_snapshot(
         tenant_id : String? = nil,
         assigned_files : Set(String)? = nil,
         sort : Bool = true,
-      ) : Array(ManifestFileEntry)
+      ) : {UInt64?, Array(ManifestFileEntry)}
+        snap_id : UInt64? = nil
         entries : Array(ManifestFileEntry) = if @config.use_manifest?
           if snap = latest_manifest(tenant_id)
+            snap_id = snap.snapshot_id
             eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
-            list = if eff_tenant.nil?
-                     sort ? snap.files.dup : snap.files
-                   else
-                     snap.files.select { |e| e.tenant_id == eff_tenant }
-                   end
-            list.sort_by!(&.path) if sort && list.size > 1
-            list
+            base_list = snap.files_for_tenant(eff_tenant)
+            if sort && base_list.size > 1
+              sorted = base_list.dup
+              sorted.sort_by!(&.path)
+              sorted
+            else
+              base_list
+            end
           elsif @config.multi_tenant?
             [] of ManifestFileEntry
           else
@@ -2300,7 +2347,15 @@ module Querious
         if assigned = assigned_files
           entries = entries.select { |e| assigned.includes?(e.path) }
         end
-        entries
+        {snap_id, entries}
+      end
+
+      protected def discover_cold_entries(
+        tenant_id : String? = nil,
+        assigned_files : Set(String)? = nil,
+        sort : Bool = true,
+      ) : Array(ManifestFileEntry)
+        discover_cold_entries_with_snapshot(tenant_id, assigned_files: assigned_files, sort: sort)[1]
       end
 
       protected def filter_cold_files(
@@ -2322,9 +2377,10 @@ module Querious
 
         tc = @config.time_column
         zm_filter = ManifestZoneMapFilter.compile(filters, time_column: tc)
+        cidx_filter = CompanionIndexFilter.compile(filters, time_column: tc)
         min_ns = zm_filter.min_time_ns
         max_ns = zm_filter.max_time_ns
-        fts_queries = extract_fts_queries(filters)
+        fts_queries = @config.fts_columns.empty? ? [] of {String, Bool} : extract_fts_queries(filters)
 
         # 0. O(1) Time-Partitioned TraceLookupIndex resolution for `WHERE trace_id = '...'`
         # Resolves candidate files in 1 .tidx read instead of N serial .cidx S3 requests!
@@ -2343,6 +2399,11 @@ module Querious
             end
           end
         end
+
+        write_cidx = @config.write_companion_index?
+        cidx_has_non_time = cidx_filter.has_bloom_or_trigram_predicates?
+        cidx_has_time = cidx_filter.has_time_predicates?
+        has_time_range = !tc.nil? && (!min_ns.nil? || !max_ns.nil?)
 
         matched = [] of ManifestFileEntry
         pruned = 0
@@ -2369,15 +2430,22 @@ module Querious
             next
           end
 
-          # 3. CompanionIndex (.cidx) Bloom + Trigram + time pruning
-          cidx = (entry.cidx_path || @config.write_companion_index?) ? load_companion_index(cold_path) : nil
+          # 3. CompanionIndex (.cidx) SBBF + Trigram + time pruning (pre-compiled zero-alloc filter)
+          entry_has_time = !entry.min_time_ns.nil? && !entry.max_time_ns.nil?
+          need_cidx = cidx_has_non_time || (!entry_has_time && cidx_has_time)
+          cidx = if need_cidx && (entry.cidx_path || write_cidx)
+                   load_companion_index(cold_path, cidx_path: entry.cidx_path)
+                 else
+                   nil
+                 end
+
           if cidx
-            if !cidx.matches_filters?(filters)
+            if !cidx_filter.might_match?(cidx, check_time: !entry_has_time)
               pruned += 1
               next
             end
-          elsif tc && (min_ns || max_ns) && entry.min_time_ns.nil? && cold_path.ends_with?(VTX_SUFFIX)
-            if range = cached_vortex_time_range(cold_path, tc)
+          elsif has_time_range && entry.min_time_ns.nil? && cold_path.ends_with?(VTX_SUFFIX)
+            if range = cached_vortex_time_range(cold_path, tc.not_nil!)
               file_min, file_max = range
               if (min_ns && file_max < min_ns) || (max_ns && file_min > max_ns)
                 pruned += 1
@@ -2391,20 +2459,36 @@ module Querious
         {matched, pruned}
       end
 
+      private def each_conjunct(expr : LogicalExpr, &) : Nil
+        unless expr.is_a?(BinaryExpr) && expr.op.and?
+          yield expr
+          return
+        end
+        stack = [expr.right, expr.left]
+        while cur = stack.pop?
+          if cur.is_a?(BinaryExpr) && cur.op.and?
+            stack << cur.right
+            stack << cur.left
+          else
+            yield cur
+          end
+        end
+      end
+
       private def extract_equality_string(filters : Array(LogicalExpr), col_name : String) : String?
         filters.each do |filter|
-          filter.split_conjuncts.each do |conj|
+          each_conjunct(filter) do |conj|
             next unless conj.is_a?(BinaryExpr) && conj.op.eq?
             if conj.left.is_a?(ColumnExpr) && conj.right.is_a?(LiteralExpr)
               if conj.left.as(ColumnExpr).name == col_name
                 if v = conj.right.as(LiteralExpr).value.value
-                  return v.to_s
+                  return v.is_a?(String) ? v : v.to_s
                 end
               end
             elsif conj.left.is_a?(LiteralExpr) && conj.right.is_a?(ColumnExpr)
               if conj.right.as(ColumnExpr).name == col_name
                 if v = conj.left.as(LiteralExpr).value.value
-                  return v.to_s
+                  return v.is_a?(String) ? v : v.to_s
                 end
               end
             end
@@ -2416,7 +2500,7 @@ module Querious
       private def extract_fts_queries(filters : Array(LogicalExpr)) : Array({String, Bool})
         fts_queries = [] of {String, Bool} # {query, match_all}
         filters.each do |filter|
-          filter.split_conjuncts.each do |conj|
+          each_conjunct(filter) do |conj|
             next unless conj.is_a?(ScalarUdfExpr)
             next unless conj.args.size == 2
             col_expr = conj.args[0].as?(ColumnExpr)
@@ -2438,7 +2522,7 @@ module Querious
 
       private def fts_pruned_queries?(entry : ManifestFileEntry, fts_queries : Array({String, Bool})) : Bool
         return false if fts_queries.empty?
-        seg = load_fts_segment(entry.path)
+        seg = load_fts_segment(entry.path, fts_path: entry.fts_index_path)
         return false unless seg
         fts_queries.any? { |q, match_all| !seg.might_match_query?(q, match_all: match_all) }
       end
@@ -2452,10 +2536,11 @@ module Querious
         return cached if found
 
         range = begin
-          meta = cached_vortex_metadata(@store, cold_path)
+          rstore = cold_read_store
+          meta = cached_vortex_metadata(rstore, cold_path)
           if tc_idx = meta.schema.index_of?(time_col)
             zm_pool = Columnar::MemoryPool.default
-            zone_maps = @store.open_read(cold_path) do |io|
+            zone_maps = rstore.open_read(cold_path) do |io|
               Vortex::Reader.load_zone_maps(io, meta, [tc_idx], zm_pool)
             end
             begin
@@ -2616,6 +2701,7 @@ module Querious
         end
         chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
         chains.each(&.release_all)
+        @mmap_store.try(&.evict_all)
       end
 
       protected def load_deleted_row_ids(entry : ManifestFileEntry) : Set(Int64)
@@ -2631,7 +2717,7 @@ module Querious
 
       protected def cold_vortex_chunk_count(entry : ManifestFileEntry) : Int32
         return 1 if entry.has_deletions? || !entry.path.ends_with?(VTX_SUFFIX)
-        meta = cached_vortex_metadata(@store, entry.path)
+        meta = cached_vortex_metadata(cold_read_store, entry.path)
         Math.max(1, meta.num_chunks)
       rescue
         1
@@ -2642,7 +2728,8 @@ module Querious
       # non-Vortex file, or unreadable file).
       protected def cold_vortex_active_chunks(entry : ManifestFileEntry, filters : Array(LogicalExpr)) : Array(Int32)?
         return nil if entry.has_deletions? || !entry.path.ends_with?(VTX_SUFFIX)
-        meta = cached_vortex_metadata(@store, entry.path)
+        rstore = cold_read_store
+        meta = cached_vortex_metadata(rstore, entry.path)
         if filters.empty?
           return (0...meta.num_chunks).to_a
         end
@@ -2652,7 +2739,7 @@ module Querious
         end
         file_filters = TieredSchemaEvolution.filters_for_file_schema(filters, file_schema)
         active, _ = Vortex::Reader.prune_chunks_cached(
-          @store,
+          rstore,
           entry.path,
           meta,
           file_schema,
@@ -2925,7 +3012,7 @@ module Querious
         sorted_batch = sort_batch_for_cold(dense, pool)
         begin
           {% if flag?(:execution_context) %}
-            if sorted_batch.row_count >= 4_096
+            if sorted_batch.row_count >= 4_096 && System.cpu_count > 1
               return encode_cold_artifacts_parallel(sorted_batch, pool)
             end
           {% end %}
@@ -2936,7 +3023,11 @@ module Querious
             case @config.cold_format
             when .vortex?
               stream = SingleBatchStream.new(@schema, sorted_batch.retain)
-              Vortex::Writer.write_stream(stream, io, pool, @config.vortex_options)
+              begin
+                Vortex::Writer.write_stream(stream, io, pool, @config.vortex_options)
+              ensure
+                stream.close
+              end
             else
               IOFormat::Parquet::Writer.write_batches([sorted_batch], @schema, io, pool, @config.parquet_options)
             end
@@ -2992,60 +3083,84 @@ module Querious
       end
 
       {% if flag?(:execution_context) %}
-        # Encodes cold data file, column stats, `.cidx` companion index, and `.fts`
-        # inverted index concurrently over the immutable `sorted_batch`.
+        # Encodes cold data file, column stats, `.cidx` companion index (v3 SBBF + Trigram),
+        # and `.fts` inverted index concurrently across worker OS threads over the immutable
+        # `sorted_batch`, joining every fiber before returning so `sorted_batch` stays alive
+        # and exceptions propagate deterministically with zero `MemoryPool` leaks.
         private def encode_cold_artifacts_parallel(
           sorted_batch : Columnar::RecordBatch,
           pool : Columnar::MemoryPool,
         ) : {Columnar::AlignedBuffer, Bytes?, Bytes?, Int64?, Int64?, Hash(String, ColumnStatSummary)}
-          exec_ctx = @config.vortex_options.execution_context
+          exec_ctx : Fiber::ExecutionContext = if configured = @config.vortex_options.execution_context
+            if pctx = configured.as?(Fiber::ExecutionContext::Parallel)
+              pctx.scale_up if pctx.size < pctx.capacity
+            end
+            configured
+          else
+            TieredTable.shared_flush_execution_context
+          end
+
+          vtx_opts = if @config.vortex_options.execution_context.nil?
+                       Vortex::WriterOptions.new(
+                         chunk_rows: @config.vortex_options.chunk_rows,
+                         alignment_exponent: @config.vortex_options.alignment_exponent,
+                         strategy: @config.vortex_options.strategy,
+                         write_zone_maps: @config.vortex_options.write_zone_maps?,
+                         execution_context: exec_ctx,
+                       )
+                     else
+                       @config.vortex_options
+                     end
 
           stats_ch = Channel({Hash(String, ColumnStatSummary)?, Exception?}).new(1)
           fts_ch = Channel({Bytes?, Exception?}).new(1)
           cidx_ch = Channel({CompanionIndex?, Exception?}).new(1)
 
-          spawn_artifact = ->(blk : Proc(Nil)) do
-            if ctx = exec_ctx
-              ctx.spawn(&blk)
-            else
-              spawn(&blk)
+          # `ColumnStatSummary.compute_for_batch` computes exact Int64/Int32 min/max for
+          # timestamp columns, so `.cidx` skips re-scanning the time column when present.
+          time_covered_by_stats = false
+          if tc = @config.time_column
+            if tc_idx = @schema.index_of?(tc)
+              tcol = sorted_batch[tc_idx]
+              time_covered_by_stats = tcol.is_a?(Columnar::Int64Array) || tcol.is_a?(Columnar::Int32Array)
             end
           end
 
-          spawn_artifact.call(-> do
+          exec_ctx.spawn do
             begin
               stats_ch.send({ColumnStatSummary.compute_for_batch(sorted_batch), nil})
             rescue ex
               stats_ch.send({nil, ex})
             end
-          end)
+          end
 
           want_fts = @config.write_fts_index? && !@config.fts_columns.empty?
           if want_fts
-            spawn_artifact.call(-> do
+            exec_ctx.spawn do
               begin
                 fts_ch.send({build_fts_segment_bytes(sorted_batch), nil})
               rescue ex
                 fts_ch.send({nil, ex})
               end
-            end)
+            end
           end
 
           want_cidx = @config.write_companion_index?
           if want_cidx
-            spawn_artifact.call(-> do
+            exec_ctx.spawn do
               begin
                 cidx = CompanionIndex.build(
                   sorted_batch,
                   @config.bloom_columns,
                   @config.trigram_columns,
                   @config.time_column,
+                  has_precomputed_time_bounds: time_covered_by_stats,
                 )
                 cidx_ch.send({cidx, nil})
               rescue ex
                 cidx_ch.send({nil, ex})
               end
-            end)
+            end
           end
 
           # Run primary cold file encoding on current fiber into off-GC AlignedBufferIO
@@ -3056,7 +3171,11 @@ module Querious
             case @config.cold_format
             when .vortex?
               stream = SingleBatchStream.new(@schema, sorted_batch.retain)
-              Vortex::Writer.write_stream(stream, io, pool, @config.vortex_options)
+              begin
+                Vortex::Writer.write_stream(stream, io, pool, vtx_opts)
+              ensure
+                stream.close
+              end
             else
               IOFormat::Parquet::Writer.write_batches([sorted_batch], @schema, io, pool, @config.parquet_options)
             end
@@ -3089,8 +3208,13 @@ module Querious
             end
 
             cidx_bytes = if cidx = cidx_obj
-                           min_t ||= cidx.min_time_ns
-                           max_t ||= cidx.max_time_ns
+                           if time_covered_by_stats
+                             cidx.min_time_ns = min_t
+                             cidx.max_time_ns = max_t
+                           else
+                             min_t ||= cidx.min_time_ns
+                             max_t ||= cidx.max_time_ns
+                           end
                            cidx.file_size_bytes = buf.byte_length
                            cidx.to_bytes
                          else
@@ -3495,6 +3619,7 @@ module Querious
           @vortex_time_range_cache.delete(p)
           @cidx_cache.delete(p)
           @fts_cache.delete(p)
+          @mmap_store.try(&.evict(p))
         end
       end
 
@@ -3642,8 +3767,8 @@ module Querious
           @manifest_snapshot_id = manifest_snapshot_id
           @planned_cold_rows = pre.sum(&.effective_row_count)
         elsif @scope.all? || @scope.cold_only?
-          @manifest_snapshot_id = @table.latest_manifest_snapshot_id(@tenant_id)
-          all_cold = @table.discover_cold_entries(@tenant_id, assigned_files: @assigned_files, sort: false)
+          snap_id, all_cold = @table.discover_cold_entries_with_snapshot(@tenant_id, assigned_files: @assigned_files, sort: false)
+          @manifest_snapshot_id = snap_id
           matched, pruned = @table.filter_cold_entries(all_cold, @filters, tenant_id: @tenant_id)
           matched.sort_by!(&.path) if matched.size > 1
           @matched_cold_entries = matched
@@ -3833,7 +3958,7 @@ module Querious
           @table,
           @schema,
           @full_schema,
-          @table.store,
+          @table.cold_read_store,
           hot_batches,
           shard_cold,
           @projection,
