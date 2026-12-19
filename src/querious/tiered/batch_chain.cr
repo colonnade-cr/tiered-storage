@@ -79,6 +79,22 @@ module Querious
         end
       end
 
+      # Atomically snapshots all unflushed nodes AND retains their `RecordBatch`
+      # handles under `@mutex` so concurrent hot compaction or eviction cannot
+      # release a batch before the caller retains it.
+      def snapshot_unflushed_nodes_and_batches : {Array(ChainNode), Array(Columnar::RecordBatch)}
+        @mutex.synchronize do
+          nodes = [] of ChainNode
+          batches = [] of Columnar::RecordBatch
+          @nodes.each do |node|
+            next if node.flushed?
+            nodes << node
+            batches << node.batch.retain
+          end
+          {nodes, batches}
+        end
+      end
+
       # Atomically snapshots and retains all unflushed `RecordBatch` handles so
       # concurrent eviction cannot free buffers in use by an active scan.
       #
