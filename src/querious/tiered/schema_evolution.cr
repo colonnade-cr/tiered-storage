@@ -119,27 +119,48 @@ module Querious
 
       # Aligns `batch` to `out_schema` by name, filling missing columns with
       # pool-backed all-null arrays, reordering columns, and widening compatible
-      # numeric types safely. Caller retains ownership of `batch` and is
+      # numeric types safely. When `preserve_dictionary` is true, existing
+      # `DictionaryArray` columns compatible with `out_schema` are retained
+      # untouched without decoding and the returned batch's schema reflects
+      # their dictionary data types. Caller retains ownership of `batch` and is
       # responsible for releasing both `batch` and the returned aligned batch.
       def align_batch(
         batch : Columnar::RecordBatch,
         out_schema : Columnar::Schema,
         pool : Columnar::MemoryPool,
         col_map : Array(Int32?)? = nil,
+        preserve_dictionary : Bool = false,
       ) : Columnar::RecordBatch
         phys_rc = batch.physical_row_count
         cols = Array(Columnar::ColumnArray).new(out_schema.size)
         sel = batch.selection.try(&.retain)
+        has_dict_mismatch = false
         begin
           out_schema.fields.each_with_index do |field, i|
             src_idx = col_map ? col_map[i] : batch.schema.index_of?(field.name)
             if src_idx
-              cols << adapt_column(batch[src_idx], field.data_type, pool)
+              adapted = adapt_column(batch[src_idx], field.data_type, pool, preserve_dictionary: preserve_dictionary)
+              has_dict_mismatch = true if adapted.data_type != field.data_type
+              cols << adapted
             else
               cols << build_null_column(field.data_type, phys_rc, pool)
             end
           end
-          Columnar::RecordBatch.new(out_schema, cols, phys_rc, sel)
+          actual_schema = if has_dict_mismatch
+                            fields = Array(Columnar::Field).new(out_schema.size) do |i|
+                              f = out_schema[i]
+                              col_dt = cols[i].data_type
+                              if col_dt == f.data_type
+                                f
+                              else
+                                Columnar::Field.new(f.name, col_dt, nullable: f.nullable?, qualifier: f.qualifier, metadata: f.metadata)
+                              end
+                            end
+                            Columnar::Schema.new(fields, out_schema.metadata)
+                          else
+                            out_schema
+                          end
+          Columnar::RecordBatch.new(actual_schema, cols, phys_rc, sel)
         rescue ex
           sel.try(&.release)
           cols.each(&.release)
@@ -154,6 +175,7 @@ module Querious
         col : Columnar::ColumnArray,
         target_dt : Columnar::DataType,
         pool : Columnar::MemoryPool,
+        preserve_dictionary : Bool = false,
       ) : Columnar::ColumnArray
         return col.retain if col.data_type == target_dt
 
@@ -248,6 +270,15 @@ module Querious
           end
         when Columnar::Utf8ViewArray
           if target_dt.kind.utf8_view? || target_dt.kind.binary_view?
+            col.retain
+          else
+            raise unsupported_cast(col.data_type, target_dt)
+          end
+        when Columnar::DictionaryArray
+          val_dt = col.values.data_type
+          if preserve_dictionary && (val_dt == target_dt ||
+             ((val_dt.kind.utf8_view? || val_dt.kind.binary_view?) &&
+             (target_dt.kind.utf8_view? || target_dt.kind.binary_view?)))
             col.retain
           else
             raise unsupported_cast(col.data_type, target_dt)

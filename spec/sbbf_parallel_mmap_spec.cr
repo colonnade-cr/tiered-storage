@@ -338,4 +338,397 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
       end
     end
   end
+
+  describe "Dictionary Preservation (TieredScanExec#with_preserve_dictionary)" do
+    it "emits DictionaryArray from cold Vortex files when enabled while defaulting to Utf8ViewArray" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "dict_cold_logs",
+          cold_root: "cold",
+          time_column: "ts",
+          cold_format: Querious::Tiered::ColdFormat::Vortex,
+          scan_prefetch: 2,
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+
+        begin
+          # Flush 2 cold Vortex files (1024 rows each, low-cardinality UTF-8 columns so Vortex uses DictLayout)
+          2.times do |fi|
+            n = 1024
+            ts = Array(Int64).new(n) { |i| 1_700_000_000_000_000_000_i64 + (fi * n + i).to_i64 * 1_000_i64 }
+            svcs = Array(String).new(n) { |i| "svc-#{i % 4}" }
+            sevs = Array(String).new(n) { |i| (i % 3 == 0) ? "ERROR" : "INFO" }
+            lats = Array(Int64).new(n) { |i| ((i % 50) + 1).to_i64 }
+            b = Querious::Columnar::RecordBatch.new(schema, [
+              Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+              Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_values(sevs, pool: pool),
+              Querious::Columnar::Int64Array.from_values(lats, pool: pool),
+            ] of Querious::Columnar::ColumnArray)
+            tbl.append(b)
+            b.release
+            tbl.flush_to_cold(pool).should eq(n.to_i64)
+          end
+
+          ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+
+          # 1. Default scan (preserve_dictionary: false) emits Utf8ViewArray
+          base_plan = tbl.scan([1, 2, 3], [] of Querious::LogicalExpr, nil).as(Querious::Tiered::TieredScanExec)
+          base_plan.preserve_dictionary?.should be_false
+          base_batches = base_plan.execute(0, ctx).collect_batches
+          begin
+            base_batches.sum(&.row_count).should eq(2048)
+            base_batches.each do |b|
+              b["service"].should be_a(Querious::Columnar::Utf8ViewArray)
+              b["severity"].should be_a(Querious::Columnar::Utf8ViewArray)
+            end
+          ensure
+            base_batches.each(&.release)
+          end
+
+          # 2. with_preserve_dictionary(true) emits DictionaryArray (including through prefetcher!)
+          dict_plan = base_plan.with_preserve_dictionary(true).as(Querious::Tiered::TieredScanExec)
+          dict_plan.preserve_dictionary?.should be_true
+          dict_plan.schema.should eq(base_plan.schema)
+          # Preserved across with_target_partitions and with_soft_limit_hint
+          sharded_dict = dict_plan.with_target_partitions(2).as(Querious::Tiered::TieredScanExec)
+          sharded_dict.preserve_dictionary?.should be_true
+          sharded_dict.with_soft_limit_hint(128_i64).as(Querious::Tiered::TieredScanExec).preserve_dictionary?.should be_true
+          dict_plan.with_preserve_dictionary(false).as(Querious::Tiered::TieredScanExec).preserve_dictionary?.should be_false
+
+          dict_batches = dict_plan.execute(0, ctx).collect_batches
+          begin
+            dict_batches.sum(&.row_count).should eq(2048)
+            dict_batches.any? { |b| b["service"].is_a?(Querious::Columnar::DictionaryArray) }.should be_true
+            dict_batches.any? { |b| b["severity"].is_a?(Querious::Columnar::DictionaryArray) }.should be_true
+          ensure
+            dict_batches.each(&.release)
+          end
+
+          # Multi-partition scan with preserve_dictionary: true
+          total_sharded_rows = 0
+          saw_dict_sharded = false
+          sharded_dict.output_partitioning.partition_count.times do |pi|
+            pbatches = sharded_dict.execute(pi, ctx).collect_batches
+            begin
+              total_sharded_rows += pbatches.sum(&.row_count)
+              saw_dict_sharded = true if pbatches.any? { |b| b["service"].is_a?(Querious::Columnar::DictionaryArray) }
+            ensure
+              pbatches.each(&.release)
+            end
+          end
+          total_sharded_rows.should eq(2048)
+          saw_dict_sharded.should be_true
+
+          # Single-file scan with deletion vector + preserve_dictionary: true
+          tbl.delete_where_predicate(pool, Querious.col("ts").eq(1_700_000_000_000_000_000_i64)).should eq(1_i64)
+          del_plan = tbl.scan([1, 3], [] of Querious::LogicalExpr, nil).with_preserve_dictionary(true)
+          del_batches = del_plan.execute(0, ctx).collect_batches
+          begin
+            del_batches.sum(&.row_count).should eq(2047)
+            del_batches.any? { |b| b["service"].is_a?(Querious::Columnar::DictionaryArray) }.should be_true
+          ensure
+            del_batches.each(&.release)
+          end
+        ensure
+          tbl.release
+        end
+      end
+    end
+
+    it "produces identical single-key and 2-key GROUP BY results across mixed hot + cold batches with zero MemoryPool leaks" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "mixed_group_logs",
+          cold_root: "cold",
+          time_column: "ts",
+          cold_format: Querious::Tiered::ColdFormat::Vortex,
+          scan_prefetch: 2,
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+
+        begin
+          # Cold tier: 2 Vortex files (600 rows each = 1200 cold rows)
+          2.times do |fi|
+            n = 600
+            ts = Array(Int64).new(n) { |i| 1_700_000_000_000_000_000_i64 + (fi * n + i).to_i64 * 1_000_i64 }
+            svcs = Array(String).new(n) { |i| "svc-#{i % 5}" }
+            sevs = Array(String).new(n) { |i| (i % 3 == 0) ? "ERROR" : ((i % 3 == 1) ? "WARN" : "INFO") }
+            lats = Array(Int64).new(n) { |i| ((i % 20) + 1).to_i64 }
+            b = Querious::Columnar::RecordBatch.new(schema, [
+              Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+              Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_values(sevs, pool: pool),
+              Querious::Columnar::Int64Array.from_values(lats, pool: pool),
+            ] of Querious::Columnar::ColumnArray)
+            tbl.append(b)
+            b.release
+            tbl.flush_to_cold(pool).should eq(n.to_i64)
+          end
+
+          # Hot tier: 300 unflushed rows (Utf8ViewArray) including both overlapping and new keys
+          n_hot = 300
+          hot_ts = Array(Int64).new(n_hot) { |i| 1_700_000_000_002_000_000_i64 + i.to_i64 * 1_000_i64 }
+          hot_svcs = Array(String).new(n_hot) { |i| (i % 6 == 5) ? "svc-hot-only" : "svc-#{i % 5}" }
+          hot_sevs = Array(String).new(n_hot) { |i| (i % 2 == 0) ? "ERROR" : "INFO" }
+          hot_lats = Array(Int64).new(n_hot) { |i| ((i % 10) + 5).to_i64 }
+          bh = Querious::Columnar::RecordBatch.new(schema, [
+            Querious::Columnar::Int64Array.from_values(hot_ts, pool: pool, data_type: schema[0].data_type),
+            Querious::Columnar::Utf8ViewArray.from_values(hot_svcs, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(hot_sevs, pool: pool),
+            Querious::Columnar::Int64Array.from_values(hot_lats, pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          tbl.append(bh)
+          bh.release
+
+          ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+
+          # Verify raw mixed stream yields BOTH Utf8ViewArray (hot) and DictionaryArray (cold)
+          raw_mixed = tbl.scan([1, 2, 3], [] of Querious::LogicalExpr, nil).with_preserve_dictionary(true)
+          raw_batches = raw_mixed.execute(0, ctx).collect_batches
+          begin
+            raw_batches.sum(&.row_count).should eq(1500)
+            raw_batches.any? { |b| b["service"].is_a?(Querious::Columnar::Utf8ViewArray) }.should be_true
+            raw_batches.any? { |b| b["service"].is_a?(Querious::Columnar::DictionaryArray) }.should be_true
+          ensure
+            raw_batches.each(&.release)
+          end
+
+          # Helper to read string from either Utf8ViewArray or DictionaryArray
+          read_str = ->(col : Querious::Columnar::ColumnArray, row : Int32) : String {
+            case col
+            when Querious::Columnar::Utf8ViewArray
+              String.new(col.raw_bytes(row))
+            when Querious::Columnar::DictionaryArray
+              code = col.keys.raw_value(row)
+              String.new(col.values.as(Querious::Columnar::Utf8ViewArray).raw_bytes(code))
+            else
+              raise "Unexpected string column type: #{col.class}"
+            end
+          }
+
+          # 1-key GROUP BY service: COUNT(*), SUM(latency_ms)
+          run_1key = ->(preserve : Bool) : Hash(String, {Int64, Int64}) {
+            scan = tbl.scan([1, 3], [] of Querious::LogicalExpr, nil).with_preserve_dictionary(preserve)
+            agg_schema = Querious::Columnar::Schema.new([
+              Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+              Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
+              Querious::Columnar::Field.new("sum_lat", Querious::Columnar::DataType.int64, nullable: true),
+            ])
+            group_exprs = [
+              Querious::PhysicalColumn.new("service", 0, Querious::Columnar::DataType.utf8_view, false).as(Querious::PhysicalExpr),
+            ]
+            aggr_specs = [
+              Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Count, nil, "cnt"),
+              Querious::Physical::PhysicalAggregateSpec.new(
+                Querious::AggregateFunc::Sum,
+                Querious::PhysicalColumn.new("latency_ms", 1, Querious::Columnar::DataType.int64, false),
+                "sum_lat",
+              ),
+            ]
+            agg = Querious::Physical::HashAggregateExec.new(scan, group_exprs, aggr_specs, agg_schema)
+            batches = agg.execute(0, ctx).collect_batches
+            res = {} of String => {Int64, Int64}
+            begin
+              batches.each do |b|
+                svc_col = b[0]
+                cnt_col = b[1].as(Querious::Columnar::Int64Array)
+                sum_col = b[2].as(Querious::Columnar::Int64Array)
+                b.row_count.times do |r|
+                  res[read_str.call(svc_col, r)] = {cnt_col.raw_value(r), sum_col.raw_value(r)}
+                end
+              end
+            ensure
+              batches.each(&.release)
+            end
+            res
+          }
+
+          res_1key_false = run_1key.call(false)
+          res_1key_true = run_1key.call(true)
+          res_1key_true.should eq(res_1key_false)
+          res_1key_true.size.should eq(6)
+          res_1key_true.values.sum(&.[0]).should eq(1500_i64)
+
+          # 2-key GROUP BY service, severity: COUNT(*), SUM(latency_ms)
+          run_2key = ->(preserve : Bool) : Hash({String, String}, {Int64, Int64}) {
+            scan = tbl.scan([1, 2, 3], [] of Querious::LogicalExpr, nil).with_preserve_dictionary(preserve)
+            agg_schema = Querious::Columnar::Schema.new([
+              Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+              Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
+              Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
+              Querious::Columnar::Field.new("sum_lat", Querious::Columnar::DataType.int64, nullable: true),
+            ])
+            group_exprs = [
+              Querious::PhysicalColumn.new("service", 0, Querious::Columnar::DataType.utf8_view, false).as(Querious::PhysicalExpr),
+              Querious::PhysicalColumn.new("severity", 1, Querious::Columnar::DataType.utf8_view, false).as(Querious::PhysicalExpr),
+            ]
+            aggr_specs = [
+              Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Count, nil, "cnt"),
+              Querious::Physical::PhysicalAggregateSpec.new(
+                Querious::AggregateFunc::Sum,
+                Querious::PhysicalColumn.new("latency_ms", 2, Querious::Columnar::DataType.int64, false),
+                "sum_lat",
+              ),
+            ]
+            agg = Querious::Physical::HashAggregateExec.new(scan, group_exprs, aggr_specs, agg_schema)
+            batches = agg.execute(0, ctx).collect_batches
+            res = {} of {String, String} => {Int64, Int64}
+            begin
+              batches.each do |b|
+                svc_col = b[0]
+                sev_col = b[1]
+                cnt_col = b[2].as(Querious::Columnar::Int64Array)
+                sum_col = b[3].as(Querious::Columnar::Int64Array)
+                b.row_count.times do |r|
+                  res[{read_str.call(svc_col, r), read_str.call(sev_col, r)}] = {cnt_col.raw_value(r), sum_col.raw_value(r)}
+                end
+              end
+            ensure
+              batches.each(&.release)
+            end
+            res
+          }
+
+          res_2key_false = run_2key.call(false)
+          res_2key_true = run_2key.call(true)
+          res_2key_true.should eq(res_2key_false)
+          res_2key_true.values.sum(&.[0]).should eq(1500_i64)
+
+          # End-to-end SQL Session GROUP BY (optimizer propagates with_preserve_dictionary down to TieredScanExec)
+          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          session.register_table("mixed_group_logs", tbl)
+
+          sql_1key_batches = session.collect(session.sql("SELECT service, COUNT(*), SUM(latency_ms) FROM mixed_group_logs GROUP BY service"))
+          sql_1key = {} of String => {Int64, Int64}
+          begin
+            sql_1key_batches.each do |b|
+              svc_col = b[0]
+              cnt_col = b[1].as(Querious::Columnar::Int64Array)
+              sum_col = b[2].as(Querious::Columnar::Int64Array)
+              b.row_count.times do |r|
+                sql_1key[read_str.call(svc_col, r)] = {cnt_col.raw_value(r), sum_col.raw_value(r)}
+              end
+            end
+          ensure
+            sql_1key_batches.each(&.release)
+          end
+          sql_1key.should eq(res_1key_false)
+
+          sql_2key_batches = session.collect(session.sql("SELECT service, severity, COUNT(*), SUM(latency_ms) FROM mixed_group_logs GROUP BY service, severity"))
+          sql_2key = {} of {String, String} => {Int64, Int64}
+          begin
+            sql_2key_batches.each do |b|
+              svc_col = b[0]
+              sev_col = b[1]
+              cnt_col = b[2].as(Querious::Columnar::Int64Array)
+              sum_col = b[3].as(Querious::Columnar::Int64Array)
+              b.row_count.times do |r|
+                sql_2key[{read_str.call(svc_col, r), read_str.call(sev_col, r)}] = {cnt_col.raw_value(r), sum_col.raw_value(r)}
+              end
+            end
+          ensure
+            sql_2key_batches.each(&.release)
+          end
+          sql_2key.should eq(res_2key_false)
+        ensure
+          tbl.release
+        end
+      end
+    end
+
+    it "preserves DictionaryArray columns untouched during schema evolution with missing columns added as nulls" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        v1_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("status", Querious::Columnar::DataType.int32, nullable: false),
+        ])
+        v2_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Querious::Columnar::Field.new("status", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: true),
+          Querious::Columnar::Field.new("retries", Querious::Columnar::DataType.int64, nullable: true),
+        ])
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "evolved_dict_logs",
+          cold_root: "evo",
+          time_column: "ts",
+          cold_format: Querious::Tiered::ColdFormat::Vortex,
+        )
+
+        # Write V1 cold Vortex file (512 rows, low-cardinality service -> DictLayout)
+        tbl_v1 = Querious::Tiered::TieredTable.new(v1_schema, store, cfg)
+        begin
+          n = 512
+          b1 = Querious::Columnar::RecordBatch.new(v1_schema, [
+            Querious::Columnar::Int64Array.from_values(Array(Int64).new(n) { |i| 1_000_i64 + i.to_i64 }, pool: pool, data_type: v1_schema[0].data_type),
+            Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n) { |i| "svc-#{i % 4}" }, pool: pool),
+            Querious::Columnar::Int32Array.from_values(Array(Int32).new(n) { |i| (i % 2 == 0) ? 200 : 500 }, pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          tbl_v1.append(b1)
+          b1.release
+          tbl_v1.flush_to_cold(pool).should eq(n.to_i64)
+        ensure
+          tbl_v1.release
+        end
+
+        # Reopen with V2 schema (reordered + widened status + added nullable region & retries)
+        tbl_v2 = Querious::Tiered::TieredTable.new(v2_schema, store, cfg)
+        begin
+          ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          evo_plan = tbl_v2.scan([1, 2, 3, 4], [] of Querious::LogicalExpr, nil).with_preserve_dictionary(true)
+          batches = evo_plan.execute(0, ctx).collect_batches
+          begin
+            batches.sum(&.row_count).should eq(512)
+            saw_dict = false
+            svc_counts = Hash(String, Int32).new(0)
+            batches.each do |b|
+              b["status"].should be_a(Querious::Columnar::Int64Array)
+              svc_col = b["service"]
+              if svc_col.is_a?(Querious::Columnar::DictionaryArray)
+                saw_dict = true
+                vals = svc_col.values.as(Querious::Columnar::Utf8ViewArray)
+                b.row_count.times do |r|
+                  svc_counts[String.new(vals.raw_bytes(svc_col.keys.raw_value(r)))] += 1
+                end
+              else
+                uv = svc_col.as(Querious::Columnar::Utf8ViewArray)
+                b.row_count.times do |r|
+                  svc_counts[String.new(uv.raw_bytes(r))] += 1
+                end
+              end
+              # Missing columns filled with all-null arrays
+              reg_col = b["region"].as(Querious::Columnar::Utf8ViewArray)
+              ret_col = b["retries"].as(Querious::Columnar::Int64Array)
+              reg_col.null_count.should eq(b.row_count)
+              ret_col.null_count.should eq(b.row_count)
+            end
+            saw_dict.should be_true
+            svc_counts.should eq({"svc-0" => 128, "svc-1" => 128, "svc-2" => 128, "svc-3" => 128})
+          ensure
+            batches.each(&.release)
+          end
+        ensure
+          tbl_v2.release
+        end
+      end
+    end
+  end
 end

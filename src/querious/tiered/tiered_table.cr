@@ -188,6 +188,7 @@ module Querious
       @inner : RecordBatchStream
       @col_map : Array(Int32?)
       @pool : Columnar::MemoryPool
+      @preserve_dictionary : Bool
       @closed = false
 
       def initialize(
@@ -195,6 +196,7 @@ module Querious
         @inner : RecordBatchStream,
         @col_map : Array(Int32?),
         @pool : Columnar::MemoryPool,
+        @preserve_dictionary : Bool = false,
       )
       end
 
@@ -204,7 +206,13 @@ module Querious
         case msg
         when Columnar::RecordBatch
           begin
-            TieredSchemaEvolution.align_batch(msg, @schema, @pool, @col_map)
+            TieredSchemaEvolution.align_batch(
+              msg,
+              @schema,
+              @pool,
+              @col_map,
+              preserve_dictionary: @preserve_dictionary,
+            )
           ensure
             msg.release
           end
@@ -2723,6 +2731,17 @@ module Querious
         1
       end
 
+      # Returns raw chunk count for a cold `.vortex` file without deletions so
+      # unfiltered multi-partition sharding can split chunks without allocating
+      # an intermediate `(0...num_chunks).to_a` array.
+      protected def cold_vortex_chunk_count_if_splittable(entry : ManifestFileEntry) : Int32?
+        return nil if entry.has_deletions? || !entry.path.ends_with?(VTX_SUFFIX)
+        meta = cached_vortex_metadata(cold_read_store, entry.path)
+        meta.num_chunks
+      rescue
+        nil
+      end
+
       # Returns zone-map-pruned active chunk indices for a cold `.vortex` entry,
       # or `nil` when chunk-level pre-pruning is not applicable (e.g. deletions,
       # non-Vortex file, or unreadable file).
@@ -2763,6 +2782,7 @@ module Querious
         chunk_indices : Array(Int32)? = nil,
         chunks_pre_pruned : Bool = false,
         soft_limit_hint : Int64? = nil,
+        preserve_dictionary : Bool = false,
       ) : RecordBatchStream
         has_dels = entry.has_deletions?
         inner_fetch = has_dels ? nil : rem_fetch
@@ -2781,6 +2801,7 @@ module Querious
           inner_chunks,
           chunks_pre_pruned: inner_pre_pruned,
           soft_limit_hint: inner_hint,
+          preserve_dictionary: preserve_dictionary,
         )
         return inner unless has_dels
 
@@ -2805,6 +2826,7 @@ module Querious
         chunk_indices : Array(Int32)? = nil,
         chunks_pre_pruned : Bool = false,
         soft_limit_hint : Int64? = nil,
+        preserve_dictionary : Bool = false,
       ) : RecordBatchStream
         sub_ctx = TaskContext.new(context.runtime_env, CancellationToken.new)
         if cold_path.ends_with?(VTX_SUFFIX)
@@ -2834,9 +2856,10 @@ module Querious
               active_chunk_indices: active_chunks,
               restrict_chunks: restrict_chunks,
               soft_limit_hint: soft_limit_hint,
+              preserve_dictionary: preserve_dictionary,
             )
             inner = vtx_exec.execute(0, sub_ctx)
-            if inner.schema == out_schema
+            if preserve_dictionary || inner.schema == out_schema
               inner
             else
               col_map = Array(Int32?).new(out_schema.size) { |i| i }
@@ -2856,8 +2879,15 @@ module Querious
               active_chunk_indices: active_chunks,
               restrict_chunks: restrict_chunks,
               soft_limit_hint: soft_limit_hint,
+              preserve_dictionary: preserve_dictionary,
             )
-            SchemaAdaptStream.new(out_schema, vtx_exec.execute(0, sub_ctx), col_map, context.memory_pool)
+            SchemaAdaptStream.new(
+              out_schema,
+              vtx_exec.execute(0, sub_ctx),
+              col_map,
+              context.memory_pool,
+              preserve_dictionary: preserve_dictionary,
+            )
           end
         else
           meta = cached_parquet_metadata(store, cold_path)
@@ -3725,6 +3755,7 @@ module Querious
       getter matched_cold_files : Int32
       getter pruned_cold_files : Int32
       getter partitions : Int32
+      getter? preserve_dictionary : Bool
 
       @matched_cold_entries : Array(ManifestFileEntry)
       @manifest_snapshot_id : UInt64?
@@ -3733,7 +3764,7 @@ module Querious
       @snapshot_mutex = Mutex.new
       @executed_partitions = Set(Int32).new
       @exec_hot_shards : Array(Array(Columnar::RecordBatch))? = nil
-      @exec_cold_entries : Array(ManifestFileEntry)? = nil
+      @exec_cold_shards : Array(Array(ColdScanUnit))? = nil
 
       def initialize(
         @table : TieredTable,
@@ -3750,6 +3781,7 @@ module Querious
         manifest_snapshot_id : UInt64? = nil,
         @pinned_snapshot : Bool = false,
         @soft_limit_hint : Int64? = nil,
+        @preserve_dictionary : Bool = false,
       )
         raise ArgumentError.new("TieredScanExec partitions must be >= 1, got #{@partitions}") if @partitions < 1
         @full_schema = @table.schema
@@ -3810,6 +3842,28 @@ module Querious
           manifest_snapshot_id: @manifest_snapshot_id,
           pinned_snapshot: @pinned_snapshot,
           soft_limit_hint: limit,
+          preserve_dictionary: @preserve_dictionary,
+        )
+      end
+
+      def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
+        return self if @preserve_dictionary == enabled
+        TieredScanExec.new(
+          @table,
+          @scope,
+          @projection,
+          @filters,
+          @fetch,
+          tenant_id: @tenant_id,
+          assigned_files: @assigned_files,
+          partitions: @partitions,
+          precomputed_cold_entries: @matched_cold_entries,
+          total_cold_files: @total_cold_files,
+          pruned_cold_files: @pruned_cold_files,
+          manifest_snapshot_id: @manifest_snapshot_id,
+          pinned_snapshot: @pinned_snapshot,
+          soft_limit_hint: @soft_limit_hint,
+          preserve_dictionary: enabled,
         )
       end
 
@@ -3832,7 +3886,9 @@ module Querious
               cold_units = @matched_cold_entries.size
             else
               @matched_cold_entries.each do |entry|
-                if active = @table.cold_vortex_active_chunks(entry, @filters)
+                if @filters.empty?
+                  cold_units += @table.cold_vortex_chunk_count_if_splittable(entry) || 1
+                elsif active = @table.cold_vortex_active_chunks(entry, @filters)
                   cold_units += active.size
                 else
                   cold_units += @table.cold_vortex_chunk_count(entry)
@@ -3860,6 +3916,7 @@ module Querious
               manifest_snapshot_id: @manifest_snapshot_id,
               pinned_snapshot: @pinned_snapshot,
               soft_limit_hint: @soft_limit_hint,
+              preserve_dictionary: @preserve_dictionary,
             )
           end
         end
@@ -3893,7 +3950,7 @@ module Querious
         # Capture ONE shared point-in-time snapshot across partitions `0...@partitions`
         # so concurrent flushes/compactions between partition executions NEVER cause
         # cross-partition snapshot skew (duplicate or skipped cold files / hot batches).
-        hot_batches, cold_entries = @snapshot_mutex.synchronize do
+        hot_batches, shard_cold = @snapshot_mutex.synchronize do
           if @executed_partitions.empty? || @executed_partitions.includes?(partition)
             # Starting a fresh execution pass: release any unclaimed hot shards first
             if leftover_shards = @exec_hot_shards
@@ -3919,24 +3976,28 @@ module Querious
                         else
                           [] of ManifestFileEntry
                         end
-            shards = Array(Array(Columnar::RecordBatch)).new(@partitions) { [] of Columnar::RecordBatch }
-            if @partitions == 1 || snap_hot.empty?
-              shards[0] = snap_hot unless snap_hot.empty?
+            if snap_hot.empty?
+              @exec_hot_shards = nil
             else
-              total_h = snap_hot.size
-              base_h = total_h // @partitions
-              rem_h = total_h % @partitions
-              offset_h = 0
-              @partitions.times do |pi|
-                len_h = base_h + (pi < rem_h ? 1 : 0)
-                if len_h > 0
-                  shards[pi] = snap_hot[offset_h, len_h]
-                  offset_h += len_h
+              shards = Array(Array(Columnar::RecordBatch)).new(@partitions) { [] of Columnar::RecordBatch }
+              if @partitions == 1
+                shards[0] = snap_hot
+              else
+                total_h = snap_hot.size
+                base_h = total_h // @partitions
+                rem_h = total_h % @partitions
+                offset_h = 0
+                @partitions.times do |pi|
+                  len_h = base_h + (pi < rem_h ? 1 : 0)
+                  if len_h > 0
+                    shards[pi] = snap_hot[offset_h, len_h]
+                    offset_h += len_h
+                  end
                 end
               end
+              @exec_hot_shards = shards
             end
-            @exec_hot_shards = shards
-            @exec_cold_entries = snap_cold
+            @exec_cold_shards = build_cold_shards(snap_cold)
           end
 
           @executed_partitions.add(partition)
@@ -3948,11 +4009,13 @@ module Querious
                      else
                        [] of Columnar::RecordBatch
                      end
-          part_cold = @exec_cold_entries || [] of ManifestFileEntry
+          part_cold = if cshards = @exec_cold_shards
+                        cshards[partition]
+                      else
+                        [] of ColdScanUnit
+                      end
           {part_hot, part_cold}
         end
-
-        shard_cold = shard_cold_units(cold_entries, partition)
 
         TieredScanStream.new(
           @table,
@@ -3967,6 +4030,7 @@ module Querious
           context,
           hot_pre_projected: true,
           soft_limit_hint: @soft_limit_hint,
+          preserve_dictionary: @preserve_dictionary,
         )
       end
 
@@ -3983,36 +4047,58 @@ module Querious
         end
       end
 
-      # Shards `cold_entries` across `@partitions`, expanding multi-chunk `.vortex`
-      # files into chunk ranges when there are fewer files than `@partitions` so a
-      # single large `.vortex` file still scans in parallel across cores!
-      private def shard_cold_units(cold_entries : Array(ManifestFileEntry), partition : Int32) : Array(ColdScanUnit)
-        return [] of ColdScanUnit if cold_entries.empty?
+      # Pre-shards `cold_entries` across all `@partitions` once per execution pass,
+      # expanding multi-chunk `.vortex` files into chunk ranges when there are fewer
+      # files than `@partitions` so a single large `.vortex` file still scans in
+      # parallel across cores without repeating metadata/zone-map pruning per partition.
+      private def build_cold_shards(cold_entries : Array(ManifestFileEntry)) : Array(Array(ColdScanUnit))
+        if cold_entries.empty?
+          return Array(Array(ColdScanUnit)).new(@partitions) { [] of ColdScanUnit }
+        end
+
         if @partitions == 1
-          return cold_entries.compact_map do |e|
-            if !@filters.empty? && (active = @table.cold_vortex_active_chunks(e, @filters))
-              active.empty? ? nil : ColdScanUnit.new(e, active, chunks_pre_pruned: true)
-            else
-              ColdScanUnit.new(e, nil)
-            end
-          end
+          units = if @filters.empty?
+                    Array(ColdScanUnit).new(cold_entries.size) { |i| ColdScanUnit.new(cold_entries[i], nil) }
+                  else
+                    cold_entries.compact_map do |e|
+                      if active = @table.cold_vortex_active_chunks(e, @filters)
+                        active.empty? ? nil : ColdScanUnit.new(e, active, chunks_pre_pruned: true)
+                      else
+                        ColdScanUnit.new(e, nil)
+                      end
+                    end
+                  end
+          return [units]
         end
 
         if cold_entries.size >= @partitions
           total = cold_entries.size
           base = total // @partitions
           rem = total % @partitions
-          start = partition * base + Math.min(partition, rem)
-          len = base + (partition < rem ? 1 : 0)
-          return len > 0 ? cold_entries[start, len].map { |e| ColdScanUnit.new(e, nil) } : [] of ColdScanUnit
+          return Array(Array(ColdScanUnit)).new(@partitions) do |pi|
+            start = pi * base + Math.min(pi, rem)
+            len = base + (pi < rem ? 1 : 0)
+            if len > 0
+              Array(ColdScanUnit).new(len) { |j| ColdScanUnit.new(cold_entries[start + j], nil) }
+            else
+              [] of ColdScanUnit
+            end
+          end
         end
 
         # Expand multi-chunk `.vortex` files into fine-grained `(entry, chunk_idx, pre_pruned)`
-        # items using cached zone-map pruning, slice this partition's contiguous range, and
-        # coalesce consecutive chunks of the same file back into one `ColdScanUnit`.
+        # items once using cached metadata / zone-map pruning, slice each partition's
+        # contiguous range, and coalesce consecutive chunks of the same file back into
+        # one `ColdScanUnit`.
         items = [] of {ManifestFileEntry, Int32?, Bool}
         cold_entries.each do |entry|
-          if active = @table.cold_vortex_active_chunks(entry, @filters)
+          if @filters.empty?
+            if nc = @table.cold_vortex_chunk_count_if_splittable(entry)
+              nc.times { |ci| items << {entry, ci, true} }
+            else
+              items << {entry, nil, false}
+            end
+          elsif active = @table.cold_vortex_active_chunks(entry, @filters)
             active.each { |ci| items << {entry, ci, true} }
           else
             nc = @table.cold_vortex_chunk_count(entry)
@@ -4027,31 +4113,35 @@ module Querious
         total = items.size
         base = total // @partitions
         rem = total % @partitions
-        start = partition * base + Math.min(partition, rem)
-        len = base + (partition < rem ? 1 : 0)
-        return [] of ColdScanUnit if len <= 0
-
-        units = [] of ColdScanUnit
-        idx = start
-        stop = start + len
-        while idx < stop
-          entry, ci, pre_pruned = items[idx]
-          if ci.nil?
-            units << ColdScanUnit.new(entry, nil, chunks_pre_pruned: false)
-            idx += 1
+        Array(Array(ColdScanUnit)).new(@partitions) do |pi|
+          start = pi * base + Math.min(pi, rem)
+          len = base + (pi < rem ? 1 : 0)
+          if len <= 0
+            [] of ColdScanUnit
           else
-            chunks = [ci]
-            idx += 1
+            units = [] of ColdScanUnit
+            idx = start
+            stop = start + len
             while idx < stop
-              next_entry, next_ci, next_pre = items[idx]
-              break unless next_entry.path == entry.path && next_ci && next_pre == pre_pruned
-              chunks << next_ci
-              idx += 1
+              entry, ci, pre_pruned = items[idx]
+              if ci.nil?
+                units << ColdScanUnit.new(entry, nil, chunks_pre_pruned: false)
+                idx += 1
+              else
+                chunks = [ci]
+                idx += 1
+                while idx < stop
+                  next_entry, next_ci, next_pre = items[idx]
+                  break unless next_entry.path == entry.path && next_ci && next_pre == pre_pruned
+                  chunks << next_ci
+                  idx += 1
+                end
+                units << ColdScanUnit.new(entry, chunks, chunks_pre_pruned: pre_pruned)
+              end
             end
-            units << ColdScanUnit.new(entry, chunks, chunks_pre_pruned: pre_pruned)
+            units
           end
         end
-        units
       end
 
       def finalize : Nil
@@ -4096,6 +4186,7 @@ module Querious
         @context : TaskContext
         @hot_pre_projected : Bool
         @soft_limit_hint : Int64?
+        @preserve_dictionary : Bool
 
         @hot_idx = 0
         @cold_idx = 0
@@ -4121,6 +4212,7 @@ module Querious
           @context,
           @hot_pre_projected : Bool = false,
           @soft_limit_hint : Int64? = nil,
+          @preserve_dictionary : Bool = false,
         )
           if @cold_entries.size > 1 && @table.config.scan_prefetch > 0 && @soft_limit_hint.nil?
             start_prefetcher
@@ -4144,6 +4236,7 @@ module Querious
           projection = @projection
           filters = @filters
           ctx = @context
+          preserve_dictionary = @preserve_dictionary
 
           @context.spawn_work do
             active : RecordBatchStream? = nil
@@ -4162,6 +4255,7 @@ module Querious
                     ctx,
                     chunk_indices: unit.chunk_indices,
                     chunks_pre_pruned: unit.chunks_pre_pruned?,
+                    preserve_dictionary: preserve_dictionary,
                   )
                 rescue IOStore::NotFoundError | File::NotFoundError
                   next
@@ -4372,6 +4466,7 @@ module Querious
                   chunk_indices: unit.chunk_indices,
                   chunks_pre_pruned: unit.chunks_pre_pruned?,
                   soft_limit_hint: @soft_limit_hint,
+                  preserve_dictionary: @preserve_dictionary,
                 )
               rescue IOStore::NotFoundError | File::NotFoundError
                 # Gracefully skip cold files removed by retention/compaction GC
