@@ -102,168 +102,243 @@ module Querious
         out = Hash(String, ColumnStatSummary).new(initial_capacity: schema.size)
 
         schema.fields.each_with_index do |field, ci|
-          col = batch[ci]
-          nulls = 0_i64
-          has_nulls = !col.validity.nil? && col.null_count > 0
-          case col
-          when Columnar::Int64Array
-            ptr = col.values_ptr
-            if sel.nil? && !has_nulls
-              if rc > 0
-                mn = ptr[0]
-                mx = mn
-                i = 1
-                while i < rc
-                  v = ptr[i]
-                  if v < mn
-                    mn = v
-                  elsif v > mx
-                    mx = v
-                  end
-                  i += 1
-                end
-                out[field.name] = new(min_i64: mn, max_i64: mx, null_count: 0_i64)
-              else
-                out[field.name] = new(null_count: 0_i64)
-              end
-            else
-              mn_i64 : Int64? = nil
-              mx_i64 : Int64? = nil
-              rc.times do |i|
-                phys = sel ? sel[i].to_i32 : i
-                if has_nulls && col.null?(phys)
-                  nulls += 1_i64
-                else
-                  v = ptr[phys]
-                  mn_i64 = v if mn_i64.nil? || v < mn_i64
-                  mx_i64 = v if mx_i64.nil? || v > mx_i64
-                end
-              end
-              out[field.name] = new(min_i64: mn_i64, max_i64: mx_i64, null_count: nulls)
-            end
-          when Columnar::Int32Array
-            ptr = col.values_ptr
-            if sel.nil? && !has_nulls
-              if rc > 0
-                mn = ptr[0].to_i64
-                mx = mn
-                i = 1
-                while i < rc
-                  v = ptr[i].to_i64
-                  if v < mn
-                    mn = v
-                  elsif v > mx
-                    mx = v
-                  end
-                  i += 1
-                end
-                out[field.name] = new(min_i64: mn, max_i64: mx, null_count: 0_i64)
-              else
-                out[field.name] = new(null_count: 0_i64)
-              end
-            else
-              mn_i32 : Int64? = nil
-              mx_i32 : Int64? = nil
-              rc.times do |i|
-                phys = sel ? sel[i].to_i32 : i
-                if has_nulls && col.null?(phys)
-                  nulls += 1_i64
-                else
-                  v = ptr[phys].to_i64
-                  mn_i32 = v if mn_i32.nil? || v < mn_i32
-                  mx_i32 = v if mx_i32.nil? || v > mx_i32
-                end
-              end
-              out[field.name] = new(min_i64: mn_i32, max_i64: mx_i32, null_count: nulls)
-            end
-          when Columnar::Float64Array
-            ptr = col.values_ptr
-            if sel.nil? && !has_nulls
-              has_v = false
-              mn = 0.0
-              mx = 0.0
-              i = 0
+          out[field.name] = compute_for_column(batch[ci], rc, sel)
+        end
+
+        out
+      end
+
+      def self.compute_for_column(
+        col : Columnar::ColumnArray,
+        rc : Int32,
+        sel : Columnar::SelectionVector? = nil,
+      ) : ColumnStatSummary
+        nulls = 0_i64
+        has_nulls = !col.validity.nil? && col.null_count > 0
+        case col
+        when Columnar::Int64Array
+          ptr = col.values_ptr
+          if sel.nil? && !has_nulls
+            if rc > 0
+              mn = ptr[0]
+              mx = mn
+              i = 1
               while i < rc
                 v = ptr[i]
-                unless v.nan?
-                  if !has_v
-                    mn = v; mx = v; has_v = true
-                  elsif v < mn
-                    mn = v
-                  elsif v > mx
-                    mx = v
-                  end
+                if v < mn
+                  mn = v
+                elsif v > mx
+                  mx = v
                 end
                 i += 1
               end
-              out[field.name] = new(min_f64: has_v ? mn : nil, max_f64: has_v ? mx : nil, null_count: 0_i64)
+              new(min_i64: mn, max_i64: mx, null_count: 0_i64)
             else
-              mn_f64 : Float64? = nil
-              mx_f64 : Float64? = nil
-              rc.times do |i|
-                phys = sel ? sel[i].to_i32 : i
-                if has_nulls && col.null?(phys)
-                  nulls += 1_i64
-                else
-                  v = ptr[phys]
-                  next if v.nan?
-                  mn_f64 = v if mn_f64.nil? || v < mn_f64
-                  mx_f64 = v if mx_f64.nil? || v > mx_f64
-                end
-              end
-              out[field.name] = new(min_f64: mn_f64, max_f64: mx_f64, null_count: nulls)
+              new(null_count: 0_i64)
             end
-          when Columnar::Float32Array
-            ptr = col.values_ptr
-            if sel.nil? && !has_nulls
-              has_v = false
-              mn = 0.0
-              mx = 0.0
-              i = 0
+          else
+            mn_i64 : Int64? = nil
+            mx_i64 : Int64? = nil
+            rc.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              if has_nulls && col.null?(phys)
+                nulls += 1_i64
+              else
+                v = ptr[phys]
+                mn_i64 = v if mn_i64.nil? || v < mn_i64
+                mx_i64 = v if mx_i64.nil? || v > mx_i64
+              end
+            end
+            new(min_i64: mn_i64, max_i64: mx_i64, null_count: nulls)
+          end
+        when Columnar::Int32Array
+          ptr = col.values_ptr
+          if sel.nil? && !has_nulls
+            if rc > 0
+              mn = ptr[0].to_i64
+              mx = mn
+              i = 1
               while i < rc
-                v = ptr[i].to_f64
-                unless v.nan?
-                  if !has_v
-                    mn = v; mx = v; has_v = true
-                  elsif v < mn
-                    mn = v
-                  elsif v > mx
-                    mx = v
-                  end
+                v = ptr[i].to_i64
+                if v < mn
+                  mn = v
+                elsif v > mx
+                  mx = v
                 end
                 i += 1
               end
-              out[field.name] = new(min_f64: has_v ? mn : nil, max_f64: has_v ? mx : nil, null_count: 0_i64)
+              new(min_i64: mn, max_i64: mx, null_count: 0_i64)
             else
-              mn_f32 : Float64? = nil
-              mx_f32 : Float64? = nil
-              rc.times do |i|
-                phys = sel ? sel[i].to_i32 : i
-                if has_nulls && col.null?(phys)
-                  nulls += 1_i64
-                else
-                  v = ptr[phys].to_f64
-                  next if v.nan?
-                  mn_f32 = v if mn_f32.nil? || v < mn_f32
-                  mx_f32 = v if mx_f32.nil? || v > mx_f32
-                end
-              end
-              out[field.name] = new(min_f64: mn_f32, max_f64: mx_f32, null_count: nulls)
+              new(null_count: 0_i64)
             end
-          when Columnar::Utf8ViewArray
+          else
+            mn_i32 : Int64? = nil
+            mx_i32 : Int64? = nil
+            rc.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              if has_nulls && col.null?(phys)
+                nulls += 1_i64
+              else
+                v = ptr[phys].to_i64
+                mn_i32 = v if mn_i32.nil? || v < mn_i32
+                mx_i32 = v if mx_i32.nil? || v > mx_i32
+              end
+            end
+            new(min_i64: mn_i32, max_i64: mx_i32, null_count: nulls)
+          end
+        when Columnar::Int16Array, Columnar::Int8Array, Columnar::UInt32Array, Columnar::UInt16Array, Columnar::UInt8Array
+          has_v = false
+          mn_small = 0_i64
+          mx_small = 0_i64
+          rc.times do |i|
+            phys = sel ? sel[i].to_i32 : i
+            if has_nulls && col.null?(phys)
+              nulls += 1_i64
+            else
+              v = col.raw_value(phys).to_i64
+              if !has_v
+                mn_small = v
+                mx_small = v
+                has_v = true
+              elsif v < mn_small
+                mn_small = v
+              elsif v > mx_small
+                mx_small = v
+              end
+            end
+          end
+          new(min_i64: has_v ? mn_small : nil, max_i64: has_v ? mx_small : nil, null_count: nulls)
+        when Columnar::UInt64Array
+          ptr = col.values_ptr
+          mn_u64 : UInt64? = nil
+          mx_u64 : UInt64? = nil
+          rc.times do |i|
+            phys = sel ? sel[i].to_i32 : i
+            if has_nulls && col.null?(phys)
+              nulls += 1_i64
+            else
+              v = ptr[phys]
+              mn_u64 = v if mn_u64.nil? || v < mn_u64
+              mx_u64 = v if mx_u64.nil? || v > mx_u64
+            end
+          end
+          if (mnv = mn_u64) && (mxv = mx_u64) && mxv <= Int64::MAX.to_u64
+            new(min_i64: mnv.to_i64, max_i64: mxv.to_i64, null_count: nulls)
+          else
+            new(null_count: nulls)
+          end
+        when Columnar::Float64Array
+          ptr = col.values_ptr
+          if sel.nil? && !has_nulls
             has_v = false
-            min_ptr = Pointer(UInt8).null
-            min_len = 0
-            max_ptr = Pointer(UInt8).null
-            max_len = 0
-            vptr = col.views_ptr
-            buf_ptrs = col.data_buffers.map(&.data_ptr)
-            bptrs = buf_ptrs.to_unsafe
+            mn = 0.0
+            mx = 0.0
+            i = 0
+            while i < rc
+              v = ptr[i]
+              unless v.nan?
+                if !has_v
+                  mn = v; mx = v; has_v = true
+                elsif v < mn
+                  mn = v
+                elsif v > mx
+                  mx = v
+                end
+              end
+              i += 1
+            end
+            new(min_f64: has_v ? mn : nil, max_f64: has_v ? mx : nil, null_count: 0_i64)
+          else
+            mn_f64 : Float64? = nil
+            mx_f64 : Float64? = nil
+            rc.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              if has_nulls && col.null?(phys)
+                nulls += 1_i64
+              else
+                v = ptr[phys]
+                next if v.nan?
+                mn_f64 = v if mn_f64.nil? || v < mn_f64
+                mx_f64 = v if mx_f64.nil? || v > mx_f64
+              end
+            end
+            new(min_f64: mn_f64, max_f64: mx_f64, null_count: nulls)
+          end
+        when Columnar::Float32Array
+          ptr = col.values_ptr
+          if sel.nil? && !has_nulls
+            has_v = false
+            mn = 0.0
+            mx = 0.0
+            i = 0
+            while i < rc
+              v = ptr[i].to_f64
+              unless v.nan?
+                if !has_v
+                  mn = v; mx = v; has_v = true
+                elsif v < mn
+                  mn = v
+                elsif v > mx
+                  mx = v
+                end
+              end
+              i += 1
+            end
+            new(min_f64: has_v ? mn : nil, max_f64: has_v ? mx : nil, null_count: 0_i64)
+          else
+            mn_f32 : Float64? = nil
+            mx_f32 : Float64? = nil
+            rc.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              if has_nulls && col.null?(phys)
+                nulls += 1_i64
+              else
+                v = ptr[phys].to_f64
+                next if v.nan?
+                mn_f32 = v if mn_f32.nil? || v < mn_f32
+                mx_f32 = v if mx_f32.nil? || v > mx_f32
+              end
+            end
+            new(min_f64: mn_f32, max_f64: mx_f32, null_count: nulls)
+          end
+        when Columnar::Utf8ViewArray
+          has_v = false
+          min_ptr = Pointer(UInt8).null
+          min_len = 0
+          max_ptr = Pointer(UInt8).null
+          max_len = 0
+          vptr = col.views_ptr
+          buf_ptrs = col.data_buffers.map(&.data_ptr)
+          bptrs = buf_ptrs.to_unsafe
 
-            if sel.nil? && !has_nulls
-              i = 0
-              while i < rc
-                vp = vptr + i
+          if sel.nil? && !has_nulls
+            i = 0
+            while i < rc
+              vp = vptr + i
+              slen = vp.value.length
+              src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                      vp.as(Pointer(UInt8)) + 4
+                    else
+                      bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                    end
+              if !has_v
+                min_ptr = src; min_len = slen
+                max_ptr = src; max_len = slen
+                has_v = true
+              elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
+                min_ptr = src; min_len = slen
+              elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
+                max_ptr = src; max_len = slen
+              end
+              i += 1
+            end
+          else
+            rc.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              if has_nulls && col.null?(phys)
+                nulls += 1_i64
+              else
+                vp = vptr + phys
                 slen = vp.value.length
                 src = if slen <= Columnar::StringView::INLINE_MAX_LEN
                         vp.as(Pointer(UInt8)) + 4
@@ -279,35 +354,53 @@ module Querious
                 elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
                   max_ptr = src; max_len = slen
                 end
-                i += 1
               end
-            else
-              rc.times do |i|
-                phys = sel ? sel[i].to_i32 : i
-                if has_nulls && col.null?(phys)
-                  nulls += 1_i64
-                else
-                  vp = vptr + phys
-                  slen = vp.value.length
-                  src = if slen <= Columnar::StringView::INLINE_MAX_LEN
-                          vp.as(Pointer(UInt8)) + 4
-                        else
-                          bptrs[vp.value.buffer_index] + vp.value.buffer_offset
-                        end
-                  if !has_v
-                    min_ptr = src; min_len = slen
-                    max_ptr = src; max_len = slen
-                    has_v = true
-                  elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
-                    min_ptr = src; min_len = slen
-                  elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
-                    max_ptr = src; max_len = slen
-                  end
+            end
+          end
+
+          new(
+            min_str: has_v ? truncate_min_str(String.new(Bytes.new(min_ptr, min_len))) : nil,
+            max_str: has_v ? truncate_max_str(String.new(Bytes.new(max_ptr, max_len))) : nil,
+            null_count: nulls,
+          )
+        when Columnar::DictionaryArray
+          if vals = col.values.as?(Columnar::Utf8ViewArray)
+            has_v = false
+            min_ptr = Pointer(UInt8).null
+            min_len = 0
+            max_ptr = Pointer(UInt8).null
+            max_len = 0
+            kptr = col.keys.values_ptr
+            vptr = vals.views_ptr
+            buf_ptrs = vals.data_buffers.map(&.data_ptr)
+            bptrs = buf_ptrs.to_unsafe
+
+            rc.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              if has_nulls && col.null?(phys)
+                nulls += 1_i64
+              else
+                code = kptr[phys]
+                vp = vptr + code
+                slen = vp.value.length
+                src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                        vp.as(Pointer(UInt8)) + 4
+                      else
+                        bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                      end
+                if !has_v
+                  min_ptr = src; min_len = slen
+                  max_ptr = src; max_len = slen
+                  has_v = true
+                elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
+                  min_ptr = src; min_len = slen
+                elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
+                  max_ptr = src; max_len = slen
                 end
               end
             end
 
-            out[field.name] = new(
+            new(
               min_str: has_v ? truncate_min_str(String.new(Bytes.new(min_ptr, min_len))) : nil,
               max_str: has_v ? truncate_max_str(String.new(Bytes.new(max_ptr, max_len))) : nil,
               null_count: nulls,
@@ -319,11 +412,17 @@ module Querious
                 nulls += 1_i64 if col.null?(phys)
               end
             end
-            out[field.name] = new(null_count: nulls)
+            new(null_count: nulls)
           end
+        else
+          if has_nulls
+            rc.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              nulls += 1_i64 if col.null?(phys)
+            end
+          end
+          new(null_count: nulls)
         end
-
-        out
       end
     end
 

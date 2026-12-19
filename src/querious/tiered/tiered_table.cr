@@ -390,6 +390,7 @@ module Querious
       @cidx_reads_count = Atomic(Int64).new(0_i64)
       @auto_flush_pool : Columnar::MemoryPool?
       @mmap_store : MmapLocalReadStore? = nil
+      @hot_bloom_columns : Array(String)
 
       def initialize(
         @schema : Columnar::Schema,
@@ -398,7 +399,12 @@ module Querious
         @wal : ObjectWal? = nil,
         @auto_flush_pool : Columnar::MemoryPool? = nil,
       )
-        @hot = BatchChain.new(@schema)
+        hot_blooms = @config.bloom_columns.dup
+        if (tc = @config.trace_id_column) && !hot_blooms.includes?(tc)
+          hot_blooms << tc
+        end
+        @hot_bloom_columns = hot_blooms
+        @hot = BatchChain.new(@schema, bloom_columns: @hot_bloom_columns)
         @tenant_hot[@config.tenant_id] = @hot
         @tenant_flush_mutexes[@config.tenant_id] = @flush_mutex
         @tenant_transition_mutexes[@config.tenant_id] = @transition_mutex
@@ -484,8 +490,20 @@ module Querious
       # Returns the isolated hot `BatchChain` for `tenant_id`.
       def hot_chain_for(tenant_id : String) : BatchChain
         @tenant_hot_mutex.synchronize do
-          @tenant_hot[tenant_id] ||= BatchChain.new(@schema)
+          @tenant_hot[tenant_id] ||= BatchChain.new(@schema, bloom_columns: @hot_bloom_columns)
         end
+      end
+
+      def hot_nodes_pruned_total(tenant_id : String? = nil) : Int64
+        eff_tid = tenant_id || @config.tenant_id
+        chain = @tenant_hot_mutex.synchronize { @tenant_hot[eff_tid]? }
+        chain ? chain.hot_nodes_pruned_total : 0_i64
+      end
+
+      def reset_hot_nodes_pruned_total(tenant_id : String? = nil) : Nil
+        eff_tid = tenant_id || @config.tenant_id
+        chain = @tenant_hot_mutex.synchronize { @tenant_hot[eff_tid]? }
+        chain.try(&.reset_hot_nodes_pruned_total)
       end
 
       # Returns all tenant IDs currently holding unflushed hot data.
@@ -2276,20 +2294,41 @@ module Querious
       end
 
       # Snapshots ONLY the target tenant's hot batches (guaranteeing strict
-      # per-tenant hot isolation!).
+      # per-tenant hot isolation!), applying per-`ChainNode` zone-map + SBBF
+      # pruning and optional dictionary shadow column substitution OUTSIDE the
+      # transition lock so concurrent readers run in parallel with zero lock
+      # contention.
       protected def snapshot_hot_for_scan(
         scope : QueryScope,
         tenant_id : String? = nil,
         projection : Array(Int32)? = nil,
         projected_schema : Columnar::Schema? = nil,
+        filters : Array(LogicalExpr)? = nil,
+        preserve_dictionary : Bool = false,
+        pool : Columnar::MemoryPool? = nil,
       ) : Array(Columnar::RecordBatch)
         return [] of Columnar::RecordBatch unless scope.all? || scope.hot_only?
         eff_tid = tenant_id || @config.tenant_id
         t_mutex = transition_mutex_for(eff_tid)
-        t_mutex.synchronize do
-          chain = @tenant_hot_mutex.synchronize { @tenant_hot[eff_tid]? }
-          chain ? chain.snapshot_unflushed_batches(projection, projected_schema) : [] of Columnar::RecordBatch
+        chain, retained_nodes = t_mutex.synchronize do
+          c = @tenant_hot_mutex.synchronize { @tenant_hot[eff_tid]? }
+          if c
+            {c, c.retain_unflushed_nodes}
+          else
+            {nil, [] of ChainNode}
+          end
         end
+        return [] of Columnar::RecordBatch unless chain && !retained_nodes.empty?
+
+        eff_pool = @auto_flush_pool || pool || Columnar::MemoryPool.default
+        chain.materialize_nodes_for_scan(
+          retained_nodes,
+          projection: projection,
+          projected_schema: projected_schema,
+          filters: filters,
+          preserve_dictionary: preserve_dictionary,
+          pool: eff_pool,
+        )
       end
 
       # Snapshots hot batches + cold manifest entries in a single consistent point-in-time view.
@@ -2299,7 +2338,7 @@ module Querious
         tenant_id : String? = nil,
         assigned_files : Set(String)? = nil,
       ) : {Array(Columnar::RecordBatch), Array(ManifestFileEntry), Int32}
-        hot_batches = snapshot_hot_for_scan(scope, tenant_id: tenant_id)
+        hot_batches = snapshot_hot_for_scan(scope, tenant_id: tenant_id, filters: filters)
         cold_candidates = [] of ManifestFileEntry
 
         if scope.all? || scope.cold_only?
@@ -3959,7 +3998,15 @@ module Querious
             end
             @executed_partitions.clear
 
-            snap_hot = @table.snapshot_hot_for_scan(@scope, tenant_id: @tenant_id, projection: @projection, projected_schema: @schema)
+            snap_hot = @table.snapshot_hot_for_scan(
+              @scope,
+              tenant_id: @tenant_id,
+              projection: @projection,
+              projected_schema: @schema,
+              filters: @filters,
+              preserve_dictionary: @preserve_dictionary,
+              pool: context.memory_pool,
+            )
             snap_cold = if @scope.all? || @scope.cold_only?
                           if @pinned_snapshot
                             @matched_cold_entries

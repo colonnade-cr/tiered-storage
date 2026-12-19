@@ -1,15 +1,58 @@
+require "querious-bloom"
 require "querious-parquet"
+require "./manifest"
+require "./companion_index"
 
 module Querious
   module Tiered
     # A single immutable hot-tier batch entry inside `BatchChain`.
+    #
+    # Owns an immutable off-GC `RecordBatch` plus optional lazily/background-built:
+    # - O(1)-indexed per-column `ColumnStatSummary` zone maps
+    # - O(1)-indexed per-column cache-line-aligned `SplitBlockBloomFilter`s
+    # - O(1)-indexed low-cardinality `DictionaryArray` shadow columns for
+    #   `preserve_dictionary: true` scans
+    #
+    # Uses atomic reference counting (`#retain_node` / `#release`) so concurrent
+    # scans can build and probe metadata outside `BatchChain`'s lock while
+    # compaction or flush eviction deterministically frees `@batch` and all cached
+    # shadow `DictionaryArray`s as soon as the last reference drops.
     class ChainNode
+      MIN_DICT_ROWS            = 4_096
+      DICT_SAMPLE_ROWS         =    64
+      DICT_SAMPLE_MAX_DISTINCT =    32
+      DICT_MAX_UNIQUE          = 4_096
+
+      private DICT_STATE_UNCOMPUTED = 0_u8
+      private DICT_STATE_CACHED     = 1_u8
+      private DICT_STATE_INELIGIBLE = 2_u8
+
+      private struct HotDictSlot
+        property hash : UInt64
+        property code_plus_1 : UInt32
+        property slen : Int32
+
+        def initialize(@hash : UInt64 = 0_u64, @code_plus_1 : UInt32 = 0_u32, @slen : Int32 = 0)
+        end
+      end
+
       getter batch : Columnar::RecordBatch
       getter wal_seq : UInt64
       getter ingested_at_ns : Int64
       getter estimated_bytes : Int64
       getter? explicit_tenant : Bool
       getter flushed : Atomic(Bool)
+
+      @refcount : Atomic(Int32)
+      @meta_mutex = Mutex.new
+      @stats_mask = Atomic(UInt64).new(0_u64)
+      @col_stats : Array(ColumnStatSummary?)? = nil
+      @sbbf_mask = Atomic(UInt64).new(0_u64)
+      @sbbf_filters : Array(Querious::Bloom::SplitBlockBloomFilter?)? = nil
+      @sbbf_built : Array(Bool)? = nil
+      @dict_mask = Atomic(UInt64).new(0_u64)
+      @dict_cache : Array(Columnar::DictionaryArray?)? = nil
+      @dict_state : Array(UInt8)? = nil
 
       def initialize(
         @batch : Columnar::RecordBatch,
@@ -19,10 +62,1035 @@ module Querious
       )
         @estimated_bytes = ColumnarSpillCodec.estimate_batch_bytes(@batch)
         @flushed = Atomic(Bool).new(false)
+        @refcount = Atomic(Int32).new(1)
       end
 
       def flushed? : Bool
         @flushed.get
+      end
+
+      @[AlwaysInline]
+      def retain_node : ChainNode
+        prev = @refcount.add(1)
+        raise Error.new("Attempted to retain a released ChainNode") if prev <= 0
+        self
+      end
+
+      # Decrements the node reference count and deterministically releases `@batch`
+      # plus all cached shadow `DictionaryArray`s when the final reference drops.
+      def release : Nil
+        if @refcount.sub(1) == 1
+          @batch.release
+          if cache = @dict_cache
+            cache.each do |entry|
+              entry.release if entry
+            end
+            @dict_cache = nil
+          end
+        end
+      end
+
+      # Returns true when this node is large enough to benefit from dictionary
+      # shadow columns on `preserve_dictionary: true` scans.
+      @[AlwaysInline]
+      def dict_eligible? : Bool
+        @batch.row_count >= MIN_DICT_ROWS
+      end
+
+      # Returns (computing and caching lazily if needed) the `ColumnStatSummary`
+      # for column `col_idx`. Lock-free O(1) fast path for columns 0..63 once cached.
+      def column_stat(col_idx : Int32) : ColumnStatSummary?
+        ncols = @batch.column_count
+        return nil if col_idx < 0 || col_idx >= ncols
+
+        if col_idx < 64 && (@stats_mask.get & (1_u64 << col_idx)) != 0_u64
+          if arr = @col_stats
+            return arr.unsafe_fetch(col_idx)
+          end
+        end
+
+        @meta_mutex.synchronize do
+          arr = (@col_stats ||= Array(ColumnStatSummary?).new(ncols, nil))
+          if existing = arr[col_idx]
+            return existing
+          end
+          stat = ColumnStatSummary.compute_for_column(@batch[col_idx], @batch.row_count, @batch.selection)
+          arr[col_idx] = stat
+          @stats_mask.or(1_u64 << col_idx) if col_idx < 64
+          stat
+        end
+      end
+
+      # Returns (building and caching lazily if needed) the cache-line-aligned
+      # `SplitBlockBloomFilter` for column `col_idx`. Lock-free O(1) fast path
+      # for columns 0..63 once built.
+      def ensure_sbbf(col_idx : Int32) : Querious::Bloom::SplitBlockBloomFilter?
+        ncols = @batch.column_count
+        return nil if col_idx < 0 || col_idx >= ncols
+
+        if col_idx < 64 && (@sbbf_mask.get & (1_u64 << col_idx)) != 0_u64
+          if arr = @sbbf_filters
+            return arr.unsafe_fetch(col_idx)
+          end
+        end
+
+        @meta_mutex.synchronize do
+          built = (@sbbf_built ||= Array(Bool).new(ncols, false))
+          arr = (@sbbf_filters ||= Array(Querious::Bloom::SplitBlockBloomFilter?).new(ncols, nil))
+          return arr[col_idx] if built[col_idx]
+
+          col = @batch[col_idx]
+          kind = CompanionIndex::SbbfValueKind.for_column(col)
+          sbbf : Querious::Bloom::SplitBlockBloomFilter? = nil
+          unless kind.unknown?
+            ndv = Math.max(@batch.row_count.to_i64, 64_i64)
+            bf = Querious::Bloom::SplitBlockBloomFilter.for_expected_ndv(ndv, CompanionIndex::DEFAULT_SBBF_FPP)
+            bf.insert_column(col, @batch.selection)
+            sbbf = bf
+          end
+
+          arr[col_idx] = sbbf
+          built[col_idx] = true
+          @sbbf_mask.or(1_u64 << col_idx) if col_idx < 64
+          sbbf
+        end
+      end
+
+      # Returns a retained cached `DictionaryArray` for `Utf8ViewArray` column
+      # `col_idx` if this node is dict-eligible and low-cardinality, or `nil`
+      # otherwise. Caller MUST hold a node reference (`#retain_node`) across the
+      # call and MUST `#release` the returned `DictionaryArray`.
+      def retain_dict_if_eligible(
+        col_idx : Int32,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::DictionaryArray?
+        return nil unless dict_eligible?
+        ncols = @batch.column_count
+        return nil if col_idx < 0 || col_idx >= ncols
+
+        if col_idx < 64 && (@dict_mask.get & (1_u64 << col_idx)) != 0_u64
+          if arr = @dict_cache
+            cached = arr.unsafe_fetch(col_idx)
+            return cached ? cached.retain : nil
+          end
+        end
+
+        @meta_mutex.synchronize do
+          states = (@dict_state ||= Array(UInt8).new(ncols, DICT_STATE_UNCOMPUTED))
+          cache = (@dict_cache ||= Array(Columnar::DictionaryArray?).new(ncols, nil))
+          state = states[col_idx]
+          if state != DICT_STATE_UNCOMPUTED
+            cached = cache[col_idx]
+            return cached ? cached.retain : nil
+          end
+
+          col = @batch[col_idx]
+          if utf8 = col.as?(Columnar::Utf8ViewArray)
+            encoded = begin
+              self.class.try_encode_dict_utf8(utf8, pool)
+            rescue Querious::MemoryLimitError
+              # Do not mark permanently ineligible on a transient query pool limit.
+              return nil
+            end
+
+            if encoded
+              cache[col_idx] = encoded
+              states[col_idx] = DICT_STATE_CACHED
+              @dict_mask.or(1_u64 << col_idx) if col_idx < 64
+              return encoded.retain
+            end
+          end
+
+          states[col_idx] = DICT_STATE_INELIGIBLE
+          @dict_mask.or(1_u64 << col_idx) if col_idx < 64
+          nil
+        end
+      end
+
+      # Pre-warms zone maps, SBBF Bloom filters, and low-cardinality dictionary
+      # shadow columns on a newly compacted `ChainNode` (runs in the background
+      # compaction fiber BEFORE the node is published into `BatchChain`).
+      def prebuild_compacted_metadata(
+        bloom_col_indices : Array(Int32),
+        pool : Columnar::MemoryPool,
+      ) : Nil
+        return if @batch.row_count <= 0
+
+        # 1. Pre-build SBBF Bloom filters for configured bloom columns.
+        bloom_col_indices.each do |ci|
+          ensure_sbbf(ci)
+        end
+
+        # 2. Pre-build lightweight zone-map stats for numeric/timestamp columns
+        #    and configured bloom columns.
+        ncols = @batch.column_count
+        ncols.times do |ci|
+          col = @batch[ci]
+          case col
+          when Columnar::Int64Array, Columnar::Int32Array, Columnar::Int16Array, Columnar::Int8Array,
+               Columnar::UInt64Array, Columnar::UInt32Array, Columnar::UInt16Array, Columnar::UInt8Array,
+               Columnar::Float64Array, Columnar::Float32Array
+            column_stat(ci)
+          end
+        end
+        bloom_col_indices.each do |ci|
+          column_stat(ci)
+        end
+
+        # 3. Pre-build dictionary shadow columns for low-cardinality Utf8ViewArray
+        #    columns (high-cardinality columns abort in <1us during 64-row probe).
+        if dict_eligible?
+          ncols.times do |ci|
+            next unless @batch[ci].is_a?(Columnar::Utf8ViewArray)
+            prebuild_dict(ci, pool)
+          end
+        end
+      end
+
+      private def prebuild_dict(col_idx : Int32, pool : Columnar::MemoryPool) : Nil
+        ncols = @batch.column_count
+        return if col_idx < 0 || col_idx >= ncols
+
+        @meta_mutex.synchronize do
+          states = (@dict_state ||= Array(UInt8).new(ncols, DICT_STATE_UNCOMPUTED))
+          cache = (@dict_cache ||= Array(Columnar::DictionaryArray?).new(ncols, nil))
+          return if states[col_idx] != DICT_STATE_UNCOMPUTED
+
+          if utf8 = @batch[col_idx].as?(Columnar::Utf8ViewArray)
+            encoded = begin
+              self.class.try_encode_dict_utf8(utf8, pool)
+            rescue Querious::MemoryLimitError
+              return
+            end
+
+            if encoded
+              cache[col_idx] = encoded
+              states[col_idx] = DICT_STATE_CACHED
+              @dict_mask.or(1_u64 << col_idx) if col_idx < 64
+              return
+            end
+          end
+
+          states[col_idx] = DICT_STATE_INELIGIBLE
+          @dict_mask.or(1_u64 << col_idx) if col_idx < 64
+        end
+      end
+
+      # Fast byte equality helper for `try_encode_dict_utf8`.
+      @[AlwaysInline]
+      private def self.bytes_equal_fast?(a : Pointer(UInt8), b : Pointer(UInt8), len : Int32) : Bool
+        return true if a == b || len == 0
+        if len >= 8
+          return false if a.as(Pointer(UInt64)).value != b.as(Pointer(UInt64)).value
+          return true if len == 8
+          return Columnar::AlignedLibC.memcmp((a + 8).as(Void*), (b + 8).as(Void*), (len - 8).to_u64) == 0
+        elsif len >= 4
+          return false if a.as(Pointer(UInt32)).value != b.as(Pointer(UInt32)).value
+          return true if len == 4
+          return Columnar::AlignedLibC.memcmp((a + 4).as(Void*), (b + 4).as(Void*), (len - 4).to_u64) == 0
+        else
+          Columnar::AlignedLibC.memcmp(a.as(Void*), b.as(Void*), len.to_u64) == 0
+        end
+      end
+
+      # Off-GC open-addressed flat hash table dictionary encoder for `Utf8ViewArray`.
+      #
+      # 1. Samples the first 64 non-null rows in a zero-allocation stack table:
+      #    aborts immediately if distinct > 32.
+      # 2. Encodes into a `Columnar::DictionaryArray` backed entirely by `pool`
+      #    `AlignedBuffer`s (zero GC `Hash`, zero per-row `String` allocations).
+      # 3. Aborts early if distinct exceeds `min(4096, len / 4)` (> 25% of rows),
+      #    deterministically releasing all temporary buffers in `ensure`.
+      def self.try_encode_dict_utf8(
+        col : Columnar::Utf8ViewArray,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::DictionaryArray?
+        len = col.length
+        return nil if len < MIN_DICT_ROWS
+
+        max_unique = Math.min(DICT_MAX_UNIQUE, len // 4)
+        return nil if max_unique < 1
+
+        views_ptr = col.views_ptr
+        data_bufs = col.data_buffers
+        data_bufs_ptr = data_bufs.to_unsafe
+        has_nulls = !col.validity.nil? && col.null_count > 0
+        validity = has_nulls ? col.validity : nil
+
+        # Phase 1: Zero-allocation 64-row sample probe (128-slot open-addressed stack table).
+        sample_seen = StaticArray(UInt64, 128).new(0_u64)
+        sample_ptr = sample_seen.to_unsafe
+        sampled = 0
+        sample_distinct = 0
+        si = 0
+        while si < len && sampled < DICT_SAMPLE_ROWS
+          if validity && !validity.valid?(si)
+            si += 1
+            next
+          end
+          vp = views_ptr + si
+          slen = vp.value.length
+          sptr = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                   vp.as(Pointer(UInt8)) + 4
+                 else
+                   data_bufs_ptr[vp.value.buffer_index].data_ptr + vp.value.buffer_offset
+                 end
+          h = Querious::Bloom::Hasher.xxh64_bytes(sptr, slen)
+          h = 1_u64 if h == 0_u64
+          slot = (h & 127_u64).to_i32
+          loop do
+            cur = sample_ptr[slot]
+            if cur == 0_u64
+              sample_ptr[slot] = h
+              sample_distinct += 1
+              return nil if sample_distinct > DICT_SAMPLE_MAX_DISTINCT
+              break
+            elsif cur == h
+              break
+            end
+            slot = (slot + 1) & 127
+          end
+          sampled += 1
+          si += 1
+        end
+        return nil if sampled == 0
+
+        # Phase 2: Full-column pass using an off-GC open-addressed flat hash table.
+        cap = 128
+        mask = cap - 1
+        grow_at = (cap * 7) // 10
+        uviews_cap = Math.min(max_unique, 64)
+
+        keys_buf : Columnar::AlignedBuffer? = nil
+        slots_buf : Columnar::AlignedBuffer? = nil
+        uviews_buf : Columnar::AlignedBuffer? = nil
+        vals_col : Columnar::Utf8ViewArray? = nil
+
+        begin
+          keys_buf = Columnar::AlignedBuffer.allocate(len.to_i64 * sizeof(Int32), pool: pool, zero: true)
+          slots_buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(HotDictSlot), pool: pool, zero: true)
+          uviews_buf = Columnar::AlignedBuffer.allocate(uviews_cap.to_i64 * sizeof(Columnar::StringView), pool: pool, zero: false)
+
+          keys_ptr = keys_buf.not_nil!.as_ptr(Int32)
+          slots_ptr = slots_buf.not_nil!.as_ptr(HotDictSlot)
+          uviews_ptr = uviews_buf.not_nil!.as_ptr(Columnar::StringView)
+
+          unique_count = 0
+          aborted = false
+
+          i = 0
+          while i < len
+            if validity && !validity.valid?(i)
+              i += 1
+              next
+            end
+
+            v_ptr = views_ptr + i
+            slen = v_ptr.value.length
+            sptr = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                     v_ptr.as(Pointer(UInt8)) + 4
+                   else
+                     data_bufs_ptr[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
+                   end
+            h = Querious::Bloom::Hasher.xxh64_bytes(sptr, slen)
+
+            slot = (h & mask.to_u64).to_i32
+            loop do
+              entry = slots_ptr[slot]
+              cp1 = entry.code_plus_1
+              if cp1 == 0_u32
+                if unique_count >= max_unique
+                  aborted = true
+                  break
+                end
+
+                if unique_count >= grow_at
+                  new_cap = cap << 1
+                  new_mask = new_cap - 1
+                  new_slots_buf = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(HotDictSlot), pool: pool, zero: true)
+                  new_slots_ptr = new_slots_buf.as_ptr(HotDictSlot)
+                  old_i = 0
+                  while old_i < cap
+                    oe = slots_ptr[old_i]
+                    if oe.code_plus_1 != 0_u32
+                      ns = (oe.hash & new_mask.to_u64).to_i32
+                      while new_slots_ptr[ns].code_plus_1 != 0_u32
+                        ns = (ns + 1) & new_mask
+                      end
+                      new_slots_ptr[ns] = oe
+                    end
+                    old_i += 1
+                  end
+                  slots_buf.not_nil!.release
+                  slots_buf = new_slots_buf
+                  slots_ptr = new_slots_ptr
+                  cap = new_cap
+                  mask = new_mask
+                  grow_at = (cap * 7) // 10
+
+                  slot = (h & mask.to_u64).to_i32
+                  while slots_ptr[slot].code_plus_1 != 0_u32
+                    slot = (slot + 1) & mask
+                  end
+                end
+
+                if unique_count >= uviews_cap
+                  new_ucap = Math.min(max_unique, uviews_cap << 1)
+                  new_uviews_buf = Columnar::AlignedBuffer.allocate(new_ucap.to_i64 * sizeof(Columnar::StringView), pool: pool, zero: false)
+                  Columnar::AlignedLibC.memcpy(
+                    new_uviews_buf.data_ptr.as(Void*),
+                    uviews_ptr.as(Void*),
+                    (unique_count.to_i64 * sizeof(Columnar::StringView)).to_u64,
+                  )
+                  uviews_buf.not_nil!.release
+                  uviews_buf = new_uviews_buf
+                  uviews_ptr = new_uviews_buf.as_ptr(Columnar::StringView)
+                  uviews_cap = new_ucap
+                end
+
+                code = unique_count
+                slots_ptr[slot] = HotDictSlot.new(h, (code + 1).to_u32, slen)
+                uviews_ptr[code] = v_ptr.value
+                unique_count += 1
+                keys_ptr[i] = code
+                break
+              elsif entry.hash == h && entry.slen == slen
+                code = (cp1 - 1_u32).to_i32
+                ev_ptr = uviews_ptr + code
+                matched = if slen == 0
+                            true
+                          elsif slen <= Columnar::StringView::INLINE_MAX_LEN
+                            eptr = ev_ptr.as(Pointer(UInt8)) + 4
+                            bytes_equal_fast?(sptr, eptr, slen)
+                          else
+                            ev_ptr.value.prefix == v_ptr.value.prefix &&
+                              begin
+                                eptr = data_bufs_ptr[ev_ptr.value.buffer_index].data_ptr + ev_ptr.value.buffer_offset
+                                bytes_equal_fast?(sptr, eptr, slen)
+                              end
+                          end
+                if matched
+                  keys_ptr[i] = code
+                  break
+                end
+              end
+              slot = (slot + 1) & mask
+            end
+
+            break if aborted
+            i += 1
+          end
+
+          slots_buf.try(&.release)
+          slots_buf = nil
+
+          return nil if aborted || unique_count == 0
+
+          # Build compact unique dictionary Utf8ViewArray.
+          vb = Columnar::Utf8ViewArrayBuilder.new(unique_count, pool: pool)
+          begin
+            c = 0
+            while c < unique_count
+              uv_ptr = uviews_ptr + c
+              ulen = uv_ptr.value.length
+              uptr = if ulen <= Columnar::StringView::INLINE_MAX_LEN
+                       uv_ptr.as(Pointer(UInt8)) + 4
+                     else
+                       data_bufs_ptr[uv_ptr.value.buffer_index].data_ptr + uv_ptr.value.buffer_offset
+                     end
+              vb.append_bytes(Bytes.new(uptr, ulen))
+              c += 1
+            end
+            vals_col = vb.finish
+          rescue ex
+            vb.release if vals_col.nil?
+            raise ex
+          end
+
+          uviews_buf.try(&.release)
+          uviews_buf = nil
+
+          owned_keys = keys_buf.not_nil!
+          keys_buf = nil
+          keys_arr = Columnar::Int32Array.new(owned_keys, len, nil)
+          owned_vals = vals_col.not_nil!
+          vals_col = nil
+          valid_bm = has_nulls ? col.validity.try(&.retain) : nil
+
+          Columnar::DictionaryArray.new(keys_arr, owned_vals, valid_bm)
+        ensure
+          slots_buf.try(&.release)
+          uviews_buf.try(&.release)
+          keys_buf.try(&.release)
+          vals_col.try(&.release)
+        end
+      end
+    end
+
+    # Pre-compiled zone-map + SBBF Bloom predicate evaluator for hot `ChainNode`s.
+    #
+    # Compiled ONCE per scan from `filters : Array(LogicalExpr)` with column names
+    # pre-resolved to integer column indices and SBBF XXH64 hashes pre-computed,
+    # enabling O(1) zero-allocation pruning across hot `ChainNode`s with guaranteed
+    # soundness (never false-negative prunes on nulls, `SelectionVector`s, or `OR`).
+    class HotNodeFilter
+      enum Op : UInt8
+        Eq
+        Lt
+        Lte
+        Gt
+        Gte
+        In
+      end
+
+      private struct IntPred
+        getter col_idx : Int32
+        getter op : Op
+        getter val : Int64
+        getter in_vals : Array(Int64)?
+
+        def initialize(@col_idx : Int32, @op : Op, @val : Int64 = 0_i64, @in_vals : Array(Int64)? = nil)
+        end
+      end
+
+      private struct FloatPred
+        getter col_idx : Int32
+        getter op : Op
+        getter val : Float64
+        getter in_vals : Array(Float64)?
+
+        def initialize(@col_idx : Int32, @op : Op, @val : Float64 = 0.0, @in_vals : Array(Float64)? = nil)
+        end
+      end
+
+      private struct StrPred
+        getter col_idx : Int32
+        getter op : Op
+        getter val : String
+        getter in_vals : Array(String)?
+
+        def initialize(@col_idx : Int32, @op : Op, @val : String = "", @in_vals : Array(String)? = nil)
+        end
+      end
+
+      private struct NullPred
+        getter col_idx : Int32
+        getter? is_null : Bool
+
+        def initialize(@col_idx : Int32, @is_null : Bool)
+        end
+      end
+
+      private struct BloomPred
+        getter col_idx : Int32
+        getter hash : UInt64
+        getter in_hashes : Array(UInt64)?
+        getter? impossible : Bool
+
+        def initialize(
+          @col_idx : Int32,
+          @hash : UInt64 = 0_u64,
+          @in_hashes : Array(UInt64)? = nil,
+          @impossible : Bool = false,
+        )
+        end
+      end
+
+      @int_preds : Array(IntPred)
+      @float_preds : Array(FloatPred)
+      @str_preds : Array(StrPred)
+      @null_preds : Array(NullPred)
+      @bloom_preds : Array(BloomPred)
+
+      def initialize(
+        @int_preds : Array(IntPred),
+        @float_preds : Array(FloatPred),
+        @str_preds : Array(StrPred),
+        @null_preds : Array(NullPred),
+        @bloom_preds : Array(BloomPred),
+      )
+      end
+
+      def empty? : Bool
+        @int_preds.empty? && @float_preds.empty? && @str_preds.empty? &&
+          @null_preds.empty? && @bloom_preds.empty?
+      end
+
+      def self.compile(
+        filters : Array(LogicalExpr),
+        schema : Columnar::Schema,
+        bloom_col_indices : Array(Int32),
+      ) : HotNodeFilter
+        int_preds = [] of IntPred
+        float_preds = [] of FloatPred
+        str_preds = [] of StrPred
+        null_preds = [] of NullPred
+        bloom_preds = [] of BloomPred
+
+        filters.each do |filter|
+          each_conjunct(filter) do |conj|
+            case conj
+            when IsNullExpr
+              if col = conj.expr.as?(ColumnExpr)
+                if ci = schema.index_of?(col.name)
+                  null_preds << NullPred.new(ci, !conj.negated?)
+                end
+              end
+            when InListExpr
+              next if conj.negated?
+              col = conj.expr.as?(ColumnExpr)
+              next unless col
+              ci = schema.index_of?(col.name)
+              next unless ci
+              next if conj.list.empty?
+
+              all_int = true
+              all_float = true
+              all_str = true
+              i_vals = [] of Int64
+              f_vals = [] of Float64
+              s_vals = [] of String
+              scalars = [] of ScalarValue
+              valid = true
+
+              conj.list.each do |item|
+                lit_expr = item.as?(LiteralExpr)
+                unless lit_expr
+                  valid = false
+                  break
+                end
+                sv = lit_expr.value
+                if sv.null?
+                  valid = false
+                  break
+                end
+                scalars << sv
+                if iv = extract_i64(sv)
+                  i_vals << iv
+                  f_vals << iv.to_f64
+                  all_str = false
+                elsif fv = extract_f64(sv)
+                  all_int = false
+                  all_str = false
+                  f_vals << fv unless fv.nan?
+                elsif str = sv.value.as?(String)
+                  all_int = false
+                  all_float = false
+                  s_vals << str
+                else
+                  all_int = false
+                  all_float = false
+                  all_str = false
+                end
+              end
+
+              next unless valid
+              if all_int && !i_vals.empty?
+                int_preds << IntPred.new(ci, Op::In, in_vals: i_vals)
+              elsif all_float && !f_vals.empty?
+                float_preds << FloatPred.new(ci, Op::In, in_vals: f_vals)
+              elsif all_str && !s_vals.empty?
+                str_preds << StrPred.new(ci, Op::In, in_vals: s_vals)
+              end
+
+              if bloom_col_indices.includes?(ci)
+                dt = schema[ci].data_type
+                hashes = [] of UInt64
+                all_supported = true
+                scalars.each do |sv|
+                  h, impossible, supported = hash_literal_for_dtype(sv, dt)
+                  unless supported
+                    all_supported = false
+                    break
+                  end
+                  hashes << h if !impossible && h
+                end
+                if all_supported
+                  if hashes.empty?
+                    bloom_preds << BloomPred.new(ci, impossible: true)
+                  else
+                    bloom_preds << BloomPred.new(ci, in_hashes: hashes)
+                  end
+                end
+              end
+            when BinaryExpr
+              next unless conj.op.comparison?
+              next if conj.op.neq?
+
+              col_name : String? = nil
+              op = conj.op
+              lit : ScalarValue? = nil
+
+              if conj.left.is_a?(ColumnExpr) && conj.right.is_a?(LiteralExpr)
+                col_name = conj.left.as(ColumnExpr).name
+                lit = conj.right.as(LiteralExpr).value
+              elsif conj.left.is_a?(LiteralExpr) && conj.right.is_a?(ColumnExpr)
+                col_name = conj.right.as(ColumnExpr).name
+                lit = conj.left.as(LiteralExpr).value
+                op = case op
+                     when .lt?  then BinaryOp::Gt
+                     when .lte? then BinaryOp::Gte
+                     when .gt?  then BinaryOp::Lt
+                     when .gte? then BinaryOp::Lte
+                     else            op
+                     end
+              end
+
+              next unless col_name && lit && !lit.null?
+              ci = schema.index_of?(col_name)
+              next unless ci
+
+              zm_op = case op
+                      when .eq?  then Op::Eq
+                      when .lt?  then Op::Lt
+                      when .lte? then Op::Lte
+                      when .gt?  then Op::Gt
+                      when .gte? then Op::Gte
+                      else            next
+                      end
+
+              if iv = extract_i64(lit)
+                int_preds << IntPred.new(ci, zm_op, iv)
+              elsif fv = extract_f64(lit)
+                next if fv.nan?
+                float_preds << FloatPred.new(ci, zm_op, fv)
+              elsif sv_str = lit.value.as?(String)
+                str_preds << StrPred.new(ci, zm_op, sv_str)
+              end
+
+              if op.eq? && bloom_col_indices.includes?(ci)
+                h, impossible, supported = hash_literal_for_dtype(lit, schema[ci].data_type)
+                if supported
+                  if impossible
+                    bloom_preds << BloomPred.new(ci, impossible: true)
+                  elsif h
+                    bloom_preds << BloomPred.new(ci, hash: h)
+                  end
+                end
+              end
+            end
+          end
+        end
+
+        new(int_preds, float_preds, str_preds, null_preds, bloom_preds)
+      end
+
+      def might_match?(node : ChainNode) : Bool
+        rc = node.batch.row_count.to_i64
+        return false if rc <= 0_i64
+
+        # 1. Numeric/Timestamp zone-map checks (cheap to compute, prunes time windows immediately)
+        @int_preds.each do |p|
+          cs = node.column_stat(p.col_idx)
+          next unless cs
+          return false if cs.null_count >= rc
+
+          if cs.min_i64 || cs.max_i64
+            mn = cs.min_i64
+            mx = cs.max_i64
+            case p.op
+            when .eq?
+              return false if (mn && p.val < mn) || (mx && p.val > mx)
+            when .lt?
+              return false if mn && mn >= p.val
+            when .lte?
+              return false if mn && mn > p.val
+            when .gt?
+              return false if mx && mx <= p.val
+            when .gte?
+              return false if mx && mx < p.val
+            when .in?
+              if vals = p.in_vals
+                any = false
+                vals.each do |v|
+                  if (mn.nil? || v >= mn) && (mx.nil? || v <= mx)
+                    any = true
+                    break
+                  end
+                end
+                return false unless any
+              end
+            end
+          elsif cs.min_f64 || cs.max_f64
+            # Integer literal compared against Float64/Float32 column stats
+            # Guard against Int64 precision loss beyond 2^53.
+            mn = cs.min_f64
+            mx = cs.max_f64
+            case p.op
+            when .in?
+              if vals = p.in_vals
+                all_exact = vals.all? { |v| v.abs <= 9_007_199_254_740_992_i64 }
+                if all_exact
+                  any = false
+                  vals.each do |v|
+                    vf = v.to_f64
+                    if (mn.nil? || vf >= mn) && (mx.nil? || vf <= mx)
+                      any = true
+                      break
+                    end
+                  end
+                  return false unless any
+                end
+              end
+            else
+              if p.val.abs <= 9_007_199_254_740_992_i64
+                fv = p.val.to_f64
+                case p.op
+                when .eq?
+                  return false if (mn && fv < mn) || (mx && fv > mx)
+                when .lt?
+                  return false if mn && mn >= fv
+                when .lte?
+                  return false if mn && mn > fv
+                when .gt?
+                  return false if mx && mx <= fv
+                when .gte?
+                  return false if mx && mx < fv
+                end
+              end
+            end
+          end
+        end
+
+        @float_preds.each do |p|
+          cs = node.column_stat(p.col_idx)
+          next unless cs
+          return false if cs.null_count >= rc
+
+          mn = cs.min_f64
+          mx = cs.max_f64
+          next unless mn || mx
+          case p.op
+          when .eq?
+            return false if (mn && p.val < mn) || (mx && p.val > mx)
+          when .lt?
+            return false if mn && mn >= p.val
+          when .lte?
+            return false if mn && mn > p.val
+          when .gt?
+            return false if mx && mx <= p.val
+          when .gte?
+            return false if mx && mx < p.val
+          when .in?
+            if vals = p.in_vals
+              any = false
+              vals.each do |v|
+                if (mn.nil? || v >= mn) && (mx.nil? || v <= mx)
+                  any = true
+                  break
+                end
+              end
+              return false unless any
+            end
+          end
+        end
+
+        # 2. SBBF Bloom checks (`=` and `IN (...)` on configured bloom columns).
+        #    Evaluated BEFORE string min/max so random point lookups (`trace_id = ...`)
+        #    prune 99% of non-matching chunks without computing string zone maps.
+        @bloom_preds.each do |bp|
+          return false if bp.impossible?
+          sbbf = node.ensure_sbbf(bp.col_idx)
+          next unless sbbf
+
+          if hashes = bp.in_hashes
+            any = false
+            hashes.each do |h|
+              if sbbf.might_contain_hash?(h)
+                any = true
+                break
+              end
+            end
+            return false unless any
+          else
+            return false unless sbbf.might_contain_hash?(bp.hash)
+          end
+        end
+
+        # 3. String (Utf8View) zone-map checks
+        @str_preds.each do |p|
+          cs = node.column_stat(p.col_idx)
+          next unless cs
+          return false if cs.null_count >= rc
+
+          mn = cs.min_str
+          mx = cs.max_str
+          next unless mn || mx
+          case p.op
+          when .eq?
+            return false if (mn && p.val < mn) || (mx && p.val > mx)
+          when .lt?
+            return false if mn && mn >= p.val
+          when .lte?
+            return false if mn && mn > p.val
+          when .gt?
+            return false if mx && mx <= p.val
+          when .gte?
+            return false if mx && mx < p.val
+          when .in?
+            if vals = p.in_vals
+              any = false
+              vals.each do |v|
+                if (mn.nil? || v >= mn) && (mx.nil? || v <= mx)
+                  any = true
+                  break
+                end
+              end
+              return false unless any
+            end
+          end
+        end
+
+        # 4. IS NULL / IS NOT NULL checks
+        @null_preds.each do |p|
+          cs = node.column_stat(p.col_idx)
+          next unless cs
+          if p.is_null?
+            return false if cs.null_count == 0_i64
+          else
+            return false if cs.null_count >= rc
+          end
+        end
+
+        true
+      end
+
+      private def self.each_conjunct(expr : LogicalExpr, &) : Nil
+        unless expr.is_a?(BinaryExpr) && expr.op.and?
+          yield expr
+          return
+        end
+        stack = [expr.right, expr.left]
+        while cur = stack.pop?
+          if cur.is_a?(BinaryExpr) && cur.op.and?
+            stack << cur.right
+            stack << cur.left
+          else
+            yield cur
+          end
+        end
+      end
+
+      private def self.extract_i64(lit : ScalarValue) : Int64?
+        case raw = lit.value
+        when Int64  then raw
+        when Int32  then raw.to_i64
+        when Int16  then raw.to_i64
+        when Int8   then raw.to_i64
+        when UInt64 then raw <= Int64::MAX.to_u64 ? raw.to_i64 : nil
+        when UInt32 then raw.to_i64
+        when UInt16 then raw.to_i64
+        when UInt8  then raw.to_i64
+        else             nil
+        end
+      end
+
+      private def self.extract_f64(lit : ScalarValue) : Float64?
+        case raw = lit.value
+        when Float64 then raw
+        when Float32 then raw.to_f64
+        else              nil
+        end
+      end
+
+      # Returns `{hash, impossible, supported}` matching `SplitBlockBloomFilter#insert_column`.
+      private def self.hash_literal_for_dtype(
+        lit : ScalarValue,
+        dt : Columnar::DataType,
+      ) : {UInt64?, Bool, Bool}
+        eff = dt
+        while eff.dictionary?
+          eff = eff.dict_value_type
+        end
+
+        raw = lit.value
+        case eff.kind
+        when .utf8_view?
+          if s = raw.as?(String)
+            {Querious::Bloom::Hasher.hash_string(s), false, true}
+          else
+            {nil, false, false}
+          end
+        when .binary_view?
+          if b = raw.as?(Bytes)
+            {Querious::Bloom::Hasher.hash_slice(b), false, true}
+          elsif s = raw.as?(String)
+            {Querious::Bloom::Hasher.hash_string(s), false, true}
+          else
+            {nil, false, false}
+          end
+        when .int64?, .timestamp?, .duration?
+          case raw
+          when Int64, Int32, Int16, Int8
+            {Querious::Bloom::Hasher.hash_i64(raw.to_i64), false, true}
+          when UInt64
+            raw <= Int64::MAX.to_u64 ? {Querious::Bloom::Hasher.hash_i64(raw.to_i64), false, true} : {nil, true, true}
+          when UInt32, UInt16, UInt8
+            {Querious::Bloom::Hasher.hash_i64(raw.to_i64), false, true}
+          else
+            {nil, false, false}
+          end
+        when .int32?, .int16?, .int8?, .date32?
+          case raw
+          when Int32, Int16, Int8
+            {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true}
+          when Int64
+            (raw >= Int32::MIN && raw <= Int32::MAX) ? {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true} : {nil, true, true}
+          when UInt64
+            raw <= Int32::MAX.to_u64 ? {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true} : {nil, true, true}
+          when UInt32
+            raw <= Int32::MAX.to_u32 ? {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true} : {nil, true, true}
+          when UInt16, UInt8
+            {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true}
+          else
+            {nil, false, false}
+          end
+        when .uint64?
+          case raw
+          when UInt64, UInt32, UInt16, UInt8
+            {Querious::Bloom::Hasher.hash_u64(raw.to_u64), false, true}
+          when Int64, Int32, Int16, Int8
+            raw >= 0 ? {Querious::Bloom::Hasher.hash_u64(raw.to_u64), false, true} : {nil, true, true}
+          else
+            {nil, false, false}
+          end
+        when .uint32?, .uint16?, .uint8?
+          case raw
+          when UInt32, UInt16, UInt8
+            {Querious::Bloom::Hasher.hash_u32(raw.to_u32), false, true}
+          when UInt64
+            raw <= UInt32::MAX.to_u64 ? {Querious::Bloom::Hasher.hash_u32(raw.to_u32), false, true} : {nil, true, true}
+          when Int64, Int32, Int16, Int8
+            (raw >= 0 && raw.to_i64 <= UInt32::MAX.to_i64) ? {Querious::Bloom::Hasher.hash_u32(raw.to_u32), false, true} : {nil, true, true}
+          else
+            {nil, false, false}
+          end
+        when .float64?
+          case raw
+          when Float64, Float32, Int64, Int32, Int16, Int8, UInt64, UInt32, UInt16, UInt8
+            f = raw.to_f64
+            # Skip NaN and +/-0.0 (IEEE -0.0 == +0.0 have distinct bit patterns).
+            (f.nan? || f == 0.0) ? {nil, false, false} : {Querious::Bloom::Hasher.hash_f64(f), false, true}
+          else
+            {nil, false, false}
+          end
+        when .float32?
+          case raw
+          when Float64, Float32, Int64, Int32, Int16, Int8, UInt64, UInt32, UInt16, UInt8
+            f = raw.to_f32
+            (f.nan? || f == 0.0_f32) ? {nil, false, false} : {Querious::Bloom::Hasher.hash_f32(f), false, true}
+          else
+            {nil, false, false}
+          end
+        when .boolean?
+          if b = raw.as?(Bool)
+            {Querious::Bloom::Hasher.hash_value(b), false, true}
+          else
+            {nil, false, false}
+          end
+        else
+          {nil, false, false}
+        end
       end
     end
 
@@ -31,9 +1099,9 @@ module Querious
     #
     # Supports write-then-evict flushes via a two-phase transition:
     # 1. `#mark_flushed(nodes)` atomically flips `node.flushed = true` once cold
-    #    Parquet bytes are durable, immediately hiding those batches from hot scans.
+    #    Parquet/Vortex bytes are durable, immediately hiding those batches from hot scans.
     # 2. `#evict_flushed` removes flushed nodes and deterministically `#release`s
-    #    their off-GC `RecordBatch` handles.
+    #    their off-GC `RecordBatch` and shadow `DictionaryArray` handles.
     #
     # In-flight scans retain their own handles via `#snapshot_unflushed_batches`
     # so concurrent eviction can never free memory out from under active readers.
@@ -41,20 +1109,42 @@ module Querious
       include TableProvider
 
       getter schema : Columnar::Schema
+      getter bloom_col_indices : Array(Int32)
 
       @mutex = Mutex.new
       @nodes = [] of ChainNode
       @max_ingested_seq = Atomic(UInt64).new(0_u64)
       @durable_watermark = Atomic(UInt64).new(0_u64)
+      @hot_nodes_pruned_total = Atomic(Int64).new(0_i64)
 
-      def initialize(@schema : Columnar::Schema)
+      def initialize(
+        @schema : Columnar::Schema,
+        bloom_columns : Array(String) = [] of String,
+      )
+        indices = [] of Int32
+        bloom_columns.each do |col_name|
+          if ci = @schema.index_of?(col_name)
+            indices << ci unless indices.includes?(ci)
+          end
+        end
+        @bloom_col_indices = indices
       end
 
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      def hot_nodes_pruned_total : Int64
+        @hot_nodes_pruned_total.get
+      end
+
+      def reset_hot_nodes_pruned_total : Nil
+        @hot_nodes_pruned_total.set(0_i64)
+      end
+
       # Appends a retained owned copy of `batch` to the hot chain.
+      # Performs zero stats/SBBF/dictionary work on the ingest path so tiny appends
+      # stay latency-free.
       def append(
         batch : Columnar::RecordBatch,
         wal_seq : UInt64 = 0_u64,
@@ -95,28 +1185,97 @@ module Querious
         end
       end
 
-      # Atomically snapshots and retains all unflushed `RecordBatch` handles so
-      # concurrent eviction cannot free buffers in use by an active scan.
+      # Atomically snapshots and retains references (`ChainNode#retain_node`) to
+      # all unflushed hot `ChainNode`s. Caller MUST release every returned node
+      # (or pass the array to `#materialize_nodes_for_scan`, which releases them
+      # deterministically in `ensure`).
+      def retain_unflushed_nodes : Array(ChainNode)
+        @mutex.synchronize do
+          list = Array(ChainNode).new(@nodes.size)
+          @nodes.each do |node|
+            next if node.flushed?
+            list << node.retain_node
+          end
+          list
+        end
+      end
+
+      # Atomically snapshots unflushed hot `ChainNode`s, applies zone-map + SBBF
+      # pruning when `filters` is non-empty, and retains ONLY the projected
+      # columns (substituting cached low-cardinality `DictionaryArray`s when
+      # `preserve_dictionary: true`).
       #
-      # When `projection` (and optional precomputed `projected_schema`) is given,
-      # retains ONLY the projected columns directly — avoiding retaining and then
-      # immediately releasing dozens of unreferenced columns across hundreds of
-      # hot batches.
+      # Pruning and lazy metadata construction run OUTSIDE `@mutex` while holding
+      # per-node references (`ChainNode#retain_node`), so concurrent appends and
+      # multi-threaded readers never block on `@mutex` and concurrent eviction can
+      # never free buffers in use.
       def snapshot_unflushed_batches(
         projection : Array(Int32)? = nil,
         projected_schema : Columnar::Schema? = nil,
+        filters : Array(LogicalExpr)? = nil,
+        preserve_dictionary : Bool = false,
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
       ) : Array(Columnar::RecordBatch)
-        @mutex.synchronize do
-          out = Array(Columnar::RecordBatch).new(@nodes.size)
+        materialize_nodes_for_scan(
+          retain_unflushed_nodes,
+          projection: projection,
+          projected_schema: projected_schema,
+          filters: filters,
+          preserve_dictionary: preserve_dictionary,
+          pool: pool,
+        )
+      end
+
+      # Filters, projects, and optionally substitutes cached `DictionaryArray`s
+      # over a pre-retained snapshot of `ChainNode`s, deterministically releasing
+      # every node reference in `ensure`.
+      def materialize_nodes_for_scan(
+        retained_nodes : Array(ChainNode),
+        projection : Array(Int32)? = nil,
+        projected_schema : Columnar::Schema? = nil,
+        filters : Array(LogicalExpr)? = nil,
+        preserve_dictionary : Bool = false,
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+      ) : Array(Columnar::RecordBatch)
+        return [] of Columnar::RecordBatch if retained_nodes.empty?
+
+        out = Array(Columnar::RecordBatch).new(retained_nodes.size)
+        pruned_count = 0_i64
+
+        begin
+          hot_filter = if flts = filters
+                         unless flts.empty?
+                           compiled = HotNodeFilter.compile(flts, @schema, @bloom_col_indices)
+                           compiled.empty? ? nil : compiled
+                         end
+                       end
           if proj = projection
             proj_schema = projected_schema || @schema.project(proj)
-            @nodes.each do |node|
-              next if node.flushed?
+            retained_nodes.each do |node|
+              if hot_filter && !hot_filter.might_match?(node)
+                pruned_count += 1_i64
+                next
+              end
+
               b = node.batch
               cols = Array(Columnar::ColumnArray).new(proj.size)
-              proj.each { |ci| cols << b[ci].retain }
+              any_dict = false
+              if preserve_dictionary && node.dict_eligible?
+                proj.each do |ci|
+                  if b[ci].is_a?(Columnar::Utf8ViewArray) && (dict = node.retain_dict_if_eligible(ci, pool))
+                    cols << dict
+                    any_dict = true
+                  else
+                    cols << b[ci].retain
+                  end
+                end
+              else
+                proj.each { |ci| cols << b[ci].retain }
+              end
+
+              batch_schema = any_dict ? ExecutionPlan.schema_for_columns(proj_schema, cols) : proj_schema
               out << Columnar::RecordBatch.new(
-                proj_schema,
+                batch_schema,
                 cols,
                 b.physical_row_count,
                 b.selection.try(&.retain),
@@ -124,12 +1283,56 @@ module Querious
               )
             end
           else
-            @nodes.each do |node|
-              next if node.flushed?
-              out << node.batch.retain
+            retained_nodes.each do |node|
+              if hot_filter && !hot_filter.might_match?(node)
+                pruned_count += 1_i64
+                next
+              end
+
+              b = node.batch
+              if preserve_dictionary && node.dict_eligible?
+                ncols = b.column_count
+                cols = Array(Columnar::ColumnArray).new(ncols)
+                any_dict = false
+                ncols.times do |ci|
+                  if b[ci].is_a?(Columnar::Utf8ViewArray) && (dict = node.retain_dict_if_eligible(ci, pool))
+                    cols << dict
+                    any_dict = true
+                  else
+                    cols << b[ci].retain
+                  end
+                end
+                if any_dict
+                  batch_schema = ExecutionPlan.schema_for_columns(@schema, cols)
+                  out << Columnar::RecordBatch.new(
+                    batch_schema,
+                    cols,
+                    b.physical_row_count,
+                    b.selection.try(&.retain),
+                    b.ops.try(&.retain),
+                  )
+                else
+                  out << Columnar::RecordBatch.new(
+                    @schema,
+                    cols,
+                    b.physical_row_count,
+                    b.selection.try(&.retain),
+                    b.ops.try(&.retain),
+                  )
+                end
+              else
+                out << b.retain
+              end
             end
           end
+
+          @hot_nodes_pruned_total.add(pruned_count) if pruned_count > 0_i64
           out
+        rescue ex
+          out.each(&.release)
+          raise ex
+        ensure
+          retained_nodes.each(&.release)
         end
       end
 
@@ -151,7 +1354,8 @@ module Querious
       end
 
       # Removes all flushed nodes from the chain and deterministically releases
-      # their off-GC `RecordBatch` buffers. Returns the number of evicted nodes.
+      # their off-GC `RecordBatch` and shadow `DictionaryArray` buffers. Returns
+      # the number of evicted nodes.
       def evict_flushed : Int32
         evicted = [] of ChainNode
         @mutex.synchronize do
@@ -166,7 +1370,7 @@ module Querious
           @nodes = kept
         end
 
-        evicted.each { |node| node.batch.release }
+        evicted.each(&.release)
         evicted.size
       end
 
@@ -210,8 +1414,9 @@ module Querious
       # Finds the first contiguous run of unflushed small batches (`row_count <= max_small_rows`)
       # with matching `explicit_tenant?` flag (containing at least `min_small_batches` nodes, up
       # to `target_rows` total rows), concatenates them into a single dense `RecordBatch` OUTSIDE
-      # `@mutex`, and atomically swaps that exact run by node identity if none of the nodes were
-      # concurrently flushed or evicted.
+      # `@mutex`, pre-warms per-node zone maps, SBBF Bloom filters, and low-cardinality dictionary
+      # shadow columns, and atomically swaps that exact run by node identity if none of the nodes
+      # were concurrently flushed or evicted.
       #
       # Because compacted nodes exceed `max_small_rows`, they are never re-merged (strictly O(N)
       # total copy work, avoiding O(N^2) append compaction amplification).
@@ -221,6 +1426,7 @@ module Querious
         target_rows : Int32 = 32_768,
         max_small_rows : Int32 = 4_096,
         min_small_batches : Int32 = 16,
+        prebuild_metadata : Bool = false,
       ) : Int32
         return 0 if target_rows <= 0 || min_small_batches < 2
 
@@ -280,7 +1486,24 @@ module Querious
 
         return 0 unless merged
 
-        swapped_old = [] of Columnar::RecordBatch
+        # Build the new ChainNode and pre-warm zone maps, SBBF Bloom filters, and
+        # low-cardinality dictionary shadow columns OUTSIDE `@mutex`.
+        new_node : ChainNode? = ChainNode.new(
+          merged,
+          max_seq,
+          min_ts == Int64::MAX ? Time.utc.to_unix_ns.to_i64 : min_ts,
+          explicit_tenant: run_explicit,
+        )
+        if prebuild_metadata
+          begin
+            new_node.not_nil!.prebuild_compacted_metadata(@bloom_col_indices, pool)
+          rescue ex
+            new_node.try(&.release)
+            raise ex
+          end
+        end
+
+        swapped_old = [] of ChainNode
         replaced = 0
 
         @mutex.synchronize do
@@ -308,21 +1531,15 @@ module Querious
             end
           end
 
-          if valid && (si = start_idx) && (mb = merged)
-            new_node = ChainNode.new(
-              mb,
-              max_seq,
-              min_ts == Int64::MAX ? Time.utc.to_unix_ns.to_i64 : min_ts,
-              explicit_tenant: run_explicit,
-            )
-            @nodes[si, run.size] = new_node
-            run.each { |old_n| swapped_old << old_n.batch }
+          if valid && (si = start_idx) && (nn = new_node)
+            @nodes[si, run.size] = nn
+            run.each { |old_n| swapped_old << old_n }
             replaced = run.size
-            merged = nil
+            new_node = nil
           end
         end
 
-        merged.try(&.release)
+        new_node.try(&.release)
         swapped_old.each(&.release)
         replaced
       end
@@ -361,7 +1578,7 @@ module Querious
         end
         to_release.each do |node|
           cleared_rows += node.batch.row_count.to_i64 unless node.flushed?
-          node.batch.release
+          node.release
         end
         cleared_rows
       end
@@ -374,21 +1591,22 @@ module Querious
         BatchChainScanExec.new(self, projection, filters, fetch)
       end
 
-      # Deterministically releases every `RecordBatch` held by the chain.
+      # Deterministically releases every `RecordBatch` and shadow `DictionaryArray`
+      # held by the chain.
       def release_all : Nil
         to_release = @mutex.synchronize do
           nodes = @nodes
           @nodes = [] of ChainNode
           nodes
         end
-        to_release.each { |node| node.batch.release }
+        to_release.each(&.release)
       end
 
       # Replaces unflushed hot batches by yielding each batch to `&transform`.
       # If `&transform` returns a new `RecordBatch`, the old node is replaced and
       # released; if it returns `nil`, the node is removed. Returns total rows removed.
       def replace_unflushed(&transform : Columnar::RecordBatch -> Columnar::RecordBatch?) : Int64
-        old_batches = [] of Columnar::RecordBatch
+        old_nodes = [] of ChainNode
         removed_rows = 0_i64
 
         @mutex.synchronize do
@@ -403,12 +1621,12 @@ module Querious
             replacement = yield node.batch
             if replacement.nil?
               removed_rows += orig_rows
-              old_batches << node.batch
+              old_nodes << node
             elsif replacement.same?(node.batch)
               new_nodes << node
             else
               removed_rows += Math.max(0_i64, orig_rows - replacement.row_count.to_i64)
-              old_batches << node.batch
+              old_nodes << node
               if replacement.row_count > 0
                 new_nodes << ChainNode.new(replacement, node.wal_seq, node.ingested_at_ns, explicit_tenant: node.explicit_tenant?)
               else
@@ -419,7 +1637,7 @@ module Querious
           @nodes = new_nodes
         end
 
-        old_batches.each(&.release)
+        old_nodes.each(&.release)
         removed_rows
       end
     end
@@ -435,12 +1653,14 @@ module Querious
       getter projection : Array(Int32)?
       getter filters : Array(LogicalExpr)
       getter fetch : Int64?
+      getter? preserve_dictionary : Bool
 
       def initialize(
         @chain : BatchChain,
         @projection : Array(Int32)? = nil,
         @filters : Array(LogicalExpr) = [] of LogicalExpr,
         @fetch : Int64? = nil,
+        @preserve_dictionary : Bool = false,
       )
         @full_schema = @chain.schema
         @schema = if proj = @projection
@@ -458,12 +1678,23 @@ module Querious
         [] of ExecutionPlan
       end
 
+      def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
+        return self if @preserve_dictionary == enabled
+        BatchChainScanExec.new(@chain, @projection, @filters, @fetch, preserve_dictionary: enabled)
+      end
+
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         unless partition == 0
           raise ArgumentError.new("BatchChainScanExec only has 1 partition, got #{partition}")
         end
-        retained = @chain.snapshot_unflushed_batches
-        BatchChainStream.new(@schema, retained, @projection, @fetch, context)
+        retained = @chain.snapshot_unflushed_batches(
+          projection: @projection,
+          projected_schema: @schema,
+          filters: @filters,
+          preserve_dictionary: @preserve_dictionary,
+          pool: context.memory_pool,
+        )
+        BatchChainStream.new(@schema, retained, nil, @fetch, context)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil

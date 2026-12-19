@@ -731,4 +731,529 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
       end
     end
   end
+
+  describe "Hot ChainNode Zone-Map + SBBF Pruning and Dictionary Shadow Columns" do
+    it "prunes hot ChainNodes via SBBF Bloom filters and zone maps with exact correctness across nulls, IN, ranges, BETWEEN, SelectionVector, and OR" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("span_num", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("note", Querious::Columnar::DataType.utf8_view, nullable: true),
+        ])
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "hot_pruned_spans",
+          cold_root: "cold",
+          time_column: "ts",
+          bloom_columns: ["trace_id", "span_num"],
+          hot_compact_target_rows: 0,
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg, auto_flush_pool: pool)
+
+        begin
+          # Append 10 distinct hot ChainNodes (250 rows each):
+          # - Batch 0..8: disjoint ts ranges, disjoint span_num ranges, unique trace_ids,
+          #   note is all-null in batch 0, mixed in batch 1, non-null in batches 2..8.
+          # - Batch 9: has a SelectionVector masking out row 0 ("trace-masked-out").
+          9.times do |bi|
+            n = 250
+            base_ts = 1_700_000_000_000_000_000_i64 + bi.to_i64 * 1_000_000_000_i64
+            ts = Array(Int64).new(n) { |i| base_ts + i.to_i64 * 1_000_i64 }
+            tids = Array(String).new(n) { |i| "trace-b#{bi}-#{i}-#{(bi * 997 + i * 31) % 10000}" }
+            snums = Array(Int64).new(n) { |i| (bi * 1000 + i).to_i64 }
+            svcs = Array(String).new(n) { |i| "svc-#{(bi + i) % 4}" }
+
+            note_builder = Querious::Columnar::Utf8ViewArrayBuilder.new(n, pool: pool)
+            n.times do |i|
+              if bi == 0
+                note_builder.append_null
+              elsif bi == 1 && i % 2 == 0
+                note_builder.append_null
+              else
+                note_builder.append("note-b#{bi}-#{i}")
+              end
+            end
+
+            batch = Querious::Columnar::RecordBatch.new(schema, [
+              Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+              Querious::Columnar::Utf8ViewArray.from_values(tids, pool: pool),
+              Querious::Columnar::Int64Array.from_values(snums, pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
+              note_builder.finish,
+            ] of Querious::Columnar::ColumnArray)
+            tbl.append(batch)
+            batch.release
+          end
+
+          # Batch 9 with SelectionVector excluding physical row 0 ("trace-masked-out")
+          n9 = 100
+          base_ts9 = 1_700_000_009_000_000_000_i64
+          ts9 = Array(Int64).new(n9) { |i| base_ts9 + i.to_i64 * 1_000_i64 }
+          tids9 = Array(String).new(n9) { |i| i == 0 ? "trace-masked-out" : "trace-b9-#{i}" }
+          snums9 = Array(Int64).new(n9) { |i| i == 0 ? 999_999_i64 : (9_000 + i).to_i64 }
+          svcs9 = Array(String).new(n9) { "svc-9" }
+          notes9 = Array(String).new(n9) { |i| "note-b9-#{i}" }
+          sel_buf = Querious::Columnar::AlignedBuffer.allocate((n9 - 1).to_i64 * sizeof(UInt32), pool: pool, zero: false)
+          sel_ptr = sel_buf.as_ptr(UInt32)
+          (1...n9).each_with_index { |phys, idx| sel_ptr[idx] = phys.to_u32 }
+          sel = Querious::Columnar::SelectionVector.new(sel_buf, n9 - 1)
+          b9 = Querious::Columnar::RecordBatch.new(
+            schema,
+            [
+              Querious::Columnar::Int64Array.from_values(ts9, pool: pool, data_type: schema[0].data_type),
+              Querious::Columnar::Utf8ViewArray.from_values(tids9, pool: pool),
+              Querious::Columnar::Int64Array.from_values(snums9, pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_values(svcs9, pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_values(notes9, pool: pool),
+            ] of Querious::Columnar::ColumnArray,
+            n9,
+            sel,
+          )
+          tbl.append(b9)
+          b9.release
+
+          ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+
+          # Helper that runs a filtered scan (with hot pruning) AND compares exact
+          # matching span_nums against an unpruned full-table FilterExec scan.
+          check_filter = ->(pred : Querious::LogicalExpr) : {Array(Int64), Int64} {
+            tbl.reset_hot_nodes_pruned_total
+            pruned_scan = tbl.scan_with_scope(Querious::Tiered::QueryScope::HotOnly, nil, [pred], nil)
+            phys_pred = Querious::PhysicalExprCompiler.compile(pred, schema)
+            pruned_exec = Querious::Physical::FilterExec.new(pruned_scan, phys_pred)
+            pruned_batches = pruned_exec.execute(0, ctx).collect_batches
+            pruned_ids = [] of Int64
+            begin
+              pruned_batches.each do |b|
+                col = b["span_num"].as(Querious::Columnar::Int64Array)
+                bsel = b.selection
+                b.row_count.times { |i| pruned_ids << col.raw_value(bsel ? bsel[i].to_i32 : i) }
+              end
+            ensure
+              pruned_batches.each(&.release)
+            end
+            nodes_pruned = tbl.hot_nodes_pruned_total
+
+            # Unpruned ground truth (empty scan filters -> all 10 hot ChainNodes scanned)
+            full_scan = tbl.scan_with_scope(Querious::Tiered::QueryScope::HotOnly, nil, [] of Querious::LogicalExpr, nil)
+            full_exec = Querious::Physical::FilterExec.new(full_scan, phys_pred)
+            full_batches = full_exec.execute(0, ctx).collect_batches
+            expected_ids = [] of Int64
+            begin
+              full_batches.each do |b|
+                col = b["span_num"].as(Querious::Columnar::Int64Array)
+                bsel = b.selection
+                b.row_count.times { |i| expected_ids << col.raw_value(bsel ? bsel[i].to_i32 : i) }
+              end
+            ensure
+              full_batches.each(&.release)
+            end
+
+            pruned_ids.sort!
+            expected_ids.sort!
+            pruned_ids.should eq(expected_ids)
+            {pruned_ids, nodes_pruned}
+          }
+
+          # 1. Point lookup via SBBF on trace_id (present in batch 7)
+          target_tid = "trace-b7-42-#{(7 * 997 + 42 * 31) % 10000}"
+          ids, pruned = check_filter.call(Querious.col("trace_id").eq(Querious.lit(target_tid)))
+          ids.should eq([7042_i64])
+          pruned.should be >= 8_i64
+
+          # 2. Point lookup for nonexistent trace_id prunes all/nearly-all batches
+          ids, pruned = check_filter.call(Querious.col("trace_id").eq(Querious.lit("trace-does-not-exist-xyz")))
+          ids.should be_empty
+          pruned.should be >= 9_i64
+
+          # 3. IN (...) on string bloom column (trace_id)
+          tid2 = "trace-b2-10-#{(2 * 997 + 10 * 31) % 10000}"
+          tid6 = "trace-b6-15-#{(6 * 997 + 15 * 31) % 10000}"
+          in_expr = Querious::InListExpr.new(
+            Querious.col("trace_id"),
+            [Querious.lit(tid2), Querious.lit(tid6)] of Querious::LogicalExpr,
+            negated: false,
+          )
+          ids, pruned = check_filter.call(in_expr)
+          ids.should eq([2010_i64, 6015_i64])
+          pruned.should be >= 7_i64
+
+          # 4. IN (...) on integer bloom column (span_num)
+          in_num = Querious::InListExpr.new(
+            Querious.col("span_num"),
+            [Querious.lit(3005_i64), Querious.lit(8099_i64)] of Querious::LogicalExpr,
+            negated: false,
+          )
+          ids, pruned = check_filter.call(in_num)
+          ids.should eq([3005_i64, 8099_i64])
+          pruned.should eq(8_i64)
+
+          # 5. Range / BETWEEN (`ts >= ... AND ts <= ...`) via zone maps
+          t_lo = 1_700_000_004_000_000_000_i64
+          t_hi = 1_700_000_005_000_010_000_i64
+          between_expr = Querious.col("ts").gte(Querious.lit(t_lo)).and(
+            Querious.col("ts").lte(Querious.lit(t_hi))
+          )
+          ids, pruned = check_filter.call(between_expr)
+          ids.size.should eq(250 + 11)
+          pruned.should eq(8_i64)
+
+          # 6. Strict `<` and `>` zone-map pruning
+          ids, pruned = check_filter.call(Querious.col("span_num").lt(Querious.lit(10_i64)))
+          ids.should eq((0_i64...10_i64).to_a)
+          pruned.should eq(9_i64)
+
+          ids, pruned = check_filter.call(Querious.col("span_num").gt(Querious.lit(9_090_i64)))
+          ids.size.should eq(9)
+          pruned.should eq(9_i64)
+
+          # 7. Null predicates: IS NULL prunes batches 2..9 (8 batches); IS NOT NULL prunes batch 0 (1 batch)
+          ids, pruned = check_filter.call(Querious::IsNullExpr.new(Querious.col("note"), negated: false))
+          ids.size.should eq(250 + 125)
+          pruned.should eq(8_i64)
+
+          ids, pruned = check_filter.call(Querious::IsNullExpr.new(Querious.col("note"), negated: true))
+          ids.size.should eq(125 + 7 * 250 + 99)
+          pruned.should eq(1_i64)
+
+          # 8. SelectionVector correctness: masked-out row is pruned, selected row matches
+          ids, pruned = check_filter.call(Querious.col("trace_id").eq(Querious.lit("trace-masked-out")))
+          ids.should be_empty
+          pruned.should be >= 9_i64
+
+          ids, pruned = check_filter.call(Querious.col("trace_id").eq(Querious.lit("trace-b9-50")))
+          ids.should eq([9050_i64])
+          pruned.should be >= 8_i64
+
+          # 9. OR predicate NEVER false-negative prunes
+          or_expr = Querious.col("trace_id").eq(Querious.lit(tid2)).or(
+            Querious.col("trace_id").eq(Querious.lit(tid6))
+          )
+          ids, pruned = check_filter.call(or_expr)
+          ids.should eq([2010_i64, 6015_i64])
+          pruned.should eq(0_i64)
+        ensure
+          tbl.release
+        end
+      end
+    end
+
+    it "caches low-cardinality DictionaryArray shadow columns on compacted and large hot ChainNodes with zero MemoryPool leaks" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: true),
+          Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "hot_dict_spans",
+          cold_root: "cold",
+          time_column: "ts",
+          bloom_columns: ["trace_id"],
+          cold_format: Querious::Tiered::ColdFormat::Vortex,
+          hot_compact_target_rows: 0,
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg, auto_flush_pool: pool)
+
+        begin
+          # 1. Cold tier: 2,000 rows in Vortex (for mixed hot+cold GROUP BY verification)
+          n_cold = 2_000
+          cold_ts = Array(Int64).new(n_cold) { |i| 1_700_000_000_000_000_000_i64 + i.to_i64 * 1_000_i64 }
+          cold_tids = Array(String).new(n_cold) { |i| "cold-trace-#{i}" }
+          cold_svc_b = Querious::Columnar::Utf8ViewArrayBuilder.new(n_cold, pool: pool)
+          n_cold.times do |i|
+            if i % 10 == 0
+              cold_svc_b.append_null
+            else
+              cold_svc_b.append("svc-#{i % 6}")
+            end
+          end
+          cold_sevs = Array(String).new(n_cold) { |i| (i % 3 == 0) ? "ERROR" : ((i % 3 == 1) ? "WARN" : "INFO") }
+          cold_lats = Array(Int64).new(n_cold) { |i| ((i % 25) + 1).to_i64 }
+          cold_batch = Querious::Columnar::RecordBatch.new(schema, [
+            Querious::Columnar::Int64Array.from_values(cold_ts, pool: pool, data_type: schema[0].data_type),
+            Querious::Columnar::Utf8ViewArray.from_values(cold_tids, pool: pool),
+            cold_svc_b.finish,
+            Querious::Columnar::Utf8ViewArray.from_values(cold_sevs, pool: pool),
+            Querious::Columnar::Int64Array.from_values(cold_lats, pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          tbl.append(cold_batch)
+          cold_batch.release
+          tbl.flush_to_cold(pool).should eq(n_cold.to_i64)
+
+          # 2. Hot tier: 16 small batches of 500 rows (8,000 rows) -> compacted via compact_small_batches
+          16.times do |bi|
+            n = 500
+            ts = Array(Int64).new(n) { |i| 1_700_000_010_000_000_000_i64 + (bi * n + i).to_i64 * 1_000_i64 }
+            tids = Array(String).new(n) { |i| "hot-comp-trace-#{bi}-#{i}" }
+            svc_b = Querious::Columnar::Utf8ViewArrayBuilder.new(n, pool: pool)
+            n.times do |i|
+              if (bi * n + i) % 17 == 0
+                svc_b.append_null
+              else
+                svc_b.append("svc-#{(bi + i) % 6}")
+              end
+            end
+            sevs = Array(String).new(n) { |i| (i % 3 == 0) ? "ERROR" : ((i % 3 == 1) ? "WARN" : "INFO") }
+            lats = Array(Int64).new(n) { |i| ((i % 15) + 2).to_i64 }
+            hb = Querious::Columnar::RecordBatch.new(schema, [
+              Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+              Querious::Columnar::Utf8ViewArray.from_values(tids, pool: pool),
+              svc_b.finish,
+              Querious::Columnar::Utf8ViewArray.from_values(sevs, pool: pool),
+              Querious::Columnar::Int64Array.from_values(lats, pool: pool),
+            ] of Querious::Columnar::ColumnArray)
+            tbl.append(hb)
+            hb.release
+          end
+
+          tbl.hot.compact_small_batches(pool, target_rows: 32_768).should eq(16)
+          tbl.hot.batch_count.should eq(1)
+
+          # 3. Also append a single large uncompacted hot batch (5,000 rows >= MIN_DICT_ROWS)
+          #    to test lazy dictionary caching on first `preserve_dictionary: true` scan!
+          n_lazy = 5_000
+          lazy_ts = Array(Int64).new(n_lazy) { |i| 1_700_000_020_000_000_000_i64 + i.to_i64 * 1_000_i64 }
+          lazy_tids = Array(String).new(n_lazy) { |i| "hot-lazy-trace-#{i}" }
+          lazy_svcs = Array(String).new(n_lazy) { |i| "svc-lazy-#{i % 4}" }
+          lazy_sevs = Array(String).new(n_lazy) { |i| (i % 2 == 0) ? "ERROR" : "INFO" }
+          lazy_lats = Array(Int64).new(n_lazy) { |i| ((i % 10) + 1).to_i64 }
+          lazy_batch = Querious::Columnar::RecordBatch.new(schema, [
+            Querious::Columnar::Int64Array.from_values(lazy_ts, pool: pool, data_type: schema[0].data_type),
+            Querious::Columnar::Utf8ViewArray.from_values(lazy_tids, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(lazy_svcs, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(lazy_sevs, pool: pool),
+            Querious::Columnar::Int64Array.from_values(lazy_lats, pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          tbl.append(lazy_batch)
+          lazy_batch.release
+
+          ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+
+          # Verify preserve_dictionary: false returns raw Utf8ViewArray for all string columns
+          raw_hot = tbl.scan_with_scope(Querious::Tiered::QueryScope::HotOnly, [1, 2, 3], [] of Querious::LogicalExpr, nil)
+            .with_preserve_dictionary(false)
+          raw_batches = raw_hot.execute(0, ctx).collect_batches
+          raw_rows = [] of {String, String?, String}
+          begin
+            raw_batches.size.should eq(2)
+            raw_batches.each do |b|
+              b["trace_id"].should be_a(Querious::Columnar::Utf8ViewArray)
+              b["service"].should be_a(Querious::Columnar::Utf8ViewArray)
+              b["severity"].should be_a(Querious::Columnar::Utf8ViewArray)
+              c_tid = b["trace_id"].as(Querious::Columnar::Utf8ViewArray)
+              c_svc = b["service"].as(Querious::Columnar::Utf8ViewArray)
+              c_sev = b["severity"].as(Querious::Columnar::Utf8ViewArray)
+              b.row_count.times do |r|
+                raw_rows << {
+                  String.new(c_tid.raw_bytes(r)),
+                  c_svc.null?(r) ? nil : String.new(c_svc.raw_bytes(r)),
+                  String.new(c_sev.raw_bytes(r)),
+                }
+              end
+            end
+          ensure
+            raw_batches.each(&.release)
+          end
+
+          # Verify preserve_dictionary: true returns DictionaryArray for low-cardinality
+          # `service` and `severity`, leaves high-cardinality `trace_id` as Utf8ViewArray,
+          # and decodes row-for-row identically (including nulls)! Run twice to exercise cache hit.
+          2.times do
+            dict_hot = tbl.scan_with_scope(Querious::Tiered::QueryScope::HotOnly, [1, 2, 3], [] of Querious::LogicalExpr, nil)
+              .with_preserve_dictionary(true)
+            dict_batches = dict_hot.execute(0, ctx).collect_batches
+            dict_rows = [] of {String, String?, String}
+            begin
+              dict_batches.size.should eq(2)
+              dict_batches.each do |b|
+                b["trace_id"].should be_a(Querious::Columnar::Utf8ViewArray)
+                b["service"].should be_a(Querious::Columnar::DictionaryArray)
+                b["severity"].should be_a(Querious::Columnar::DictionaryArray)
+                b.schema[1].data_type.dictionary?.should be_true
+                b.schema[2].data_type.dictionary?.should be_true
+                b.schema[0].data_type.kind.utf8_view?.should be_true
+
+                c_tid = b["trace_id"].as(Querious::Columnar::Utf8ViewArray)
+                c_svc = b["service"].as(Querious::Columnar::DictionaryArray)
+                c_sev = b["severity"].as(Querious::Columnar::DictionaryArray)
+                b.row_count.times do |r|
+                  dict_rows << {
+                    String.new(c_tid.raw_bytes(r)),
+                    c_svc.value_string_at?(r),
+                    c_sev.value_string_at(r),
+                  }
+                end
+              end
+            ensure
+              dict_batches.each(&.release)
+            end
+            dict_rows.should eq(raw_rows)
+          end
+
+          # Verify mixed hot (DictionaryArray) + cold Vortex (DictionaryArray) 2-key GROUP BY
+          # produces 100% identical results with preserve_dictionary true vs false!
+          read_str_opt = ->(col : Querious::Columnar::ColumnArray, row : Int32) : String? {
+            return nil if col.null?(row)
+            case col
+            when Querious::Columnar::Utf8ViewArray
+              String.new(col.raw_bytes(row))
+            when Querious::Columnar::DictionaryArray
+              col.value_string_at(row)
+            else
+              raise "Unexpected column type: #{col.class}"
+            end
+          }
+
+          run_2key = ->(preserve : Bool) : Hash({String?, String?}, {Int64, Int64}) {
+            scan = tbl.scan([2, 3, 4], [] of Querious::LogicalExpr, nil).with_preserve_dictionary(preserve)
+            agg_schema = Querious::Columnar::Schema.new([
+              Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: true),
+              Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
+              Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
+              Querious::Columnar::Field.new("sum_lat", Querious::Columnar::DataType.int64, nullable: true),
+            ])
+            group_exprs = [
+              Querious::PhysicalColumn.new("service", 0, Querious::Columnar::DataType.utf8_view, true).as(Querious::PhysicalExpr),
+              Querious::PhysicalColumn.new("severity", 1, Querious::Columnar::DataType.utf8_view, false).as(Querious::PhysicalExpr),
+            ]
+            aggr_specs = [
+              Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Count, nil, "cnt"),
+              Querious::Physical::PhysicalAggregateSpec.new(
+                Querious::AggregateFunc::Sum,
+                Querious::PhysicalColumn.new("latency_ms", 2, Querious::Columnar::DataType.int64, false),
+                "sum_lat",
+              ),
+            ]
+            agg = Querious::Physical::HashAggregateExec.new(scan, group_exprs, aggr_specs, agg_schema)
+            batches = agg.execute(0, ctx).collect_batches
+            res = {} of {String?, String?} => {Int64, Int64}
+            begin
+              batches.each do |b|
+                c0 = b[0]
+                c1 = b[1]
+                cnt_c = b[2].as(Querious::Columnar::Int64Array)
+                sum_c = b[3].as(Querious::Columnar::Int64Array)
+                b.row_count.times do |r|
+                  res[{read_str_opt.call(c0, r), read_str_opt.call(c1, r)}] = {cnt_c.raw_value(r), sum_c.raw_value(r)}
+                end
+              end
+            ensure
+              batches.each(&.release)
+            end
+            res
+          }
+
+          res_false = run_2key.call(false)
+          res_true = run_2key.call(true)
+          res_true.should eq(res_false)
+          res_true.values.sum(&.[0]).should eq((n_cold + 8_000 + n_lazy).to_i64)
+        ensure
+          tbl.release
+        end
+      end
+    end
+
+    it "handles concurrent hot filtered + dictionary-preserving scans alongside hot compaction without races or MemoryPool leaks" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "conc_hot_opt",
+          cold_root: "cold",
+          time_column: "ts",
+          bloom_columns: ["trace_id"],
+          hot_compact_target_rows: 0,
+        )
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg, auto_flush_pool: pool)
+
+        begin
+          # Append 32 batches of 500 rows (16,000 rows)
+          32.times do |bi|
+            n = 500
+            ts = Array(Int64).new(n) { |i| (bi * 1000 + i).to_i64 }
+            tids = Array(String).new(n) { |i| "conc-trace-#{bi}-#{i}" }
+            svcs = Array(String).new(n) { |i| "svc-#{(bi + i) % 8}" }
+            lats = Array(Int64).new(n) { |i| (i % 50).to_i64 }
+            b = Querious::Columnar::RecordBatch.new(schema, [
+              Querious::Columnar::Int64Array.from_values(ts, pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_values(tids, pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
+              Querious::Columnar::Int64Array.from_values(lats, pool: pool),
+            ] of Querious::Columnar::ColumnArray)
+            tbl.append(b)
+            b.release
+          end
+
+          done = Channel(Exception?).new(9)
+
+          # Compactor fiber running concurrently with 8 reader fibers
+          spawn do
+            begin
+              loop do
+                replaced = tbl.hot.compact_small_batches(pool, target_rows: 8_192, max_small_rows: 1_000, min_small_batches: 8)
+                break if replaced == 0
+                Fiber.yield
+              end
+              done.send(nil)
+            rescue ex
+              done.send(ex)
+            end
+          end
+
+          8.times do |wi|
+            spawn do
+              begin
+                ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+                5.times do |iter|
+                  if (wi + iter).even?
+                    # Filtered point lookup
+                    pred = Querious.col("trace_id").eq(Querious.lit("conc-trace-#{(wi * 3 + iter) % 32}-42"))
+                    scan = tbl.scan_with_scope(Querious::Tiered::QueryScope::HotOnly, [1, 2], [pred] of Querious::LogicalExpr, nil)
+                    phys = Querious::PhysicalExprCompiler.compile(pred, scan.schema)
+                    batches = Querious::Physical::FilterExec.new(scan, phys).execute(0, ctx).collect_batches
+                    begin
+                      batches.sum(&.row_count).should eq(1)
+                    ensure
+                      batches.each(&.release)
+                    end
+                  else
+                    # Dictionary-preserving full hot scan
+                    scan = tbl.scan_with_scope(Querious::Tiered::QueryScope::HotOnly, [2, 3], [] of Querious::LogicalExpr, nil)
+                      .with_preserve_dictionary(true)
+                    batches = scan.execute(0, ctx).collect_batches
+                    begin
+                      batches.sum(&.row_count).should eq(16_000)
+                    ensure
+                      batches.each(&.release)
+                    end
+                  end
+                end
+                done.send(nil)
+              rescue ex
+                done.send(ex)
+              end
+            end
+          end
+
+          9.times do
+            err = done.receive
+            raise err if err
+          end
+        ensure
+          tbl.release
+        end
+      end
+    end
+  end
 end
