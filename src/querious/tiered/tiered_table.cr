@@ -66,6 +66,7 @@ module Querious
       getter scan_prefetch : Int32
       getter? auto_advance_wal_watermark : Bool
       getter pitr_retention : Time::Span?
+      getter hot_compact_target_rows : Int32
 
       def initialize(
         @table_name : String,
@@ -102,6 +103,7 @@ module Querious
         @scan_prefetch : Int32 = 2,
         @auto_advance_wal_watermark : Bool = true,
         @pitr_retention : Time::Span? = nil,
+        @hot_compact_target_rows : Int32 = 32_768,
       )
         # Companion indexes (.cidx) are enabled by default for ALL layouts including Hive!
         @write_companion_index = write_companion_index.nil? ? true : write_companion_index
@@ -342,6 +344,8 @@ module Querious
       @tenant_flush_mutexes = {} of String => Mutex
       @tenant_transition_mutexes = {} of String => Mutex
       @tenant_auto_flushing = {} of String => Atomic(Bool)
+      @tenant_hot_compacting = {} of String => Atomic(Bool)
+      @released = Atomic(Bool).new(false)
       @tenant_manifests_mutex = Mutex.new
       @tenant_manifests = {} of String => ManifestStore
       @bucket_compact_mutex = Mutex.new
@@ -503,6 +507,12 @@ module Querious
         end
       end
 
+      private def hot_compact_flag_for(tenant_id : String) : Atomic(Bool)
+        @tenant_hot_mutex.synchronize do
+          @tenant_hot_compacting[tenant_id] ||= Atomic(Bool).new(false)
+        end
+      end
+
       private def bucket_compact_mutex_for(tenant_id : String, bucket_id : Int64) : Mutex
         @bucket_compact_mutex.synchronize do
           @bucket_compact_locks[{tenant_id, bucket_id}] ||= Mutex.new
@@ -615,6 +625,7 @@ module Querious
       ) : ChainNode
         if tid = tenant_id
           node = hot_chain_for(tid).append(batch, wal_seq, ingested_at_ns, explicit_tenant: true)
+          maybe_trigger_hot_compact(tid)
           maybe_trigger_auto_flush(tid, ingested_at_ns)
           return node
         end
@@ -629,6 +640,7 @@ module Querious
         end
 
         node = @hot.append(batch, wal_seq, ingested_at_ns, explicit_tenant: false)
+        maybe_trigger_hot_compact(@config.tenant_id)
         maybe_trigger_auto_flush(@config.tenant_id, ingested_at_ns)
         node
       end
@@ -657,6 +669,7 @@ module Querious
 
         if single_tenant
           node = hot_chain_for(first_tid).append(batch, wal_seq, ingested_at_ns, explicit_tenant: true)
+          maybe_trigger_hot_compact(first_tid)
           maybe_trigger_auto_flush(first_tid, ingested_at_ns)
           return node
         end
@@ -677,6 +690,7 @@ module Querious
           sub = Columnar::RecordBatch.new(batch.schema, cols, batch.physical_row_count, sel)
           begin
             last_node = hot_chain_for(tid).append(sub, wal_seq, ingested_at_ns, explicit_tenant: true)
+            maybe_trigger_hot_compact(tid)
             maybe_trigger_auto_flush(tid, ingested_at_ns)
           ensure
             sub.release
@@ -709,6 +723,31 @@ module Querious
           return true if (now_ns - oldest) >= max_age
         end
         false
+      end
+
+      private def maybe_trigger_hot_compact(tenant_id : String) : Nil
+        target = @config.hot_compact_target_rows
+        return if target <= 0 || @released.get
+        chain = hot_chain_for(tenant_id)
+        return if chain.approx_batch_count < 16
+
+        flag = hot_compact_flag_for(tenant_id)
+        return if flag.swap(true)
+
+        pool = @auto_flush_pool || Columnar::MemoryPool.default
+        spawn do
+          begin
+            loop do
+              break if @released.get
+              replaced = chain.compact_small_batches(pool, target_rows: target)
+              break if replaced == 0
+            end
+          rescue
+            # Non-critical background compaction; hot batches remain intact on error.
+          ensure
+            flag.set(false)
+          end
+        end
       end
 
       private def maybe_trigger_auto_flush(tenant_id : String, now_ns : Int64) : Nil
@@ -2554,6 +2593,12 @@ module Querious
       end
 
       def release : Nil
+        @released.set(true)
+        flags = @tenant_hot_mutex.synchronize { @tenant_hot_compacting.values }
+        deadline = Time.instant + 500.milliseconds
+        while flags.any?(&.get) && Time.instant < deadline
+          Fiber.yield
+        end
         chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
         chains.each(&.release_all)
       end
@@ -2569,6 +2614,14 @@ module Querious
         ids
       end
 
+      protected def cold_vortex_chunk_count(entry : ManifestFileEntry) : Int32
+        return 1 if entry.has_deletions? || !entry.path.ends_with?(VTX_SUFFIX)
+        meta = cached_vortex_metadata(@store, entry.path)
+        Math.max(1, meta.num_chunks)
+      rescue
+        1
+      end
+
       protected def open_cold_entry_stream(
         store : IOStore::ObjectStore,
         entry : ManifestFileEntry,
@@ -2578,10 +2631,12 @@ module Querious
         filters : Array(LogicalExpr),
         rem_fetch : Int64?,
         context : TaskContext,
+        chunk_indices : Array(Int32)? = nil,
       ) : RecordBatchStream
         has_dels = entry.has_deletions?
         inner_fetch = has_dels ? nil : rem_fetch
-        inner = open_cold_file_stream(store, entry.path, full_schema, out_schema, projection, filters, inner_fetch, context)
+        inner_chunks = has_dels ? nil : chunk_indices
+        inner = open_cold_file_stream(store, entry.path, full_schema, out_schema, projection, filters, inner_fetch, context, inner_chunks)
         return inner unless has_dels
 
         deleted_ids = load_deleted_row_ids(entry)
@@ -2602,6 +2657,7 @@ module Querious
         filters : Array(LogicalExpr),
         rem_fetch : Int64?,
         context : TaskContext,
+        chunk_indices : Array(Int32)? = nil,
       ) : RecordBatchStream
         sub_ctx = TaskContext.new(context.runtime_env, CancellationToken.new)
         if cold_path.ends_with?(VTX_SUFFIX)
@@ -2623,6 +2679,7 @@ module Querious
               file_filters,
               rem_fetch,
               pool: context.memory_pool,
+              restrict_chunks: chunk_indices,
             )
             inner = vtx_exec.execute(0, sub_ctx)
             if inner.schema == out_schema
@@ -2642,6 +2699,7 @@ module Querious
               file_filters,
               rem_fetch,
               pool: context.memory_pool,
+              restrict_chunks: chunk_indices,
             )
             SchemaAdaptStream.new(out_schema, vtx_exec.execute(0, sub_ctx), col_map, context.memory_pool)
           end
@@ -2764,9 +2822,17 @@ module Querious
       private def pushable_filter?(expr : LogicalExpr) : Bool
         case expr
         when BinaryExpr
+          return pushable_filter?(expr.left) || pushable_filter?(expr.right) if expr.op.and?
+          return pushable_filter?(expr.left) && pushable_filter?(expr.right) if expr.op.or?
           return false unless expr.op.comparison?
           (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
             (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
+        when LikeExpr
+          expr.expr.is_a?(ColumnExpr) && expr.pattern.is_a?(LiteralExpr)
+        when InListExpr
+          expr.expr.is_a?(ColumnExpr) && expr.list.all?(&.is_a?(LiteralExpr))
+        when IsNullExpr
+          expr.expr.is_a?(ColumnExpr)
         when ScalarUdfExpr
           return false unless expr.args.size == 2
           col_expr = expr.args[0].as?(ColumnExpr)
@@ -2784,6 +2850,12 @@ module Querious
       ) : {Bytes, Bytes?, Bytes?, Int64?, Int64?, Hash(String, ColumnStatSummary)}
         sorted_batch = sort_batch_for_cold(dense, pool)
         begin
+          {% if flag?(:execution_context) %}
+            if sorted_batch.row_count >= 4_096
+              return encode_cold_artifacts_parallel(sorted_batch, pool)
+            end
+          {% end %}
+
           io = IO::Memory.new(65_536)
           case @config.cold_format
           when .vortex?
@@ -2835,6 +2907,113 @@ module Querious
           sorted_batch.release
         end
       end
+
+      {% if flag?(:execution_context) %}
+        # Encodes cold data file, column stats, `.cidx` companion index, and `.fts`
+        # inverted index concurrently over the immutable `sorted_batch`.
+        private def encode_cold_artifacts_parallel(
+          sorted_batch : Columnar::RecordBatch,
+          pool : Columnar::MemoryPool,
+        ) : {Bytes, Bytes?, Bytes?, Int64?, Int64?, Hash(String, ColumnStatSummary)}
+          exec_ctx = @config.vortex_options.execution_context
+
+          stats_ch = Channel({Hash(String, ColumnStatSummary)?, Exception?}).new(1)
+          fts_ch = Channel({Bytes?, Exception?}).new(1)
+          cidx_ch = Channel({CompanionIndex?, Exception?}).new(1)
+
+          spawn_artifact = ->(blk : Proc(Nil)) do
+            if ctx = exec_ctx
+              ctx.spawn(&blk)
+            else
+              spawn(&blk)
+            end
+          end
+
+          spawn_artifact.call(-> do
+            begin
+              stats_ch.send({ColumnStatSummary.compute_for_batch(sorted_batch), nil})
+            rescue ex
+              stats_ch.send({nil, ex})
+            end
+          end)
+
+          want_fts = @config.write_fts_index? && !@config.fts_columns.empty?
+          if want_fts
+            spawn_artifact.call(-> do
+              begin
+                fts_ch.send({build_fts_segment_bytes(sorted_batch), nil})
+              rescue ex
+                fts_ch.send({nil, ex})
+              end
+            end)
+          end
+
+          want_cidx = @config.write_companion_index?
+          if want_cidx
+            spawn_artifact.call(-> do
+              begin
+                cidx = CompanionIndex.build(
+                  sorted_batch,
+                  @config.bloom_columns,
+                  @config.trigram_columns,
+                  @config.time_column,
+                )
+                cidx_ch.send({cidx, nil})
+              rescue ex
+                cidx_ch.send({nil, ex})
+              end
+            end)
+          end
+
+          # Run primary cold file encoding on current fiber (which also fans out columns in parallel!)
+          io = IO::Memory.new(65_536)
+          cold_err : Exception? = nil
+          cold_bytes = Bytes.empty
+          begin
+            case @config.cold_format
+            when .vortex?
+              stream = SingleBatchStream.new(@schema, sorted_batch.retain)
+              Vortex::Writer.write_stream(stream, io, pool, @config.vortex_options)
+            else
+              IOFormat::Parquet::Writer.write_batches([sorted_batch], @schema, io, pool, @config.parquet_options)
+            end
+            cold_bytes = io.to_slice
+          rescue ex
+            cold_err = ex
+          end
+
+          # Always join all spawned fibers before returning so `sorted_batch` stays alive!
+          col_stats_res, stats_err = stats_ch.receive
+          fts_res, fts_err = want_fts ? fts_ch.receive : {nil, nil}
+          cidx_obj, cidx_err = want_cidx ? cidx_ch.receive : {nil, nil}
+
+          raise cold_err if cold_err
+          raise stats_err if stats_err
+          raise fts_err if fts_err
+          raise cidx_err if cidx_err
+
+          col_stats = col_stats_res.not_nil!
+          min_t : Int64? = nil
+          max_t : Int64? = nil
+          if tc = @config.time_column
+            if st = col_stats[tc]?
+              min_t = st.min_i64
+              max_t = st.max_i64
+            end
+          end
+
+          cidx_bytes = if cidx = cidx_obj
+                         min_t ||= cidx.min_time_ns
+                         max_t ||= cidx.max_time_ns
+                         cidx.file_size_bytes = cold_bytes.size.to_i64
+                         cidx.to_bytes
+                       else
+                         nil
+                       end
+
+          {cold_bytes, cidx_bytes, fts_res, min_t, max_t, col_stats}
+        end
+      {% end %}
 
       # Sorts `dense` by `@config.sort_columns` (if any exist in schema) before writing
       # cold files so zone maps, run-end/FOR compression, and range pruning are tight.
@@ -3390,8 +3569,30 @@ module Querious
 
       def with_target_partitions(target_partitions : Int32) : ExecutionPlan
         if @partitions == 1 && @fetch.nil? && target_partitions > 1
-          hot_count = (@scope.all? || @scope.hot_only?) ? @table.hot_batch_count(@tenant_id || @table.config.tenant_id) : 0
-          work_units = Math.max(@matched_cold_entries.size, hot_count >= 4 ? hot_count : 0)
+          tid = @tenant_id || @table.config.tenant_id
+          hot_units = 0
+          if @scope.all? || @scope.hot_only?
+            hot_count = @table.hot_batch_count(tid)
+            if hot_count > 1
+              hot_rows = @table.hot_row_count(tid)
+              row_units = ((hot_rows + 32_767_i64) // 32_768_i64).to_i32
+              hot_units = Math.min(hot_count, Math.max(1, row_units))
+            end
+          end
+
+          cold_units = 0
+          if (@scope.all? || @scope.cold_only?) && !@matched_cold_entries.empty?
+            if @matched_cold_entries.size >= target_partitions
+              cold_units = @matched_cold_entries.size
+            else
+              @matched_cold_entries.each do |entry|
+                cold_units += @table.cold_vortex_chunk_count(entry)
+                break if cold_units >= target_partitions
+              end
+            end
+          end
+
+          work_units = Math.max(cold_units, hot_units)
           if work_units > 1
             eff = Math.min(target_partitions, work_units)
             return TieredScanExec.new(
@@ -3500,16 +3701,7 @@ module Querious
           {part_hot, part_cold}
         end
 
-        shard_cold = if @partitions == 1
-                       cold_entries
-                     else
-                       total = cold_entries.size
-                       base = total // @partitions
-                       rem = total % @partitions
-                       start = partition * base + Math.min(partition, rem)
-                       len = base + (partition < rem ? 1 : 0)
-                       len > 0 ? cold_entries[start, len] : [] of ManifestFileEntry
-                     end
+        shard_cold = shard_cold_units(cold_entries, partition)
 
         TieredScanStream.new(
           @table,
@@ -3524,6 +3716,75 @@ module Querious
           context,
           hot_pre_projected: true,
         )
+      end
+
+      private struct ColdScanUnit
+        getter entry : ManifestFileEntry
+        getter chunk_indices : Array(Int32)?
+
+        def initialize(@entry : ManifestFileEntry, @chunk_indices : Array(Int32)? = nil)
+        end
+      end
+
+      # Shards `cold_entries` across `@partitions`, expanding multi-chunk `.vortex`
+      # files into chunk ranges when there are fewer files than `@partitions` so a
+      # single large `.vortex` file still scans in parallel across cores!
+      private def shard_cold_units(cold_entries : Array(ManifestFileEntry), partition : Int32) : Array(ColdScanUnit)
+        return [] of ColdScanUnit if cold_entries.empty?
+        if @partitions == 1
+          return cold_entries.map { |e| ColdScanUnit.new(e, nil) }
+        end
+
+        if cold_entries.size >= @partitions
+          total = cold_entries.size
+          base = total // @partitions
+          rem = total % @partitions
+          start = partition * base + Math.min(partition, rem)
+          len = base + (partition < rem ? 1 : 0)
+          return len > 0 ? cold_entries[start, len].map { |e| ColdScanUnit.new(e, nil) } : [] of ColdScanUnit
+        end
+
+        # Expand multi-chunk `.vortex` files into fine-grained `(entry, chunk_idx)` items,
+        # slice this partition's contiguous range, and coalesce consecutive chunks of the
+        # same file back into one `ColdScanUnit` (opening each file at most once per partition).
+        items = [] of {ManifestFileEntry, Int32?}
+        cold_entries.each do |entry|
+          nc = @table.cold_vortex_chunk_count(entry)
+          if nc > 1
+            nc.times { |ci| items << {entry, ci} }
+          else
+            items << {entry, nil}
+          end
+        end
+
+        total = items.size
+        base = total // @partitions
+        rem = total % @partitions
+        start = partition * base + Math.min(partition, rem)
+        len = base + (partition < rem ? 1 : 0)
+        return [] of ColdScanUnit if len <= 0
+
+        units = [] of ColdScanUnit
+        idx = start
+        stop = start + len
+        while idx < stop
+          entry, ci = items[idx]
+          if ci.nil?
+            units << ColdScanUnit.new(entry, nil)
+            idx += 1
+          else
+            chunks = [ci]
+            idx += 1
+            while idx < stop
+              next_entry, next_ci = items[idx]
+              break unless next_entry.path == entry.path && next_ci
+              chunks << next_ci
+              idx += 1
+            end
+            units << ColdScanUnit.new(entry, chunks)
+          end
+        end
+        units
       end
 
       def finalize : Nil
@@ -3561,7 +3822,7 @@ module Querious
         @full_schema : Columnar::Schema
         @store : IOStore::ObjectStore
         @hot_batches : Array(Columnar::RecordBatch)
-        @cold_entries : Array(ManifestFileEntry)
+        @cold_entries : Array(ColdScanUnit)
         @projection : Array(Int32)?
         @filters : Array(LogicalExpr)
         @fetch : Int64?
@@ -3618,18 +3879,19 @@ module Querious
           @context.spawn_work do
             active : RecordBatchStream? = nil
             begin
-              entries.each do |entry|
+              entries.each do |unit|
                 break if cancel.cancelled? || ctx.cancelled?
                 stream = begin
                   table.open_cold_entry_stream(
                     store,
-                    entry,
+                    unit.entry,
                     full_schema,
                     out_schema,
                     projection,
                     filters,
                     nil,
                     ctx,
+                    chunk_indices: unit.chunk_indices,
                   )
                 rescue IOStore::NotFoundError | File::NotFoundError
                   next
@@ -3821,7 +4083,7 @@ module Querious
               end
 
               break if @cold_idx >= @cold_entries.size
-              entry = @cold_entries[@cold_idx]
+              unit = @cold_entries[@cold_idx]
               @cold_idx += 1
 
               rem_fetch = @fetch ? Math.max(0_i64, @fetch.not_nil! - @emitted) : nil
@@ -3830,13 +4092,14 @@ module Querious
               @active_cold_stream = begin
                 @table.open_cold_entry_stream(
                   @store,
-                  entry,
+                  unit.entry,
                   @full_schema,
                   @schema,
                   @projection,
                   @filters,
                   rem_fetch,
                   @context,
+                  chunk_indices: unit.chunk_indices,
                 )
               rescue IOStore::NotFoundError | File::NotFoundError
                 # Gracefully skip cold files removed by retention/compaction GC

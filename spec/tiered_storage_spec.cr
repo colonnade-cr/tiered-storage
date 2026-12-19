@@ -1646,6 +1646,57 @@ describe Querious::Tiered do
       end
     end
   end
+
+  it "coalesces small hot BatchChain batches in O(N) without duplicating or dropping rows" do
+    with_checked_pool do |pool|
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+      ])
+      chain = Querious::Tiered::BatchChain.new(schema)
+      begin
+        20.times do |i|
+          vals = Array(Int64).new(10) { |k| (i * 10 + k).to_i64 }
+          b = Querious::Columnar::RecordBatch.new(schema, [
+            Querious::Columnar::Int64Array.from_values(vals, pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          begin
+            chain.append(b, wal_seq: (i + 1).to_u64)
+          ensure
+            b.release
+          end
+        end
+
+        chain.batch_count.should eq(20)
+        chain.row_count.should eq(200_i64)
+
+        replaced = chain.compact_small_batches(pool, target_rows: 100, max_small_rows: 50, min_small_batches: 8)
+        replaced.should eq(10)
+        chain.batch_count.should eq(11)
+        chain.row_count.should eq(200_i64)
+
+        replaced2 = chain.compact_small_batches(pool, target_rows: 100, max_small_rows: 50, min_small_batches: 8)
+        replaced2.should eq(10)
+        chain.batch_count.should eq(2)
+        chain.row_count.should eq(200_i64)
+
+        # Already-compacted 100-row batches (> max_small_rows=50) are never re-merged
+        chain.compact_small_batches(pool, target_rows: 100, max_small_rows: 50, min_small_batches: 2).should eq(0)
+
+        snaps = chain.snapshot_unflushed_batches
+        begin
+          all_ids = [] of Int64
+          snaps.each do |b|
+            b["id"].as(Querious::Columnar::Int64Array).to_a.each { |v| all_ids << v.not_nil! }
+          end
+          all_ids.should eq((0_i64...200_i64).to_a)
+        ensure
+          snaps.each(&.release)
+        end
+      ensure
+        chain.release_all
+      end
+    end
+  end
 end
 
 private class GetCountingObjectStore

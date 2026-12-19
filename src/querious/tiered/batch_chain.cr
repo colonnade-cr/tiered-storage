@@ -184,6 +184,133 @@ module Querious
         end
       end
 
+      # Fast O(1) upper bound on unflushed batch count (for cheap trigger checks).
+      def approx_batch_count : Int32
+        @mutex.synchronize { @nodes.size }
+      end
+
+      # O(N) non-blocking hot-tier batch coalescer.
+      #
+      # Finds the first contiguous run of unflushed small batches (`row_count <= max_small_rows`)
+      # with matching `explicit_tenant?` flag (containing at least `min_small_batches` nodes, up
+      # to `target_rows` total rows), concatenates them into a single dense `RecordBatch` OUTSIDE
+      # `@mutex`, and atomically swaps that exact run by node identity if none of the nodes were
+      # concurrently flushed or evicted.
+      #
+      # Because compacted nodes exceed `max_small_rows`, they are never re-merged (strictly O(N)
+      # total copy work, avoiding O(N^2) append compaction amplification).
+      # Returns the number of small batches replaced (0 if no eligible run was found).
+      def compact_small_batches(
+        pool : Columnar::MemoryPool,
+        target_rows : Int32 = 32_768,
+        max_small_rows : Int32 = 4_096,
+        min_small_batches : Int32 = 16,
+      ) : Int32
+        return 0 if target_rows <= 0 || min_small_batches < 2
+
+        target_nodes : Array(ChainNode)? = nil
+        retained = [] of Columnar::RecordBatch
+        max_seq = 0_u64
+        min_ts = Int64::MAX
+        run_explicit = false
+
+        @mutex.synchronize do
+          n = @nodes.size
+          return 0 if n < min_small_batches
+
+          i = 0
+          while i < n
+            node = @nodes[i]
+            if node.flushed? || node.batch.row_count > max_small_rows || node.batch.row_count == 0
+              i += 1
+              next
+            end
+
+            run = [] of ChainNode
+            run_rows = 0
+            exp = node.explicit_tenant?
+            j = i
+            while j < n && run_rows < target_rows
+              cand = @nodes[j]
+              break if cand.flushed? || cand.explicit_tenant? != exp || cand.batch.row_count > max_small_rows
+              run << cand
+              run_rows += cand.batch.row_count
+              j += 1
+            end
+
+            if run.size >= min_small_batches
+              target_nodes = run
+              run_explicit = exp
+              run.each do |rn|
+                retained << rn.batch.retain
+                max_seq = rn.wal_seq if rn.wal_seq > max_seq
+                min_ts = rn.ingested_at_ns if rn.ingested_at_ns < min_ts
+              end
+              break
+            end
+            i = j
+          end
+        end
+
+        run = target_nodes
+        return 0 unless run
+
+        merged : Columnar::RecordBatch? = nil
+        begin
+          merged = Columnar::Kernels.concat_batches(retained, @schema, pool)
+        ensure
+          retained.each(&.release)
+        end
+
+        return 0 unless merged
+
+        swapped_old = [] of Columnar::RecordBatch
+        replaced = 0
+
+        @mutex.synchronize do
+          # Locate the exact contiguous run by object identity and verify none were flushed.
+          first = run[0]
+          start_idx : Int32? = nil
+          @nodes.each_with_index do |nd, idx|
+            if nd.same?(first)
+              start_idx = idx
+              break
+            end
+          end
+
+          valid = false
+          if si = start_idx
+            if si + run.size <= @nodes.size
+              valid = true
+              run.each_with_index do |expected, offset|
+                cur = @nodes[si + offset]
+                if !cur.same?(expected) || cur.flushed?
+                  valid = false
+                  break
+                end
+              end
+            end
+          end
+
+          if valid && (si = start_idx) && (mb = merged)
+            new_node = ChainNode.new(
+              mb,
+              max_seq,
+              min_ts == Int64::MAX ? Time.utc.to_unix_ns.to_i64 : min_ts,
+              explicit_tenant: run_explicit,
+            )
+            @nodes[si, run.size] = new_node
+            run.each { |old_n| swapped_old << old_n.batch }
+            replaced = run.size
+            merged = nil
+          end
+        end
+
+        merged.try(&.release)
+        swapped_old.each(&.release)
+        replaced
+      end
+
       # Total estimated in-memory bytes across all unflushed hot batches.
       def estimated_bytes : Int64
         @mutex.synchronize do
