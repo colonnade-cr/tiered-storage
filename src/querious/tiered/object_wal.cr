@@ -101,6 +101,8 @@ module Querious
       @flush_errors_count = Atomic(Int64).new(0_i64)
       @segment_writes_count = Atomic(Int64).new(0_i64)
       @bytes_written_total = Atomic(Int64).new(0_i64)
+      @cached_segment_count = Atomic(Int32).new(0)
+      @cached_watermark = Atomic(UInt64).new(0_u64)
       @closed = Atomic(Bool).new(false)
       @bg_stop : Channel(Nil)? = nil
       @bg_done : Channel(Nil)? = nil
@@ -221,7 +223,19 @@ module Querious
       end
 
       def segment_count : Int32
-        segment_paths.size
+        paths = segment_paths
+        @cached_segment_count.set(paths.size)
+        paths.size
+      end
+
+      # O(1) in-memory cached WAL segment count (maintained across writes and truncations).
+      def cached_segment_count : Int32
+        @cached_segment_count.get
+      end
+
+      # O(1) in-memory cached durable watermark (maintained across startup, load, and persist).
+      def cached_watermark : UInt64
+        @cached_watermark.get
       end
 
       # Buffers an entry in memory and flushes an immutable micro-segment once
@@ -375,6 +389,8 @@ module Querious
 
           return 0 if to_delete.empty?
           @store.delete_many(to_delete)
+          rem = @cached_segment_count.get - to_delete.size
+          @cached_segment_count.set(rem < 0 ? 0 : rem)
           to_delete.size
         end
       end
@@ -389,12 +405,15 @@ module Querious
           else
             @store.put(StorePaths.join(wal_dir, WATERMARK_TEXT_FILE), watermark.to_s.to_slice)
           end
+          @cached_watermark.set(watermark)
         end
       end
 
       def load_watermark : UInt64
         @io_mutex.synchronize do
-          load_watermark_unlocked
+          wm = load_watermark_unlocked
+          @cached_watermark.set(wm)
+          wm
         end
       end
 
@@ -564,6 +583,7 @@ module Querious
             @store.put(snap.path, snap.data)
             @segment_writes_count.add(1_i64)
             @bytes_written_total.add(snap.data.size.to_i64)
+            @cached_segment_count.add(1)
           rescue ex
             @flush_errors_count.add(1_i64)
             requeue_failed_snapshot(snap)
@@ -620,8 +640,10 @@ module Querious
 
       private def recover_next_seq : Nil
         max_seq = load_watermark_unlocked
+        @cached_watermark.set(max_seq)
         max_seg_num = 0_u64
         paths = list_all_segment_paths_unlocked
+        @cached_segment_count.set(paths.size)
 
         paths.each do |path|
           base = File.basename(path)

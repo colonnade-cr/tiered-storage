@@ -81,12 +81,37 @@ module Querious
 
       # Atomically snapshots and retains all unflushed `RecordBatch` handles so
       # concurrent eviction cannot free buffers in use by an active scan.
-      def snapshot_unflushed_batches : Array(Columnar::RecordBatch)
+      #
+      # When `projection` (and optional precomputed `projected_schema`) is given,
+      # retains ONLY the projected columns directly — avoiding retaining and then
+      # immediately releasing dozens of unreferenced columns across hundreds of
+      # hot batches.
+      def snapshot_unflushed_batches(
+        projection : Array(Int32)? = nil,
+        projected_schema : Columnar::Schema? = nil,
+      ) : Array(Columnar::RecordBatch)
         @mutex.synchronize do
-          out = [] of Columnar::RecordBatch
-          @nodes.each do |node|
-            next if node.flushed?
-            out << node.batch.retain
+          out = Array(Columnar::RecordBatch).new(@nodes.size)
+          if proj = projection
+            proj_schema = projected_schema || @schema.project(proj)
+            @nodes.each do |node|
+              next if node.flushed?
+              b = node.batch
+              cols = Array(Columnar::ColumnArray).new(proj.size)
+              proj.each { |ci| cols << b[ci].retain }
+              out << Columnar::RecordBatch.new(
+                proj_schema,
+                cols,
+                b.physical_row_count,
+                b.selection.try(&.retain),
+                b.ops.try(&.retain),
+              )
+            end
+          else
+            @nodes.each do |node|
+              next if node.flushed?
+              out << node.batch.retain
+            end
           end
           out
         end

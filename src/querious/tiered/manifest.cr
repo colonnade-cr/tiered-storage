@@ -848,9 +848,9 @@ module Querious
       def load_latest(bypass_cache : Bool = false) : TableManifest?
         if !bypass_cache && @cache_ttl > Time::Span.zero
           @cache_mutex.synchronize do
-            if (cached = @cached_manifest) && (at = @cached_at)
+            if at = @cached_at
               if (Time.instant - at) < @cache_ttl
-                return cached
+                return @cached_manifest
               end
             end
           end
@@ -863,6 +863,12 @@ module Querious
         elsif raw_v1 = @store.get_if_exists(version_path(1_u64))
           snap = TableManifest.from_json(String.new(raw_v1))
         else
+          if @cache_ttl > Time::Span.zero && !@store.is_a?(IOStore::MemoryObjectStore)
+            @cache_mutex.synchronize do
+              @cached_manifest = nil
+              @cached_at = Time.instant
+            end
+          end
           return nil
         end
 

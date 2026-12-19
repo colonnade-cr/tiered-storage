@@ -2181,13 +2181,15 @@ module Querious
       protected def snapshot_hot_for_scan(
         scope : QueryScope,
         tenant_id : String? = nil,
+        projection : Array(Int32)? = nil,
+        projected_schema : Columnar::Schema? = nil,
       ) : Array(Columnar::RecordBatch)
         return [] of Columnar::RecordBatch unless scope.all? || scope.hot_only?
         eff_tid = tenant_id || @config.tenant_id
         t_mutex = transition_mutex_for(eff_tid)
         t_mutex.synchronize do
           chain = @tenant_hot_mutex.synchronize { @tenant_hot[eff_tid]? }
-          chain ? chain.snapshot_unflushed_batches : [] of Columnar::RecordBatch
+          chain ? chain.snapshot_unflushed_batches(projection, projected_schema) : [] of Columnar::RecordBatch
         end
       end
 
@@ -2509,7 +2511,7 @@ module Querious
         {min_ns, max_ns}
       end
 
-      def stats(tenant_id : String? = nil) : StorageStats
+      def stats(tenant_id : String? = nil, include_wal : Bool = true) : StorageStats
         cold_files_count = 0
         cold_bytes = 0_i64
         eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
@@ -2528,8 +2530,18 @@ module Querious
           end
         end
 
-        wal_segs = @wal.try(&.segment_count) || 0
-        durable_wm = durable_wal_watermark(eff_tenant)
+        wal_segs = include_wal ? (@wal.try(&.cached_segment_count) || 0) : 0
+        manifest_wm = latest_manifest(eff_tenant).try(&.max_wal_watermark(@config.node_id)) || 0_u64
+        wal_wm = include_wal ? (@wal.try(&.cached_watermark) || 0_u64) : 0_u64
+        hot_wm = @tenant_hot_mutex.synchronize do
+          best = 0_u64
+          @tenant_hot.each_value do |c|
+            w = c.durable_watermark
+            best = w if w > best
+          end
+          best
+        end
+        durable_wm = Math.max(Math.max(hot_wm, wal_wm), manifest_wm)
 
         StorageStats.new(
           hot_batches: hot_batch_count(eff_tenant),
@@ -3316,7 +3328,7 @@ module Querious
       @planned_cold_rows : Int64 = 0_i64
       @snapshot_mutex = Mutex.new
       @executed_partitions = Set(Int32).new
-      @exec_hot_batches : Array(Columnar::RecordBatch)? = nil
+      @exec_hot_shards : Array(Array(Columnar::RecordBatch))? = nil
       @exec_cold_entries : Array(ManifestFileEntry)? = nil
 
       def initialize(
@@ -3377,26 +3389,29 @@ module Querious
       end
 
       def with_target_partitions(target_partitions : Int32) : ExecutionPlan
-        if @partitions == 1 && @fetch.nil? && target_partitions > 1 && @matched_cold_entries.size > 1
-          eff = Math.min(target_partitions, @matched_cold_entries.size)
-          TieredScanExec.new(
-            @table,
-            @scope,
-            @projection,
-            @filters,
-            @fetch,
-            tenant_id: @tenant_id,
-            assigned_files: @assigned_files,
-            partitions: eff,
-            precomputed_cold_entries: @matched_cold_entries,
-            total_cold_files: @total_cold_files,
-            pruned_cold_files: @pruned_cold_files,
-            manifest_snapshot_id: @manifest_snapshot_id,
-            pinned_snapshot: @pinned_snapshot,
-          )
-        else
-          self
+        if @partitions == 1 && @fetch.nil? && target_partitions > 1
+          hot_count = (@scope.all? || @scope.hot_only?) ? @table.hot_batch_count(@tenant_id || @table.config.tenant_id) : 0
+          work_units = Math.max(@matched_cold_entries.size, hot_count >= 4 ? hot_count : 0)
+          if work_units > 1
+            eff = Math.min(target_partitions, work_units)
+            return TieredScanExec.new(
+              @table,
+              @scope,
+              @projection,
+              @filters,
+              @fetch,
+              tenant_id: @tenant_id,
+              assigned_files: @assigned_files,
+              partitions: eff,
+              precomputed_cold_entries: @matched_cold_entries,
+              total_cold_files: @total_cold_files,
+              pruned_cold_files: @pruned_cold_files,
+              manifest_snapshot_id: @manifest_snapshot_id,
+              pinned_snapshot: @pinned_snapshot,
+            )
+          end
         end
+        self
       end
 
       def estimated_row_count : Int64?
@@ -3428,14 +3443,14 @@ module Querious
         # cross-partition snapshot skew (duplicate or skipped cold files / hot batches).
         hot_batches, cold_entries = @snapshot_mutex.synchronize do
           if @executed_partitions.empty? || @executed_partitions.includes?(partition)
-            # Starting a fresh execution pass: release any unclaimed hot snapshot first
-            if leftover = @exec_hot_batches
-              leftover.each(&.release)
-              @exec_hot_batches = nil
+            # Starting a fresh execution pass: release any unclaimed hot shards first
+            if leftover_shards = @exec_hot_shards
+              leftover_shards.each { |sh| sh.each(&.release) }
+              @exec_hot_shards = nil
             end
             @executed_partitions.clear
 
-            snap_hot = @table.snapshot_hot_for_scan(@scope, tenant_id: @tenant_id)
+            snap_hot = @table.snapshot_hot_for_scan(@scope, tenant_id: @tenant_id, projection: @projection, projected_schema: @schema)
             snap_cold = if @scope.all? || @scope.cold_only?
                           if @pinned_snapshot
                             @matched_cold_entries
@@ -3452,15 +3467,31 @@ module Querious
                         else
                           [] of ManifestFileEntry
                         end
-            @exec_hot_batches = snap_hot
+            shards = Array(Array(Columnar::RecordBatch)).new(@partitions) { [] of Columnar::RecordBatch }
+            if @partitions == 1 || snap_hot.empty?
+              shards[0] = snap_hot unless snap_hot.empty?
+            else
+              total_h = snap_hot.size
+              base_h = total_h // @partitions
+              rem_h = total_h % @partitions
+              offset_h = 0
+              @partitions.times do |pi|
+                len_h = base_h + (pi < rem_h ? 1 : 0)
+                if len_h > 0
+                  shards[pi] = snap_hot[offset_h, len_h]
+                  offset_h += len_h
+                end
+              end
+            end
+            @exec_hot_shards = shards
             @exec_cold_entries = snap_cold
           end
 
           @executed_partitions.add(partition)
 
-          part_hot = if partition == 0
-                       claimed = @exec_hot_batches || [] of Columnar::RecordBatch
-                       @exec_hot_batches = nil
+          part_hot = if shards = @exec_hot_shards
+                       claimed = shards[partition]
+                       shards[partition] = [] of Columnar::RecordBatch
                        claimed
                      else
                        [] of Columnar::RecordBatch
@@ -3491,13 +3522,14 @@ module Querious
           @filters,
           @fetch,
           context,
+          hot_pre_projected: true,
         )
       end
 
       def finalize : Nil
-        if leftover = @exec_hot_batches
-          @exec_hot_batches = nil
-          leftover.each(&.release)
+        if leftover_shards = @exec_hot_shards
+          @exec_hot_shards = nil
+          leftover_shards.each { |sh| sh.each(&.release) }
         end
       end
 
@@ -3534,6 +3566,7 @@ module Querious
         @filters : Array(LogicalExpr)
         @fetch : Int64?
         @context : TaskContext
+        @hot_pre_projected : Bool
 
         @hot_idx = 0
         @cold_idx = 0
@@ -3557,6 +3590,7 @@ module Querious
           @filters,
           @fetch,
           @context,
+          @hot_pre_projected : Bool = false,
         )
           if @cold_entries.size > 1 && @table.config.scan_prefetch > 0
             start_prefetcher
@@ -3695,7 +3729,7 @@ module Querious
               next
             end
 
-            batch = if proj = @projection
+            batch = if !@hot_pre_projected && (proj = @projection)
                       projected = raw.project(proj)
                       raw.release
                       projected
