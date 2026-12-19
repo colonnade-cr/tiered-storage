@@ -2491,6 +2491,16 @@ module Querious
               pruned += 1
               next
             end
+            # Per-chunk SBBF pruning (.cidx v4): prune the entire file immediately if 0 chunks match
+            # (eliminates cross-chunk file-level SBBF false positives and cross-chunk conjunction misses).
+            if cidx.has_chunk_sbbfs? && cidx_filter.has_bloom_predicates?
+              if chunk_hits = cidx.matching_chunks(cidx_filter)
+                if chunk_hits.empty?
+                  pruned += 1
+                  next
+                end
+              end
+            end
           elsif has_time_range && entry.min_time_ns.nil? && cold_path.ends_with?(VTX_SUFFIX)
             if range = cached_vortex_time_range(cold_path, tc.not_nil!)
               file_min, file_max = range
@@ -2781,10 +2791,15 @@ module Querious
         nil
       end
 
-      # Returns zone-map-pruned active chunk indices for a cold `.vortex` entry,
-      # or `nil` when chunk-level pre-pruning is not applicable (e.g. deletions,
-      # non-Vortex file, or unreadable file).
-      protected def cold_vortex_active_chunks(entry : ManifestFileEntry, filters : Array(LogicalExpr)) : Array(Int32)?
+      # Returns active chunk indices for a cold `.vortex` entry after intersecting
+      # `.cidx` v4 per-chunk SBBF pruning with Vortex zone-map pruning, or `nil` when
+      # chunk-level pre-pruning is not applicable (e.g. deletions, non-Vortex file, or
+      # unreadable file).
+      def cold_vortex_active_chunks(
+        entry : ManifestFileEntry,
+        filters : Array(LogicalExpr),
+        compiled_cidx_filter : CompanionIndexFilter? = nil,
+      ) : Array(Int32)?
         return nil if entry.has_deletions? || !entry.path.ends_with?(VTX_SUFFIX)
         rstore = cold_read_store
         meta = cached_vortex_metadata(rstore, entry.path)
@@ -2796,6 +2811,22 @@ module Querious
           return [] of Int32
         end
         file_filters = TieredSchemaEvolution.filters_for_file_schema(filters, file_schema)
+
+        sbbf_candidates : Array(Int32)? = nil
+        if meta.num_chunks > 1 && (entry.cidx_path || @config.write_companion_index?)
+          cidx_filter = compiled_cidx_filter || CompanionIndexFilter.compile(file_filters, time_column: @config.time_column)
+          if cidx_filter.has_bloom_predicates?
+            if cidx = load_companion_index(entry.path, cidx_path: entry.cidx_path)
+              if cidx.matches_chunk_layout?(meta.chunk_ranges)
+                if hits = cidx.matching_chunks(cidx_filter)
+                  return [] of Int32 if hits.empty?
+                  sbbf_candidates = hits
+                end
+              end
+            end
+          end
+        end
+
         active, _ = Vortex::Reader.prune_chunks_cached(
           rstore,
           entry.path,
@@ -2803,6 +2834,7 @@ module Querious
           file_schema,
           file_filters,
           Columnar::MemoryPool.default,
+          candidates: sbbf_candidates,
         )
         active
       rescue
@@ -2822,6 +2854,7 @@ module Querious
         chunks_pre_pruned : Bool = false,
         soft_limit_hint : Int64? = nil,
         preserve_dictionary : Bool = false,
+        compiled_cidx_filter : CompanionIndexFilter? = nil,
       ) : RecordBatchStream
         has_dels = entry.has_deletions?
         inner_fetch = has_dels ? nil : rem_fetch
@@ -2841,6 +2874,9 @@ module Querious
           chunks_pre_pruned: inner_pre_pruned,
           soft_limit_hint: inner_hint,
           preserve_dictionary: preserve_dictionary,
+          cidx_path: entry.cidx_path,
+          allow_chunk_sbbf: !has_dels,
+          compiled_cidx_filter: compiled_cidx_filter,
         )
         return inner unless has_dels
 
@@ -2866,6 +2902,9 @@ module Querious
         chunks_pre_pruned : Bool = false,
         soft_limit_hint : Int64? = nil,
         preserve_dictionary : Bool = false,
+        cidx_path : String? = nil,
+        allow_chunk_sbbf : Bool = true,
+        compiled_cidx_filter : CompanionIndexFilter? = nil,
       ) : RecordBatchStream
         sub_ctx = TaskContext.new(context.runtime_env, CancellationToken.new)
         if cold_path.ends_with?(VTX_SUFFIX)
@@ -2881,6 +2920,26 @@ module Querious
           file_filters = TieredSchemaEvolution.filters_for_file_schema(filters, file_schema)
           active_chunks = chunks_pre_pruned ? chunk_indices : nil
           restrict_chunks = chunks_pre_pruned ? nil : chunk_indices
+
+          if !chunks_pre_pruned && allow_chunk_sbbf && !file_filters.empty? && meta.num_chunks > 1 && (cidx_path || @config.write_companion_index?)
+            cidx_filter = compiled_cidx_filter || CompanionIndexFilter.compile(file_filters, time_column: @config.time_column)
+            if cidx_filter.has_bloom_predicates?
+              if cidx = load_companion_index(cold_path, cidx_path: cidx_path)
+                if cidx.matches_chunk_layout?(meta.chunk_ranges)
+                  if hits = cidx.matching_chunks(cidx_filter)
+                    return EmptyColdStream.new(out_schema) if hits.empty?
+                    if rc = restrict_chunks
+                      inter = intersect_sorted_chunks(rc, hits)
+                      return EmptyColdStream.new(out_schema) if inter.empty?
+                      restrict_chunks = inter
+                    else
+                      restrict_chunks = hits
+                    end
+                  end
+                end
+              end
+            end
+          end
 
           if TieredSchemaEvolution.exact_match?(file_schema, full_schema)
             vtx_exec = Vortex::VortexScanExec.new(
@@ -2962,6 +3021,26 @@ module Querious
             SchemaAdaptStream.new(out_schema, pq_exec.execute(0, sub_ctx), col_map, context.memory_pool)
           end
         end
+      end
+
+      private def intersect_sorted_chunks(a : Array(Int32), b : Array(Int32)) : Array(Int32)
+        out = Array(Int32).new(Math.min(a.size, b.size))
+        i = 0
+        j = 0
+        while i < a.size && j < b.size
+          va = a[i]
+          vb = b[j]
+          if va == vb
+            out << va
+            i += 1
+            j += 1
+          elsif va < vb
+            i += 1
+          else
+            j += 1
+          end
+        end
+        out
       end
 
       private def write_compacted_chunk(
@@ -3114,6 +3193,7 @@ module Querious
               end
             end
 
+            cidx_chunk_size = @config.cold_format.vortex? ? @config.vortex_options.chunk_rows : 0
             cidx_bytes = if @config.write_companion_index?
                            cidx = CompanionIndex.build(
                              sorted_batch,
@@ -3124,6 +3204,7 @@ module Querious
                              precomputed_min_time_ns: min_t,
                              precomputed_max_time_ns: max_t,
                              has_precomputed_time_bounds: has_time_bounds,
+                             chunk_size: cidx_chunk_size,
                            )
                            min_t ||= cidx.min_time_ns
                            max_t ||= cidx.max_time_ns
@@ -3215,6 +3296,7 @@ module Querious
           end
 
           want_cidx = @config.write_companion_index?
+          cidx_chunk_size = @config.cold_format.vortex? ? @config.vortex_options.chunk_rows : 0
           if want_cidx
             exec_ctx.spawn do
               begin
@@ -3224,6 +3306,7 @@ module Querious
                   @config.trigram_columns,
                   @config.time_column,
                   has_precomputed_time_bounds: time_covered_by_stats,
+                  chunk_size: cidx_chunk_size,
                 )
                 cidx_ch.send({cidx, nil})
               rescue ex
@@ -3924,10 +4007,11 @@ module Querious
             if @matched_cold_entries.size >= target_partitions
               cold_units = @matched_cold_entries.size
             else
+              cidx_filter = @filters.empty? ? nil : CompanionIndexFilter.compile(@filters, time_column: @table.config.time_column)
               @matched_cold_entries.each do |entry|
                 if @filters.empty?
                   cold_units += @table.cold_vortex_chunk_count_if_splittable(entry) || 1
-                elsif active = @table.cold_vortex_active_chunks(entry, @filters)
+                elsif active = @table.cold_vortex_active_chunks(entry, @filters, cidx_filter)
                   cold_units += active.size
                 else
                   cold_units += @table.cold_vortex_chunk_count(entry)
@@ -4103,12 +4187,14 @@ module Querious
           return Array(Array(ColdScanUnit)).new(@partitions) { [] of ColdScanUnit }
         end
 
+        cidx_filter = @filters.empty? ? nil : CompanionIndexFilter.compile(@filters, time_column: @table.config.time_column)
+
         if @partitions == 1
           units = if @filters.empty?
                     Array(ColdScanUnit).new(cold_entries.size) { |i| ColdScanUnit.new(cold_entries[i], nil) }
                   else
                     cold_entries.compact_map do |e|
-                      if active = @table.cold_vortex_active_chunks(e, @filters)
+                      if active = @table.cold_vortex_active_chunks(e, @filters, cidx_filter)
                         active.empty? ? nil : ColdScanUnit.new(e, active, chunks_pre_pruned: true)
                       else
                         ColdScanUnit.new(e, nil)
@@ -4134,9 +4220,9 @@ module Querious
         end
 
         # Expand multi-chunk `.vortex` files into fine-grained `(entry, chunk_idx, pre_pruned)`
-        # items once using cached metadata / zone-map pruning, slice each partition's
-        # contiguous range, and coalesce consecutive chunks of the same file back into
-        # one `ColdScanUnit`.
+        # items once using cached metadata / per-chunk SBBF + zone-map pruning, slice each
+        # partition's contiguous range, and coalesce consecutive chunks of the same file back
+        # into one `ColdScanUnit`.
         items = [] of {ManifestFileEntry, Int32?, Bool}
         cold_entries.each do |entry|
           if @filters.empty?
@@ -4145,7 +4231,7 @@ module Querious
             else
               items << {entry, nil, false}
             end
-          elsif active = @table.cold_vortex_active_chunks(entry, @filters)
+          elsif active = @table.cold_vortex_active_chunks(entry, @filters, cidx_filter)
             active.each { |ci| items << {entry, ci, true} }
           else
             nc = @table.cold_vortex_chunk_count(entry)
@@ -4234,6 +4320,7 @@ module Querious
         @hot_pre_projected : Bool
         @soft_limit_hint : Int64?
         @preserve_dictionary : Bool
+        @compiled_cidx_filter : CompanionIndexFilter?
 
         @hot_idx = 0
         @cold_idx = 0
@@ -4261,6 +4348,11 @@ module Querious
           @soft_limit_hint : Int64? = nil,
           @preserve_dictionary : Bool = false,
         )
+          @compiled_cidx_filter = if !@filters.empty? && @cold_entries.any? { |u| !u.chunks_pre_pruned? }
+                                    CompanionIndexFilter.compile(@filters, time_column: @table.config.time_column)
+                                  else
+                                    nil
+                                  end
           if @cold_entries.size > 1 && @table.config.scan_prefetch > 0 && @soft_limit_hint.nil?
             start_prefetcher
           end
@@ -4284,6 +4376,7 @@ module Querious
           filters = @filters
           ctx = @context
           preserve_dictionary = @preserve_dictionary
+          compiled_cidx_filter = @compiled_cidx_filter
 
           @context.spawn_work do
             active : RecordBatchStream? = nil
@@ -4303,6 +4396,7 @@ module Querious
                     chunk_indices: unit.chunk_indices,
                     chunks_pre_pruned: unit.chunks_pre_pruned?,
                     preserve_dictionary: preserve_dictionary,
+                    compiled_cidx_filter: compiled_cidx_filter,
                   )
                 rescue IOStore::NotFoundError | File::NotFoundError
                   next
@@ -4514,6 +4608,7 @@ module Querious
                   chunks_pre_pruned: unit.chunks_pre_pruned?,
                   soft_limit_hint: @soft_limit_hint,
                   preserve_dictionary: @preserve_dictionary,
+                  compiled_cidx_filter: @compiled_cidx_filter,
                 )
               rescue IOStore::NotFoundError | File::NotFoundError
                 # Gracefully skip cold files removed by retention/compaction GC

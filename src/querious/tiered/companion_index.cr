@@ -362,15 +362,20 @@ module Querious
     # - v1 / v2: Legacy FNV-1a double-hashing `BloomFilter` + adaptive `TrigramIndex`.
     # - v3 (`FORMAT_VERSION_V3`): Cache-line-aligned branchless NEON `SplitBlockBloomFilter`
     #   (XXH64) + optional legacy `BloomFilter` + adaptive `TrigramIndex`.
+    # - v4 (`FORMAT_VERSION_V4`): File-level SBBF + per-chunk SBBFs aligned 1-to-1 with
+    #   Vortex `chunk_rows` boundaries (`chunk_size`, `num_chunks`, `chunk_sbbfs`) when
+    #   `num_chunks > 1`, plus optional legacy `BloomFilter` and adaptive `TrigramIndex`.
     class CompanionIndex
       alias BloomFilter = Querious::Tiered::BloomFilter
 
-      MAGIC             = Bytes[67, 73, 68, 88] # "CIDX"
-      FORMAT_VERSION_V1 = 1_u16
-      FORMAT_VERSION_V2 = 2_u16
-      FORMAT_VERSION_V3 = 3_u16
-      VERSION           = FORMAT_VERSION_V3
-      DEFAULT_SBBF_FPP  = 0.01
+      MAGIC              = Bytes[67, 73, 68, 88] # "CIDX"
+      FORMAT_VERSION_V1  = 1_u16
+      FORMAT_VERSION_V2  = 2_u16
+      FORMAT_VERSION_V3  = 3_u16
+      FORMAT_VERSION_V4  = 4_u16
+      VERSION            = FORMAT_VERSION_V4
+      DEFAULT_SBBF_FPP   =   0.01
+      DEFAULT_CHUNK_SIZE = 65_536
 
       # Column value hashing kind recorded per SBBF column in `.cidx` v3 so numeric
       # query literals (e.g. Int64 literal against Int32 column) hash with exact width
@@ -423,6 +428,9 @@ module Querious
       getter sbbf_kinds : Hash(String, SbbfValueKind)
       getter bloom_filters : Hash(String, BloomFilter)
       getter trigram_indexes : Hash(String, TrigramIndex)
+      getter chunk_size : Int32
+      getter num_chunks : Int32
+      getter chunk_sbbfs : Hash(String, Array(Querious::Bloom::SplitBlockBloomFilter))
 
       def initialize(
         @time_column : String? = nil,
@@ -434,7 +442,40 @@ module Querious
         @trigram_indexes : Hash(String, TrigramIndex) = {} of String => TrigramIndex,
         @sbbf_filters : Hash(String, Querious::Bloom::SplitBlockBloomFilter) = {} of String => Querious::Bloom::SplitBlockBloomFilter,
         @sbbf_kinds : Hash(String, SbbfValueKind) = {} of String => SbbfValueKind,
+        @chunk_size : Int32 = 0,
+        @num_chunks : Int32 = 0,
+        @chunk_sbbfs : Hash(String, Array(Querious::Bloom::SplitBlockBloomFilter)) = {} of String => Array(Querious::Bloom::SplitBlockBloomFilter),
       )
+      end
+
+      def has_chunk_sbbfs? : Bool
+        @num_chunks > 1 && !@chunk_sbbfs.empty?
+      end
+
+      # Verifies exact 1-to-1 chunk boundary alignment between this `.cidx` v4 index
+      # and a Vortex file's `chunk_ranges` before applying per-chunk SBBF pruning.
+      def matches_chunk_layout?(chunk_ranges : Array({Int64, Int64})) : Bool
+        return false unless has_chunk_sbbfs?
+        return false unless @chunk_size > 0 && chunk_ranges.size == @num_chunks
+        cs = @chunk_size.to_i64
+        rc = @row_count
+        ci = 0
+        while ci < @num_chunks
+          expected_start = ci.to_i64 * cs
+          expected_end = Math.min(expected_start + cs, rc)
+          rs, re = chunk_ranges[ci]
+          return false unless rs == expected_start && re == expected_end
+          ci += 1
+        end
+        true
+      end
+
+      # Returns chunk indices in `0...@num_chunks` where ALL conjunctive Bloom
+      # predicates in `filter` might match, or `nil` if this index has no per-chunk
+      # SBBFs (v1/v2/v3 or single-chunk file) or if `filter` has no evaluable Bloom
+      # predicates against `@chunk_sbbfs`.
+      def matching_chunks(filter : CompanionIndexFilter) : Array(Int32)?
+        filter.matching_chunks(self)
       end
 
       private struct CachedTrigramSlice
@@ -446,9 +487,10 @@ module Querious
         end
       end
 
-      # Builds a v3 `CompanionIndex` over `batch` using cache-line-aligned XXH64
-      # `SplitBlockBloomFilter`s for `bloom_cols`, adaptive `TrigramIndex`es for
-      # `trigram_cols`, and optional timestamp min/max bounds for `time_col`.
+      # Builds a v4 `CompanionIndex` over `batch` using cache-line-aligned XXH64
+      # `SplitBlockBloomFilter`s (file-level + per-chunk when `row_count > chunk_size > 0`)
+      # for `bloom_cols`, adaptive `TrigramIndex`es for `trigram_cols`, and optional
+      # timestamp min/max bounds for `time_col`.
       def self.build(
         batch : Columnar::RecordBatch,
         bloom_cols : Array(String),
@@ -459,6 +501,7 @@ module Querious
         precomputed_max_time_ns : Int64? = nil,
         has_precomputed_time_bounds : Bool = false,
         sbbf_fpp : Float64 = DEFAULT_SBBF_FPP,
+        chunk_size : Int32 = DEFAULT_CHUNK_SIZE,
       ) : CompanionIndex
         schema = batch.schema
         sel = batch.selection
@@ -532,8 +575,21 @@ module Querious
           end
         end
 
+        effective_chunk_size = chunk_size > 0 ? chunk_size : 0
+        num_chunks = if effective_chunk_size > 0 && row_count > 0
+                       (row_count + effective_chunk_size - 1) // effective_chunk_size
+                     else
+                       0
+                     end
+        build_chunks = num_chunks > 1
+
         sbbfs = Hash(String, Querious::Bloom::SplitBlockBloomFilter).new(initial_capacity: bloom_cols.size)
         sbbf_kinds = Hash(String, SbbfValueKind).new(initial_capacity: bloom_cols.size)
+        chunk_sbbfs = if build_chunks
+                        Hash(String, Array(Querious::Bloom::SplitBlockBloomFilter)).new(initial_capacity: bloom_cols.size)
+                      else
+                        {} of String => Array(Querious::Bloom::SplitBlockBloomFilter)
+                      end
         ndv = Math.max(row_count.to_i64, 64_i64)
         bloom_cols.each do |col_name|
           col_idx = schema.index_of?(col_name)
@@ -542,7 +598,20 @@ module Querious
           kind = SbbfValueKind.for_column(col)
           next if kind.unknown?
           sbbf = Querious::Bloom::SplitBlockBloomFilter.for_expected_ndv(ndv, sbbf_fpp)
-          sbbf.insert_column(col, sel)
+          if build_chunks
+            c_filters = Array(Querious::Bloom::SplitBlockBloomFilter).new(num_chunks)
+            num_chunks.times do |ci|
+              c_start = ci * effective_chunk_size
+              c_end = Math.min(c_start + effective_chunk_size, row_count)
+              c_ndv = Math.max((c_end - c_start).to_i64, 64_i64)
+              c_sbbf = Querious::Bloom::SplitBlockBloomFilter.for_expected_ndv(c_ndv, sbbf_fpp)
+              insert_column_range_dual(sbbf, c_sbbf, col, sel, c_start, c_end)
+              c_filters << c_sbbf
+            end
+            chunk_sbbfs[col_name] = c_filters
+          else
+            sbbf.insert_column(col, sel)
+          end
           sbbfs[col_name] = sbbf
           sbbf_kinds[col_name] = kind
         end
@@ -622,7 +691,265 @@ module Querious
           trigram_indexes: trigrams,
           sbbf_filters: sbbfs,
           sbbf_kinds: sbbf_kinds,
+          chunk_size: effective_chunk_size,
+          num_chunks: num_chunks,
+          chunk_sbbfs: chunk_sbbfs,
         )
+      end
+
+      # Single-pass XXH64 hashing over logical rows `[start_row, end_row)` into both
+      # the file-level SBBF and the current chunk's SBBF (zero extra allocations).
+      private def self.insert_column_range_dual(
+        file_sbbf : Querious::Bloom::SplitBlockBloomFilter,
+        chunk_sbbf : Querious::Bloom::SplitBlockBloomFilter,
+        col : Columnar::ColumnArray,
+        sel : Columnar::SelectionVector?,
+        start_row : Int32,
+        end_row : Int32,
+      ) : Nil
+        has_nulls = col.null_count > 0
+        if sel.nil? && !has_nulls
+          case col
+          when Columnar::Utf8ViewArray
+            r = start_row
+            limit = end_row &- 3
+            while r < limit
+              b0 = col.raw_bytes(r)
+              b1 = col.raw_bytes(r &+ 1)
+              b2 = col.raw_bytes(r &+ 2)
+              b3 = col.raw_bytes(r &+ 3)
+              h0 = Querious::Bloom::Hasher.xxh64_bytes(b0.to_unsafe, b0.size)
+              h1 = Querious::Bloom::Hasher.xxh64_bytes(b1.to_unsafe, b1.size)
+              h2 = Querious::Bloom::Hasher.xxh64_bytes(b2.to_unsafe, b2.size)
+              h3 = Querious::Bloom::Hasher.xxh64_bytes(b3.to_unsafe, b3.size)
+              file_sbbf.insert_hash(h0)
+              chunk_sbbf.insert_hash(h0)
+              file_sbbf.insert_hash(h1)
+              chunk_sbbf.insert_hash(h1)
+              file_sbbf.insert_hash(h2)
+              chunk_sbbf.insert_hash(h2)
+              file_sbbf.insert_hash(h3)
+              chunk_sbbf.insert_hash(h3)
+              r &+= 4
+            end
+            while r < end_row
+              raw = col.raw_bytes(r)
+              h = Querious::Bloom::Hasher.xxh64_bytes(raw.to_unsafe, raw.size)
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+              r &+= 1
+            end
+            return
+          when Columnar::BinaryViewArray
+            r = start_row
+            limit = end_row &- 3
+            while r < limit
+              b0 = col.raw_bytes(r)
+              b1 = col.raw_bytes(r &+ 1)
+              b2 = col.raw_bytes(r &+ 2)
+              b3 = col.raw_bytes(r &+ 3)
+              h0 = Querious::Bloom::Hasher.xxh64_bytes(b0.to_unsafe, b0.size)
+              h1 = Querious::Bloom::Hasher.xxh64_bytes(b1.to_unsafe, b1.size)
+              h2 = Querious::Bloom::Hasher.xxh64_bytes(b2.to_unsafe, b2.size)
+              h3 = Querious::Bloom::Hasher.xxh64_bytes(b3.to_unsafe, b3.size)
+              file_sbbf.insert_hash(h0)
+              chunk_sbbf.insert_hash(h0)
+              file_sbbf.insert_hash(h1)
+              chunk_sbbf.insert_hash(h1)
+              file_sbbf.insert_hash(h2)
+              chunk_sbbf.insert_hash(h2)
+              file_sbbf.insert_hash(h3)
+              chunk_sbbf.insert_hash(h3)
+              r &+= 4
+            end
+            while r < end_row
+              raw = col.raw_bytes(r)
+              h = Querious::Bloom::Hasher.xxh64_bytes(raw.to_unsafe, raw.size)
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+              r &+= 1
+            end
+            return
+          when Columnar::Int64Array
+            ptr = col.values_ptr
+            r = start_row
+            limit = end_row &- 3
+            while r < limit
+              h0 = Querious::Bloom::Hasher.xxh64_u64(ptr[r].to_u64!)
+              h1 = Querious::Bloom::Hasher.xxh64_u64(ptr[r &+ 1].to_u64!)
+              h2 = Querious::Bloom::Hasher.xxh64_u64(ptr[r &+ 2].to_u64!)
+              h3 = Querious::Bloom::Hasher.xxh64_u64(ptr[r &+ 3].to_u64!)
+              file_sbbf.insert_hash(h0)
+              chunk_sbbf.insert_hash(h0)
+              file_sbbf.insert_hash(h1)
+              chunk_sbbf.insert_hash(h1)
+              file_sbbf.insert_hash(h2)
+              chunk_sbbf.insert_hash(h2)
+              file_sbbf.insert_hash(h3)
+              chunk_sbbf.insert_hash(h3)
+              r &+= 4
+            end
+            while r < end_row
+              h = Querious::Bloom::Hasher.xxh64_u64(ptr[r].to_u64!)
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+              r &+= 1
+            end
+            return
+          when Columnar::UInt64Array
+            ptr = col.values_ptr
+            r = start_row
+            limit = end_row &- 3
+            while r < limit
+              h0 = Querious::Bloom::Hasher.xxh64_u64(ptr[r])
+              h1 = Querious::Bloom::Hasher.xxh64_u64(ptr[r &+ 1])
+              h2 = Querious::Bloom::Hasher.xxh64_u64(ptr[r &+ 2])
+              h3 = Querious::Bloom::Hasher.xxh64_u64(ptr[r &+ 3])
+              file_sbbf.insert_hash(h0)
+              chunk_sbbf.insert_hash(h0)
+              file_sbbf.insert_hash(h1)
+              chunk_sbbf.insert_hash(h1)
+              file_sbbf.insert_hash(h2)
+              chunk_sbbf.insert_hash(h2)
+              file_sbbf.insert_hash(h3)
+              chunk_sbbf.insert_hash(h3)
+              r &+= 4
+            end
+            while r < end_row
+              h = Querious::Bloom::Hasher.xxh64_u64(ptr[r])
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+              r &+= 1
+            end
+            return
+          when Columnar::Int32Array
+            ptr = col.values_ptr
+            r = start_row
+            limit = end_row &- 3
+            while r < limit
+              h0 = Querious::Bloom::Hasher.xxh64_u32(ptr[r].to_u32!)
+              h1 = Querious::Bloom::Hasher.xxh64_u32(ptr[r &+ 1].to_u32!)
+              h2 = Querious::Bloom::Hasher.xxh64_u32(ptr[r &+ 2].to_u32!)
+              h3 = Querious::Bloom::Hasher.xxh64_u32(ptr[r &+ 3].to_u32!)
+              file_sbbf.insert_hash(h0)
+              chunk_sbbf.insert_hash(h0)
+              file_sbbf.insert_hash(h1)
+              chunk_sbbf.insert_hash(h1)
+              file_sbbf.insert_hash(h2)
+              chunk_sbbf.insert_hash(h2)
+              file_sbbf.insert_hash(h3)
+              chunk_sbbf.insert_hash(h3)
+              r &+= 4
+            end
+            while r < end_row
+              h = Querious::Bloom::Hasher.xxh64_u32(ptr[r].to_u32!)
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+              r &+= 1
+            end
+            return
+          when Columnar::UInt32Array
+            ptr = col.values_ptr
+            r = start_row
+            limit = end_row &- 3
+            while r < limit
+              h0 = Querious::Bloom::Hasher.xxh64_u32(ptr[r])
+              h1 = Querious::Bloom::Hasher.xxh64_u32(ptr[r &+ 1])
+              h2 = Querious::Bloom::Hasher.xxh64_u32(ptr[r &+ 2])
+              h3 = Querious::Bloom::Hasher.xxh64_u32(ptr[r &+ 3])
+              file_sbbf.insert_hash(h0)
+              chunk_sbbf.insert_hash(h0)
+              file_sbbf.insert_hash(h1)
+              chunk_sbbf.insert_hash(h1)
+              file_sbbf.insert_hash(h2)
+              chunk_sbbf.insert_hash(h2)
+              file_sbbf.insert_hash(h3)
+              chunk_sbbf.insert_hash(h3)
+              r &+= 4
+            end
+            while r < end_row
+              h = Querious::Bloom::Hasher.xxh64_u32(ptr[r])
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+              r &+= 1
+            end
+            return
+          when Columnar::Float64Array
+            ptr = col.values_ptr.as(Pointer(UInt64))
+            r = start_row
+            limit = end_row &- 3
+            while r < limit
+              h0 = Querious::Bloom::Hasher.xxh64_u64(ptr[r])
+              h1 = Querious::Bloom::Hasher.xxh64_u64(ptr[r &+ 1])
+              h2 = Querious::Bloom::Hasher.xxh64_u64(ptr[r &+ 2])
+              h3 = Querious::Bloom::Hasher.xxh64_u64(ptr[r &+ 3])
+              file_sbbf.insert_hash(h0)
+              chunk_sbbf.insert_hash(h0)
+              file_sbbf.insert_hash(h1)
+              chunk_sbbf.insert_hash(h1)
+              file_sbbf.insert_hash(h2)
+              chunk_sbbf.insert_hash(h2)
+              file_sbbf.insert_hash(h3)
+              chunk_sbbf.insert_hash(h3)
+              r &+= 4
+            end
+            while r < end_row
+              h = Querious::Bloom::Hasher.xxh64_u64(ptr[r])
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+              r &+= 1
+            end
+            return
+          when Columnar::Float32Array
+            ptr = col.values_ptr.as(Pointer(UInt32))
+            r = start_row
+            limit = end_row &- 3
+            while r < limit
+              h0 = Querious::Bloom::Hasher.xxh64_u32(ptr[r])
+              h1 = Querious::Bloom::Hasher.xxh64_u32(ptr[r &+ 1])
+              h2 = Querious::Bloom::Hasher.xxh64_u32(ptr[r &+ 2])
+              h3 = Querious::Bloom::Hasher.xxh64_u32(ptr[r &+ 3])
+              file_sbbf.insert_hash(h0)
+              chunk_sbbf.insert_hash(h0)
+              file_sbbf.insert_hash(h1)
+              chunk_sbbf.insert_hash(h1)
+              file_sbbf.insert_hash(h2)
+              chunk_sbbf.insert_hash(h2)
+              file_sbbf.insert_hash(h3)
+              chunk_sbbf.insert_hash(h3)
+              r &+= 4
+            end
+            while r < end_row
+              h = Querious::Bloom::Hasher.xxh64_u32(ptr[r])
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+              r &+= 1
+            end
+            return
+          end
+        end
+
+        if s = sel
+          s_ptr = s.indices_ptr
+          r = start_row
+          while r < end_row
+            phys = s_ptr[r].to_i32
+            if h = Querious::Bloom::Hasher.hash_column_row(col, phys)
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+            end
+            r &+= 1
+          end
+        else
+          r = start_row
+          while r < end_row
+            if h = Querious::Bloom::Hasher.hash_column_row(col, r)
+              file_sbbf.insert_hash(h)
+              chunk_sbbf.insert_hash(h)
+            end
+            r &+= 1
+          end
+        end
       end
 
       def has_bloom_filter?(col : String) : Bool
@@ -749,8 +1076,8 @@ module Querious
         compiled.might_match?(self, check_time: check_time)
       end
 
-      def write_to(io : IO, version : UInt16 = FORMAT_VERSION_V3) : Nil
-        unless version == FORMAT_VERSION_V1 || version == FORMAT_VERSION_V2 || version == FORMAT_VERSION_V3
+      def write_to(io : IO, version : UInt16 = FORMAT_VERSION_V4) : Nil
+        unless version == FORMAT_VERSION_V1 || version == FORMAT_VERSION_V2 || version == FORMAT_VERSION_V3 || version == FORMAT_VERSION_V4
           raise ArgumentError.new("Unsupported CompanionIndex write version #{version}")
         end
 
@@ -780,7 +1107,7 @@ module Querious
           io.write_byte(0_u8)
         end
 
-        if version == FORMAT_VERSION_V3
+        if version >= FORMAT_VERSION_V3
           io.write_bytes(@sbbf_filters.size.to_u32, IO::ByteFormat::LittleEndian)
           @sbbf_filters.each do |col, sbbf|
             write_string(io, col)
@@ -803,9 +1130,32 @@ module Querious
           write_string(io, col)
           ti.write_to(io)
         end
+
+        if version == FORMAT_VERSION_V4
+          io.write_bytes(@chunk_size.to_i32, IO::ByteFormat::LittleEndian)
+          io.write_bytes(@num_chunks.to_u32, IO::ByteFormat::LittleEndian)
+          if @num_chunks > 1 && !@chunk_sbbfs.empty?
+            io.write_bytes(@chunk_sbbfs.size.to_u32, IO::ByteFormat::LittleEndian)
+            @chunk_sbbfs.each do |col, c_filters|
+              if c_filters.size != @num_chunks
+                raise ArgumentError.new(
+                  "CompanionIndex chunk_sbbfs[#{col.inspect}] size #{c_filters.size} != num_chunks #{@num_chunks}"
+                )
+              end
+              write_string(io, col)
+              c_filters.each do |sbbf|
+                raw = sbbf.to_bytes
+                io.write_bytes(raw.size.to_u32, IO::ByteFormat::LittleEndian)
+                io.write(raw)
+              end
+            end
+          else
+            io.write_bytes(0_u32, IO::ByteFormat::LittleEndian)
+          end
+        end
       end
 
-      def to_bytes(version : UInt16 = FORMAT_VERSION_V3) : Bytes
+      def to_bytes(version : UInt16 = FORMAT_VERSION_V4) : Bytes
         io = IO::Memory.new
         write_to(io, version: version)
         io.to_slice
@@ -817,7 +1167,7 @@ module Querious
         raise Error.new("Invalid CompanionIndex magic header") unless magic.to_slice == MAGIC
 
         version = io.read_bytes(UInt16, IO::ByteFormat::LittleEndian)
-        unless version == FORMAT_VERSION_V1 || version == FORMAT_VERSION_V2 || version == FORMAT_VERSION_V3
+        unless version == FORMAT_VERSION_V1 || version == FORMAT_VERSION_V2 || version == FORMAT_VERSION_V3 || version == FORMAT_VERSION_V4
           raise Error.new("Unsupported CompanionIndex version #{version}")
         end
 
@@ -831,7 +1181,7 @@ module Querious
         sbbfs = {} of String => Querious::Bloom::SplitBlockBloomFilter
         sbbf_kinds = {} of String => SbbfValueKind
 
-        if version == FORMAT_VERSION_V3
+        if version >= FORMAT_VERSION_V3
           sbbf_count = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
           if sbbf_count > 0
             sbbfs = Hash(String, Querious::Bloom::SplitBlockBloomFilter).new(initial_capacity: sbbf_count)
@@ -842,19 +1192,7 @@ module Querious
             kind_byte = io.read_byte || raise Error.new("Unexpected EOF reading CompanionIndex SBBF kind")
             kind = SbbfValueKind.from_value?(kind_byte) || SbbfValueKind::Unknown
             byte_len = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
-            sbbf_bytes = if io.is_a?(IO::Memory)
-                           pos = io.pos
-                           if pos < 0 || byte_len < 0 || pos + byte_len > io.bytesize
-                             raise Error.new("Unexpected EOF reading CompanionIndex SBBF payload")
-                           end
-                           slice = io.to_slice[pos, byte_len]
-                           io.seek(byte_len, IO::Seek::Current)
-                           slice
-                         else
-                           buf = Bytes.new(byte_len)
-                           io.read_fully(buf) if byte_len > 0
-                           buf
-                         end
+            sbbf_bytes = read_payload_slice(io, byte_len, "CompanionIndex SBBF payload")
             sbbfs[col] = Querious::Bloom::SplitBlockBloomFilter.from_bytes(sbbf_bytes)
             sbbf_kinds[col] = kind
           end
@@ -874,6 +1212,30 @@ module Querious
           trigrams[col] = TrigramIndex.read_from(io)
         end
 
+        chunk_size = 0
+        num_chunks = 0
+        chunk_sbbfs = {} of String => Array(Querious::Bloom::SplitBlockBloomFilter)
+
+        if version == FORMAT_VERSION_V4
+          chunk_size = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+          num_chunks = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
+          chunk_col_count = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
+          if chunk_col_count > 0
+            raise Error.new("Invalid CompanionIndex v4 chunk count #{num_chunks}") if num_chunks <= 0
+            chunk_sbbfs = Hash(String, Array(Querious::Bloom::SplitBlockBloomFilter)).new(initial_capacity: chunk_col_count)
+            chunk_col_count.times do
+              col = read_string(io)
+              c_filters = Array(Querious::Bloom::SplitBlockBloomFilter).new(num_chunks)
+              num_chunks.times do
+                byte_len = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
+                sbbf_bytes = read_payload_slice(io, byte_len, "CompanionIndex chunk SBBF payload")
+                c_filters << Querious::Bloom::SplitBlockBloomFilter.from_bytes(sbbf_bytes)
+              end
+              chunk_sbbfs[col] = c_filters
+            end
+          end
+        end
+
         new(
           time_column: time_col,
           min_time_ns: min_time,
@@ -884,6 +1246,9 @@ module Querious
           trigram_indexes: trigrams,
           sbbf_filters: sbbfs,
           sbbf_kinds: sbbf_kinds,
+          chunk_size: chunk_size,
+          num_chunks: num_chunks,
+          chunk_sbbfs: chunk_sbbfs,
         )
       end
 
@@ -976,6 +1341,25 @@ module Querious
         b = io.read_byte || raise Error.new("Unexpected EOF reading CompanionIndex flag")
         b != 0_u8
       end
+
+      private def self.read_payload_slice(io : IO, byte_len : Int32, label : String) : Bytes
+        if byte_len < 0
+          raise Error.new("Invalid negative length reading #{label}")
+        end
+        if io.is_a?(IO::Memory)
+          pos = io.pos
+          if pos < 0 || pos + byte_len > io.bytesize
+            raise Error.new("Unexpected EOF reading #{label}")
+          end
+          slice = io.to_slice[pos, byte_len]
+          io.seek(byte_len, IO::Seek::Current)
+          slice
+        else
+          buf = Bytes.new(byte_len)
+          io.read_fully(buf) if byte_len > 0
+          buf
+        end
+      end
     end
 
     # Pre-compiled predicate evaluator for `CompanionIndex` pruning across many cold files.
@@ -1049,6 +1433,29 @@ module Querious
         end
       end
 
+      private struct InPred
+        getter col : String
+        getter items : Array(EqPred)
+
+        def initialize(@col : String, @items : Array(EqPred))
+        end
+      end
+
+      private struct OrBloomBranch
+        getter eq_preds : Array(EqPred)
+        getter in_preds : Array(InPred)
+
+        def initialize(@eq_preds : Array(EqPred), @in_preds : Array(InPred))
+        end
+      end
+
+      private struct OrBloomPred
+        getter branches : Array(OrBloomBranch)
+
+        def initialize(@branches : Array(OrBloomBranch))
+        end
+      end
+
       private struct TrigramPred
         getter col : String
         getter match_all : Bool
@@ -1060,21 +1467,29 @@ module Querious
 
       @time_preds : Array(TimePred)
       @eq_preds : Array(EqPred)
+      @in_preds : Array(InPred)
+      @or_bloom_preds : Array(OrBloomPred)
       @trigram_preds : Array(TrigramPred)
 
       def initialize(
         @time_preds : Array(TimePred),
         @eq_preds : Array(EqPred),
         @trigram_preds : Array(TrigramPred),
+        @in_preds : Array(InPred) = [] of InPred,
+        @or_bloom_preds : Array(OrBloomPred) = [] of OrBloomPred,
       )
       end
 
       def empty? : Bool
-        @time_preds.empty? && @eq_preds.empty? && @trigram_preds.empty?
+        @time_preds.empty? && !has_bloom_or_trigram_predicates?
+      end
+
+      def has_bloom_predicates? : Bool
+        !@eq_preds.empty? || !@in_preds.empty? || !@or_bloom_preds.empty?
       end
 
       def has_bloom_or_trigram_predicates? : Bool
-        !@eq_preds.empty? || !@trigram_preds.empty?
+        has_bloom_predicates? || !@trigram_preds.empty?
       end
 
       def has_time_predicates? : Bool
@@ -1090,12 +1505,20 @@ module Querious
       def self.compile(filters : Array(LogicalExpr), time_column : String? = nil) : CompanionIndexFilter
         time_preds = [] of TimePred
         eq_preds = [] of EqPred
+        in_preds = [] of InPred
+        or_bloom_preds = [] of OrBloomPred
         trigram_preds = [] of TrigramPred
 
         filters.each do |filter|
           each_conjunct(filter) do |conj|
             case conj
             when BinaryExpr
+              if conj.op.or?
+                if obp = compile_or_bloom_pred(conj)
+                  or_bloom_preds << obp
+                end
+                next
+              end
               next unless conj.op.comparison?
               col_name, op, lit = extract_col_op_lit(conj)
               next unless col_name && op && lit
@@ -1109,6 +1532,10 @@ module Querious
 
               if op.eq?
                 eq_preds << compile_eq_pred(col_name, lit)
+              end
+            when InListExpr
+              if ip = compile_in_pred(conj)
+                in_preds << ip
               end
             when LikeExpr
               next if conj.negated?
@@ -1159,7 +1586,7 @@ module Querious
           end
         end
 
-        new(time_preds, eq_preds, trigram_preds)
+        new(time_preds, eq_preds, trigram_preds, in_preds: in_preds, or_bloom_preds: or_bloom_preds)
       end
 
       def might_match?(cidx : CompanionIndex, check_time : Bool = true) : Bool
@@ -1173,8 +1600,8 @@ module Querious
           end
         end
 
-        # 2. Equality pruning: SBBF (branchless NEON, pre-computed XXH64) -> legacy BloomFilter -> Trigram
-        unless @eq_preds.empty?
+        # 2. Equality / IN / OR Bloom pruning: SBBF (branchless NEON, pre-computed XXH64) -> legacy BloomFilter -> Trigram
+        if has_bloom_predicates?
           sbbfs = cidx.sbbf_filters
           sbbf_kinds = cidx.sbbf_kinds
           legacy_blooms = cidx.bloom_filters
@@ -1197,6 +1624,22 @@ module Querious
                 return false unless ti.might_contain_hashes?(hashes)
               end
             end
+          end
+
+          @in_preds.each do |ip|
+            return false unless file_matches_in?(ip, sbbfs, sbbf_kinds, legacy_blooms)
+          end
+
+          @or_bloom_preds.each do |op|
+            next unless or_pred_evaluable_on_file?(op, sbbfs, legacy_blooms)
+            any_branch = false
+            op.branches.each do |br|
+              if file_branch_matches?(br, sbbfs, sbbf_kinds, legacy_blooms)
+                any_branch = true
+                break
+              end
+            end
+            return false unless any_branch
           end
         end
 
@@ -1223,6 +1666,249 @@ module Querious
           end
         end
 
+        true
+      end
+
+      # Returns the chunk indices `0...cidx.num_chunks` where ALL conjunctive Bloom
+      # predicates (`=`, `IN (...)`, and fully-Bloom-evaluable `OR`s) might match, or
+      # `nil` if `cidx` lacks per-chunk SBBFs (v1/v2/v3 or single-chunk file) or if
+      # no Bloom predicate applies to `cidx`'s per-chunk SBBFs.
+      #
+      # Zero heap allocations on the probe fast path beyond the small result array.
+      def matching_chunks(cidx : CompanionIndex) : Array(Int32)?
+        return nil unless cidx.has_chunk_sbbfs?
+        return nil unless has_bloom_predicates?
+
+        num_chunks = cidx.num_chunks
+        chunk_sbbfs = cidx.chunk_sbbfs
+        sbbf_kinds = cidx.sbbf_kinds
+
+        # Ultra-fast path: single equality predicate `col = lit` (e.g. `WHERE trace_id = '...'`)
+        if @eq_preds.size == 1 && @in_preds.empty? && @or_bloom_preds.empty?
+          ep = @eq_preds[0]
+          chunks = chunk_sbbfs[ep.col]?
+          return nil unless chunks
+          kind = sbbf_kinds[ep.col]? || CompanionIndex::SbbfValueKind::Unknown
+          chunks_ptr = chunks.to_unsafe
+          result = Array(Int32).new(Math.min(num_chunks, 4))
+          ci = 0
+          while ci < num_chunks
+            result << ci if sbbf_matches_eq?(chunks_ptr[ci], kind, ep)
+            ci += 1
+          end
+          return result
+        end
+
+        # Fast path: single `col IN (...)` predicate
+        if @in_preds.size == 1 && @eq_preds.empty? && @or_bloom_preds.empty?
+          ip = @in_preds[0]
+          chunks = chunk_sbbfs[ip.col]?
+          return nil unless chunks
+          kind = sbbf_kinds[ip.col]? || CompanionIndex::SbbfValueKind::Unknown
+          chunks_ptr = chunks.to_unsafe
+          result = Array(Int32).new(Math.min(num_chunks, 4))
+          ci = 0
+          while ci < num_chunks
+            sbbf = chunks_ptr[ci]
+            matched = false
+            ip.items.each do |ep|
+              if sbbf_matches_eq?(sbbf, kind, ep)
+                matched = true
+                break
+              end
+            end
+            result << ci if matched
+            ci += 1
+          end
+          return result
+        end
+
+        # General path: check that at least one conjunctive predicate applies to chunk_sbbfs
+        any_applied = false
+        @eq_preds.each do |ep|
+          if chunk_sbbfs.has_key?(ep.col)
+            any_applied = true
+            break
+          end
+        end
+        unless any_applied
+          @in_preds.each do |ip|
+            if chunk_sbbfs.has_key?(ip.col)
+              any_applied = true
+              break
+            end
+          end
+        end
+        unless any_applied
+          @or_bloom_preds.each do |op|
+            if or_pred_evaluable_on_chunks?(op, chunk_sbbfs)
+              any_applied = true
+              break
+            end
+          end
+        end
+        return nil unless any_applied
+
+        result = Array(Int32).new(Math.min(num_chunks, 4))
+        ci = 0
+        while ci < num_chunks
+          keep = true
+
+          @eq_preds.each do |ep|
+            if chunks = chunk_sbbfs[ep.col]?
+              kind = sbbf_kinds[ep.col]? || CompanionIndex::SbbfValueKind::Unknown
+              unless sbbf_matches_eq?(chunks.to_unsafe[ci], kind, ep)
+                keep = false
+                break
+              end
+            end
+          end
+
+          if keep && !@in_preds.empty?
+            @in_preds.each do |ip|
+              if chunks = chunk_sbbfs[ip.col]?
+                kind = sbbf_kinds[ip.col]? || CompanionIndex::SbbfValueKind::Unknown
+                sbbf = chunks.to_unsafe[ci]
+                any_item = false
+                ip.items.each do |ep|
+                  if sbbf_matches_eq?(sbbf, kind, ep)
+                    any_item = true
+                    break
+                  end
+                end
+                unless any_item
+                  keep = false
+                  break
+                end
+              end
+            end
+          end
+
+          if keep && !@or_bloom_preds.empty?
+            @or_bloom_preds.each do |op|
+              next unless or_pred_evaluable_on_chunks?(op, chunk_sbbfs)
+              any_branch = false
+              op.branches.each do |br|
+                if chunk_branch_matches?(br, ci, chunk_sbbfs, sbbf_kinds)
+                  any_branch = true
+                  break
+                end
+              end
+              unless any_branch
+                keep = false
+                break
+              end
+            end
+          end
+
+          result << ci if keep
+          ci += 1
+        end
+        result
+      end
+
+      private def file_matches_in?(
+        ip : InPred,
+        sbbfs : Hash(String, Querious::Bloom::SplitBlockBloomFilter),
+        sbbf_kinds : Hash(String, CompanionIndex::SbbfValueKind),
+        legacy_blooms : Hash(String, CompanionIndex::BloomFilter),
+      ) : Bool
+        if sbbf = sbbfs[ip.col]?
+          kind = sbbf_kinds[ip.col]? || CompanionIndex::SbbfValueKind::Unknown
+          ip.items.each do |ep|
+            return true if sbbf_matches_eq?(sbbf, kind, ep)
+          end
+          return false
+        elsif bf = legacy_blooms[ip.col]?
+          ip.items.each do |ep|
+            if ls = ep.legacy_str
+              return true if bf.might_contain?(ls)
+            elsif raw_b = ep.lit.value.as?(Bytes)
+              return true if bf.might_contain?(raw_b)
+            else
+              return true
+            end
+          end
+          return false
+        end
+        true
+      end
+
+      private def or_pred_evaluable_on_file?(
+        op : OrBloomPred,
+        sbbfs : Hash(String, Querious::Bloom::SplitBlockBloomFilter),
+        legacy_blooms : Hash(String, CompanionIndex::BloomFilter),
+      ) : Bool
+        op.branches.each do |br|
+          has_idx = br.eq_preds.any? { |ep| sbbfs.has_key?(ep.col) || legacy_blooms.has_key?(ep.col) } ||
+                    br.in_preds.any? { |ip| sbbfs.has_key?(ip.col) || legacy_blooms.has_key?(ip.col) }
+          return false unless has_idx
+        end
+        true
+      end
+
+      private def file_branch_matches?(
+        br : OrBloomBranch,
+        sbbfs : Hash(String, Querious::Bloom::SplitBlockBloomFilter),
+        sbbf_kinds : Hash(String, CompanionIndex::SbbfValueKind),
+        legacy_blooms : Hash(String, CompanionIndex::BloomFilter),
+      ) : Bool
+        br.eq_preds.each do |ep|
+          if sbbf = sbbfs[ep.col]?
+            kind = sbbf_kinds[ep.col]? || CompanionIndex::SbbfValueKind::Unknown
+            return false unless sbbf_matches_eq?(sbbf, kind, ep)
+          elsif bf = legacy_blooms[ep.col]?
+            if ls = ep.legacy_str
+              return false unless bf.might_contain?(ls)
+            elsif raw_b = ep.lit.value.as?(Bytes)
+              return false unless bf.might_contain?(raw_b)
+            end
+          end
+        end
+        br.in_preds.each do |ip|
+          return false unless file_matches_in?(ip, sbbfs, sbbf_kinds, legacy_blooms)
+        end
+        true
+      end
+
+      private def or_pred_evaluable_on_chunks?(
+        op : OrBloomPred,
+        chunk_sbbfs : Hash(String, Array(Querious::Bloom::SplitBlockBloomFilter)),
+      ) : Bool
+        op.branches.each do |br|
+          has_idx = br.eq_preds.any? { |ep| chunk_sbbfs.has_key?(ep.col) } ||
+                    br.in_preds.any? { |ip| chunk_sbbfs.has_key?(ip.col) }
+          return false unless has_idx
+        end
+        true
+      end
+
+      private def chunk_branch_matches?(
+        br : OrBloomBranch,
+        ci : Int32,
+        chunk_sbbfs : Hash(String, Array(Querious::Bloom::SplitBlockBloomFilter)),
+        sbbf_kinds : Hash(String, CompanionIndex::SbbfValueKind),
+      ) : Bool
+        br.eq_preds.each do |ep|
+          if chunks = chunk_sbbfs[ep.col]?
+            kind = sbbf_kinds[ep.col]? || CompanionIndex::SbbfValueKind::Unknown
+            return false unless sbbf_matches_eq?(chunks.to_unsafe[ci], kind, ep)
+          end
+        end
+        br.in_preds.each do |ip|
+          if chunks = chunk_sbbfs[ip.col]?
+            kind = sbbf_kinds[ip.col]? || CompanionIndex::SbbfValueKind::Unknown
+            sbbf = chunks.to_unsafe[ci]
+            any_item = false
+            ip.items.each do |ep|
+              if sbbf_matches_eq?(sbbf, kind, ep)
+                any_item = true
+                break
+              end
+            end
+            return false unless any_item
+          end
+        end
         true
       end
 
@@ -1396,6 +2082,70 @@ module Querious
           i += 1
         end
         groups
+      end
+
+      private def self.compile_in_pred(conj : InListExpr) : InPred?
+        return nil if conj.negated?
+        col_expr = conj.expr.as?(ColumnExpr)
+        return nil unless col_expr
+        return nil if conj.list.empty?
+
+        items = Array(EqPred).new(conj.list.size)
+        conj.list.each do |item|
+          lit_expr = item.as?(LiteralExpr)
+          return nil unless lit_expr
+          lit = lit_expr.value
+          return nil if lit.null?
+          items << compile_eq_pred(col_expr.name, lit)
+        end
+        InPred.new(col_expr.name, items)
+      end
+
+      private def self.compile_or_bloom_pred(expr : BinaryExpr) : OrBloomPred?
+        branches = [] of OrBloomBranch
+        all_bloomable = true
+        each_disjunct(expr) do |branch_expr|
+          b_eq = [] of EqPred
+          b_in = [] of InPred
+          each_conjunct(branch_expr) do |b_conj|
+            case b_conj
+            when BinaryExpr
+              if b_conj.op.eq?
+                col_name, op, lit = extract_col_op_lit(b_conj)
+                if col_name && op && lit && !lit.null?
+                  b_eq << compile_eq_pred(col_name, lit)
+                end
+              end
+            when InListExpr
+              if ip = compile_in_pred(b_conj)
+                b_in << ip
+              end
+            end
+          end
+          if b_eq.empty? && b_in.empty?
+            all_bloomable = false
+            break
+          end
+          branches << OrBloomBranch.new(b_eq, b_in)
+        end
+        return nil unless all_bloomable && !branches.empty?
+        OrBloomPred.new(branches)
+      end
+
+      private def self.each_disjunct(expr : LogicalExpr, &) : Nil
+        unless expr.is_a?(BinaryExpr) && expr.op.or?
+          yield expr
+          return
+        end
+        stack = [expr.right, expr.left]
+        while cur = stack.pop?
+          if cur.is_a?(BinaryExpr) && cur.op.or?
+            stack << cur.right
+            stack << cur.left
+          else
+            yield cur
+          end
+        end
       end
 
       private def self.each_conjunct(expr : LogicalExpr, &) : Nil

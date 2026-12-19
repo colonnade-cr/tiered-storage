@@ -56,16 +56,21 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           cidx.sbbf_filters.has_key?("status_code").should be_true
           cidx.bloom_filters.should be_empty
 
-          # Header version must be FORMAT_VERSION_V3 (3)
+          # Default header version must be FORMAT_VERSION_V4 (4); explicit v3 also round-trips cleanly
           raw = cidx.to_bytes
           raw[0, 4].should eq(Querious::Tiered::CompanionIndex::MAGIC)
-          IO::ByteFormat::LittleEndian.decode(UInt16, raw[4, 2]).should eq(Querious::Tiered::CompanionIndex::FORMAT_VERSION_V3)
+          IO::ByteFormat::LittleEndian.decode(UInt16, raw[4, 2]).should eq(Querious::Tiered::CompanionIndex::FORMAT_VERSION_V4)
 
-          # Round-trip via both from_bytes and read_from
+          raw_v3 = cidx.to_bytes(version: Querious::Tiered::CompanionIndex::FORMAT_VERSION_V3)
+          IO::ByteFormat::LittleEndian.decode(UInt16, raw_v3[4, 2]).should eq(Querious::Tiered::CompanionIndex::FORMAT_VERSION_V3)
+
+          # Round-trip via both from_bytes and read_from (v4 and legacy v3)
           restored = Querious::Tiered::CompanionIndex.from_bytes(raw)
           restored_io = Querious::Tiered::CompanionIndex.read_from(IO::Memory.new(raw, writable: false))
+          restored_v3 = Querious::Tiered::CompanionIndex.from_bytes(raw_v3)
+          restored_v3.has_chunk_sbbfs?.should be_false
 
-          [restored, restored_io].each do |idx|
+          [restored, restored_io, restored_v3].each do |idx|
             idx.sbbf_filters.size.should eq(3)
             idx.bloom_filters.should be_empty
             idx.row_count.should eq(256_i64)
@@ -1250,6 +1255,436 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             err = done.receive
             raise err if err
           end
+        ensure
+          tbl.release
+        end
+      end
+    end
+  end
+
+  describe "CompanionIndex v4 Per-Chunk SBBF Pruning (.cidx v4)" do
+    it "round-trips v4 multi-chunk and single-chunk indexes and remains backwards-compatible with v1/v2/v3" do
+      with_checked_pool do |pool|
+        schema = make_v3_schema
+
+        # 1. Single-chunk v4 file (256 rows < 65_536 chunk_size): no redundant chunk_sbbfs written
+        small_batch = make_v3_batch(schema, pool, 0, 256)
+        begin
+          small_cidx = Querious::Tiered::CompanionIndex.build(
+            small_batch,
+            bloom_cols: ["trace_id", "status_code"],
+            trigram_cols: ["body"],
+            time_col: "ts",
+            file_size_bytes: 4096_i64,
+            chunk_size: 65_536,
+          )
+          small_cidx.chunk_size.should eq(65_536)
+          small_cidx.num_chunks.should eq(1)
+          small_cidx.has_chunk_sbbfs?.should be_false
+          small_cidx.chunk_sbbfs.should be_empty
+
+          small_raw = small_cidx.to_bytes
+          IO::ByteFormat::LittleEndian.decode(UInt16, small_raw[4, 2]).should eq(Querious::Tiered::CompanionIndex::FORMAT_VERSION_V4)
+          small_rt = Querious::Tiered::CompanionIndex.from_bytes(small_raw)
+          small_rt.chunk_size.should eq(65_536)
+          small_rt.num_chunks.should eq(1)
+          small_rt.has_chunk_sbbfs?.should be_false
+          f_eq = Querious::Tiered::CompanionIndexFilter.compile([Querious.col("trace_id").eq("trace-00000010")])
+          small_rt.matching_chunks(f_eq).should be_nil
+        ensure
+          small_batch.release
+        end
+
+        # 2. Multi-chunk v4 file (10,000 rows with chunk_size = 2,500 -> 4 chunks)
+        multi_batch = make_v3_batch(schema, pool, 0, 10_000)
+        begin
+          multi_cidx = Querious::Tiered::CompanionIndex.build(
+            multi_batch,
+            bloom_cols: ["trace_id", "latency_ms", "status_code"],
+            trigram_cols: ["body"],
+            time_col: "ts",
+            file_size_bytes: 65_536_i64,
+            chunk_size: 2_500,
+          )
+          multi_cidx.chunk_size.should eq(2_500)
+          multi_cidx.num_chunks.should eq(4)
+          multi_cidx.has_chunk_sbbfs?.should be_true
+          multi_cidx.chunk_sbbfs["trace_id"].size.should eq(4)
+          multi_cidx.chunk_sbbfs["latency_ms"].size.should eq(4)
+          multi_cidx.chunk_sbbfs["status_code"].size.should eq(4)
+
+          raw_v4 = multi_cidx.to_bytes
+          IO::ByteFormat::LittleEndian.decode(UInt16, raw_v4[4, 2]).should eq(Querious::Tiered::CompanionIndex::FORMAT_VERSION_V4)
+
+          rt_mem = Querious::Tiered::CompanionIndex.from_bytes(raw_v4)
+          rt_io = Querious::Tiered::CompanionIndex.read_from(IO::Memory.new(raw_v4, writable: false))
+          [rt_mem, rt_io].each do |idx|
+            idx.chunk_size.should eq(2_500)
+            idx.num_chunks.should eq(4)
+            idx.has_chunk_sbbfs?.should be_true
+            idx.chunk_sbbfs["trace_id"].size.should eq(4)
+
+            # Row 5_123 lives strictly in chunk 2 (5000...7500)
+            f_pt = Querious::Tiered::CompanionIndexFilter.compile([Querious.col("trace_id").eq(sprintf("trace-%08x", 5_123))])
+            hits = idx.matching_chunks(f_pt)
+            hits.should_not be_nil
+            hits.not_nil!.should contain(2)
+            hits.not_nil!.size.should be <= 2
+
+            # Absent trace_id -> empty chunk list
+            f_miss = Querious::Tiered::CompanionIndexFilter.compile([Querious.col("trace_id").eq("trace-nonexistent-xyz")])
+            idx.matching_chunks(f_miss).should eq([] of Int32)
+
+            # No Bloom predicates -> returns nil
+            f_time = Querious::Tiered::CompanionIndexFilter.compile([Querious.col("ts") > 0_i64], time_column: "ts")
+            idx.matching_chunks(f_time).should be_nil
+
+            # Unindexed column equality -> returns nil
+            f_unidx = Querious::Tiered::CompanionIndexFilter.compile([Querious.col("service").eq("svc-1")])
+            idx.matching_chunks(f_unidx).should be_nil
+          end
+
+          # 3. Backwards-compatible v1/v2/v3 reading: matching_chunks returns nil, file-level works
+          raw_v3 = multi_cidx.to_bytes(version: Querious::Tiered::CompanionIndex::FORMAT_VERSION_V3)
+          IO::ByteFormat::LittleEndian.decode(UInt16, raw_v3[4, 2]).should eq(Querious::Tiered::CompanionIndex::FORMAT_VERSION_V3)
+          rt_v3 = Querious::Tiered::CompanionIndex.from_bytes(raw_v3)
+          rt_v3.has_chunk_sbbfs?.should be_false
+          rt_v3.chunk_size.should eq(0)
+          rt_v3.num_chunks.should eq(0)
+          f_pt = Querious::Tiered::CompanionIndexFilter.compile([Querious.col("trace_id").eq(sprintf("trace-%08x", 5_123))])
+          rt_v3.matching_chunks(f_pt).should be_nil
+          rt_v3.matches_filter?(f_pt).should be_true
+
+          bf = Querious::Tiered::CompanionIndex::BloomFilter.for_items(64)
+          bf.add("legacy-trace")
+          legacy_idx = Querious::Tiered::CompanionIndex.new(
+            time_column: "ts",
+            row_count: 100_i64,
+            bloom_filters: {"trace_id" => bf},
+          )
+          [Querious::Tiered::CompanionIndex::FORMAT_VERSION_V1, Querious::Tiered::CompanionIndex::FORMAT_VERSION_V2].each do |ver|
+            rt_legacy = Querious::Tiered::CompanionIndex.from_bytes(legacy_idx.to_bytes(version: ver))
+            rt_legacy.has_chunk_sbbfs?.should be_false
+            rt_legacy.matching_chunks(f_pt).should be_nil
+            rt_legacy.bloom_might_contain?("trace_id", "legacy-trace").should be_true
+          end
+        ensure
+          multi_batch.release
+        end
+      end
+    end
+
+    it "prunes 3 of 4 chunks on a 200,000-row cold Vortex file for = and IN, finds every chunk boundary row, and handles OR soundly with zero leaks" do
+      tmp_dir = File.tempname("querious_cidx_v4_200k")
+      Dir.mkdir_p(tmp_dir)
+      begin
+        with_checked_pool do |pool|
+          store = Querious::IOStore::LocalObjectStore.new(tmp_dir, durable: false)
+          schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
+            Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+            Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+            Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+            Querious::Columnar::Field.new("chunk_tag", Querious::Columnar::DataType.int32, nullable: false),
+          ])
+          cfg = Querious::Tiered::TieredConfig.new(
+            table_name: "cold_v4_spans",
+            node_id: "v4-node-1",
+            time_column: "ts",
+            bloom_columns: ["trace_id", "chunk_tag"],
+            sort_columns: ["ts"],
+            cold_format: Querious::Tiered::ColdFormat::Vortex,
+            use_manifest: true,
+            write_companion_index: true,
+            write_fts_index: false,
+            enable_mmap: true,
+          )
+          tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          session.register_table("cold_v4_spans", tbl)
+
+          begin
+            # Build 200,000 rows in 2 intentionally out-of-order batches to verify sort + Vortex 65_536 chunk alignment!
+            n_total = 200_000
+            build_range = ->(start_idx : Int32, count : Int32) : Querious::Columnar::RecordBatch {
+              ts = Array(Int64).new(count) { |i| 1_700_000_000_000_000_000_i64 + (start_idx + i).to_i64 * 1_000_000_i64 }
+              tids = Array(String).new(count) { |i| sprintf("tr-%08d-%08x", start_idx + i, (start_idx + i).to_u32 &* 0x9e3779b1_u32) }
+              svcs = Array(String).new(count) { |i| "svc-#{(start_idx + i) % 8}" }
+              lats = Array(Int64).new(count) { |i| ((start_idx + i) % 1000).to_i64 }
+              # chunk_tag matches the exact post-sort 65,536-row chunk index (0, 1, 2, 3)
+              tags = Array(Int32).new(count) { |i| (start_idx + i) // 65_536 }
+              Querious::Columnar::RecordBatch.new(schema, [
+                Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+                Querious::Columnar::Utf8ViewArray.from_values(tids, pool: pool),
+                Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
+                Querious::Columnar::Int64Array.from_values(lats, pool: pool),
+                Querious::Columnar::Int32Array.from_values(tags, pool: pool),
+              ] of Querious::Columnar::ColumnArray)
+            }
+
+            # Append second half first so sort_batch_for_cold must reorder rows before Vortex + .cidx v4 build
+            b_hi = build_range.call(100_000, 100_000)
+            tbl.append(b_hi, wal_seq: 1_u64)
+            b_hi.release
+            b_lo = build_range.call(0, 100_000)
+            tbl.append(b_lo, wal_seq: 2_u64)
+            b_lo.release
+
+            tbl.flush_to_cold(pool).should eq(n_total.to_i64)
+
+            entry = tbl.latest_manifest.not_nil!.files[0]
+            cidx = tbl.load_companion_index(entry.path, cidx_path: entry.cidx_path).not_nil!
+            meta = Querious::Vortex::Reader.read_metadata(tbl.cold_read_store, entry.path)
+
+            # Verify exact 4-chunk layout alignment (65536 + 65536 + 65536 + 3392 = 200000)
+            meta.num_chunks.should eq(4)
+            cidx.chunk_size.should eq(65_536)
+            cidx.num_chunks.should eq(4)
+            cidx.has_chunk_sbbfs?.should be_true
+            cidx.matches_chunk_layout?(meta.chunk_ranges).should be_true
+
+            trace_at = ->(idx : Int32) : String {
+              sprintf("tr-%08d-%08x", idx, idx.to_u32 &* 0x9e3779b1_u32)
+            }
+
+            # 1. Point lookup prunes 3 of 4 chunks and returns exact row
+            target_idx = 140_000 # strictly in chunk 2
+            target_tid = trace_at.call(target_idx)
+            eq_expr = Querious.col("trace_id").eq(Querious.lit(target_tid)).as(Querious::LogicalExpr)
+            cidx_filter = Querious::Tiered::CompanionIndexFilter.compile([eq_expr], time_column: "ts")
+            cidx.matching_chunks(cidx_filter).should eq([2])
+            tbl.cold_vortex_active_chunks(entry, [eq_expr]).should eq([2])
+
+            res_pt = session.collect(session.sql("SELECT trace_id, chunk_tag FROM cold_v4_spans WHERE trace_id = '#{target_tid}'"))
+            begin
+              res_pt.sum(&.row_count).should eq(1)
+              res_pt[0]["chunk_tag"].as(Querious::Columnar::Int32Array).raw_value(0).should eq(2)
+            ensure
+              res_pt.each(&.release)
+            end
+
+            # 2. IN (...) lookup targeting chunks 0 and 3 prunes 2 of 4 chunks and returns both rows
+            tid_c0 = trace_at.call(12_345)
+            tid_c3 = trace_at.call(198_500)
+            in_expr = Querious::InListExpr.new(
+              Querious.col("trace_id"),
+              [Querious.lit(tid_c0).as(Querious::LogicalExpr), Querious.lit(tid_c3).as(Querious::LogicalExpr)],
+              negated: false,
+            ).as(Querious::LogicalExpr)
+            in_filter = Querious::Tiered::CompanionIndexFilter.compile([in_expr], time_column: "ts")
+            cidx.matching_chunks(in_filter).should eq([0, 3])
+            tbl.cold_vortex_active_chunks(entry, [in_expr]).should eq([0, 3])
+
+            res_in = session.collect(session.sql("SELECT trace_id, chunk_tag FROM cold_v4_spans WHERE trace_id IN ('#{tid_c0}', '#{tid_c3}')"))
+            begin
+              res_in.sum(&.row_count).should eq(2)
+            ensure
+              res_in.each(&.release)
+            end
+
+            # 3. Intersection of per-chunk SBBF + Vortex zone maps: IN (chunk 0, chunk 3) AND ts >= chunk 3 start -> ONLY chunk 3!
+            ts_c3_start = 1_700_000_000_000_000_000_i64 + 196_608_i64 * 1_000_000_i64
+            ts_expr = (Querious.col("ts") >= Querious.lit(ts_c3_start)).as(Querious::LogicalExpr)
+            tbl.cold_vortex_active_chunks(entry, [in_expr, ts_expr]).should eq([3])
+
+            # 4. Cross-chunk conjunctive miss: trace_id in chunk 0 AND chunk_tag = 3 (only in chunk 3)
+            #    File-level SBBF matches BOTH columns, but per-chunk SBBF returns [] -> prunes whole file!
+            cross_filters = [
+              Querious.col("trace_id").eq(Querious.lit(tid_c0)).as(Querious::LogicalExpr),
+              Querious.col("chunk_tag").eq(Querious.lit(3)).as(Querious::LogicalExpr),
+            ]
+            cross_cidx_f = Querious::Tiered::CompanionIndexFilter.compile(cross_filters, time_column: "ts")
+            cidx.matches_filter?(cross_cidx_f).should be_true
+            cidx.matching_chunks(cross_cidx_f).should eq([] of Int32)
+            phys_cross = session.create_physical_plan(
+              session.sql("SELECT trace_id FROM cold_v4_spans WHERE trace_id = '#{tid_c0}' AND chunk_tag = 3")
+            )
+            phys_cross.explain.should contain("cold_files=0/1 pruned=1")
+
+            # 5. False-negative soundness across EVERY chunk boundary row:
+            #    0, 65_535, 65_536, 131_071, 131_072, 196_607, 196_608, 199_999
+            boundary_rows = [0, 65_535, 65_536, 131_071, 131_072, 196_607, 196_608, n_total - 1]
+            boundary_rows.each do |row_idx|
+              expected_chunk = row_idx // 65_536
+              btid = trace_at.call(row_idx)
+              b_expr = Querious.col("trace_id").eq(Querious.lit(btid)).as(Querious::LogicalExpr)
+              b_filter = Querious::Tiered::CompanionIndexFilter.compile([b_expr], time_column: "ts")
+              matched_chunks = cidx.matching_chunks(b_filter)
+              matched_chunks.should_not be_nil
+              matched_chunks.not_nil!.should contain(expected_chunk)
+
+              res_b = session.collect(session.sql("SELECT trace_id, chunk_tag FROM cold_v4_spans WHERE trace_id = '#{btid}'"))
+              begin
+                res_b.sum(&.row_count).should eq(1)
+                res_b[0]["chunk_tag"].as(Querious::Columnar::Int32Array).raw_value(0).should eq(expected_chunk)
+              ensure
+                res_b.each(&.release)
+              end
+            end
+
+            # 6. OR predicate soundness:
+            # 6a. OR with non-Bloom branch (`latency_ms > 999_999`) -> matching_chunks returns nil (never falsely prunes!)
+            or_non_bloom = Querious.col("trace_id").eq(Querious.lit(tid_c0)).or(
+              Querious.col("latency_ms") > Querious.lit(999_999_i64)
+            ).as(Querious::LogicalExpr)
+            cidx.matching_chunks(Querious::Tiered::CompanionIndexFilter.compile([or_non_bloom])).should be_nil
+            res_or1 = session.collect(session.sql("SELECT trace_id FROM cold_v4_spans WHERE trace_id = '#{tid_c0}' OR latency_ms > 999999"))
+            begin
+              res_or1.sum(&.row_count).should eq(1)
+            ensure
+              res_or1.each(&.release)
+            end
+
+            # 6b. OR with unindexed column branch (`service = 'svc-0'`) -> matching_chunks returns nil (never falsely prunes!)
+            or_unindexed = Querious.col("trace_id").eq(Querious.lit(tid_c0)).or(
+              Querious.col("service").eq(Querious.lit("svc-nonexistent"))
+            ).as(Querious::LogicalExpr)
+            cidx.matching_chunks(Querious::Tiered::CompanionIndexFilter.compile([or_unindexed])).should be_nil
+            res_or2 = session.collect(session.sql("SELECT trace_id FROM cold_v4_spans WHERE trace_id = '#{tid_c0}' OR service = 'svc-nonexistent'"))
+            begin
+              res_or2.sum(&.row_count).should eq(1)
+            ensure
+              res_or2.each(&.release)
+            end
+
+            # 6c. OR where EVERY branch IS Bloom-indexed -> prunes to exact matching chunks [0, 3]!
+            or_indexed = Querious.col("trace_id").eq(Querious.lit(tid_c0)).or(
+              Querious.col("trace_id").eq(Querious.lit(tid_c3))
+            ).as(Querious::LogicalExpr)
+            cidx.matching_chunks(Querious::Tiered::CompanionIndexFilter.compile([or_indexed])).should eq([0, 3])
+            res_or3 = session.collect(session.sql("SELECT trace_id FROM cold_v4_spans WHERE trace_id = '#{tid_c0}' OR trace_id = '#{tid_c3}'"))
+            begin
+              res_or3.sum(&.row_count).should eq(2)
+            ensure
+              res_or3.each(&.release)
+            end
+
+            # 6d. NOT IN is never falsely pruned
+            not_in = Querious::InListExpr.new(
+              Querious.col("trace_id"),
+              [Querious.lit(tid_c0).as(Querious::LogicalExpr)],
+              negated: true,
+            ).as(Querious::LogicalExpr)
+            cidx.matching_chunks(Querious::Tiered::CompanionIndexFilter.compile([not_in])).should be_nil
+
+            # 7. Verify cached .cidx LRU is reused (0 extra disk reads after initial load)
+            tbl.reset_cidx_reads_count
+            res_cached = session.collect(session.sql("SELECT trace_id FROM cold_v4_spans WHERE trace_id = '#{target_tid}'"))
+            begin
+              res_cached.sum(&.row_count).should eq(1)
+            ensure
+              res_cached.each(&.release)
+            end
+            tbl.cidx_reads_count.should eq(0_i64)
+          ensure
+            tbl.release
+          end
+        end
+      ensure
+        FileUtils.rm_rf(tmp_dir)
+      end
+    end
+
+    it "maintains 1-to-1 chunk alignment through compact_cold and multi-partition parallel scans with zero leaks" do
+      with_checked_pool do |pool|
+        store = Querious::IOStore::MemoryObjectStore.new
+        schema = make_v3_schema
+        # Small custom chunk_rows = 2_048 to test multi-chunk compaction & multi-partition scans rapidly
+        vtx_opts = Querious::Vortex::WriterOptions.new(chunk_rows: 2_048)
+        cfg = Querious::Tiered::TieredConfig.new(
+          table_name: "compact_v4_spans",
+          node_id: "compact-v4-1",
+          time_column: "ts",
+          bloom_columns: ["trace_id", "status_code"],
+          sort_columns: ["ts"],
+          cold_format: Querious::Tiered::ColdFormat::Vortex,
+          vortex_options: vtx_opts,
+          use_manifest: true,
+          write_companion_index: true,
+          write_fts_index: false,
+        )
+
+        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+        ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+
+        begin
+          # Flush 4 separate cold files of 2,000 rows each (8,000 rows total)
+          4.times do |fi|
+            b = make_v3_batch(schema, pool, fi * 2_000, 2_000)
+            tbl.append(b, wal_seq: (fi + 1).to_u64)
+            b.release
+            tbl.flush_to_cold(pool).should eq(2_000_i64)
+          end
+
+          # Compact all 4 files into 1 multi-chunk cold Vortex file (8,000 rows / 2,048 = 4 chunks!)
+          tbl.compact_cold(pool, min_files: 2, target_file_bytes: 64_i64 * 1024_i64 * 1024_i64).should be >= 1
+
+          manifest = tbl.latest_manifest.not_nil!
+          manifest.files.size.should eq(1)
+          entry = manifest.files[0]
+
+          cidx = tbl.load_companion_index(entry.path, cidx_path: entry.cidx_path).not_nil!
+          meta = Querious::Vortex::Reader.read_metadata(tbl.cold_read_store, entry.path)
+          meta.num_chunks.should eq(4)
+          cidx.chunk_size.should eq(2_048)
+          cidx.num_chunks.should eq(4)
+          cidx.matches_chunk_layout?(meta.chunk_ranges).should be_true
+
+          # Verify boundary rows in compacted file across all 4 chunks
+          [0, 2_047, 2_048, 4_095, 4_096, 6_143, 6_144, 7_999].each do |row_idx|
+            tid = sprintf("trace-%08x", row_idx)
+            pred = Querious.col("trace_id").eq(Querious.lit(tid)).as(Querious::LogicalExpr)
+            active = tbl.cold_vortex_active_chunks(entry, [pred]).not_nil!
+            active.should contain(row_idx // 2_048)
+            active.size.should be <= 2
+
+            scan = tbl.scan([0, 1], [pred], nil).with_target_partitions(4)
+            total_found = 0
+            scan.partitions.times do |pi|
+              batches = scan.execute(pi, ctx).collect_batches
+              total_found += batches.sum(&.row_count)
+              batches.each(&.release)
+            end
+            total_found.should eq(1)
+          end
+
+          # Also flush 2 more multi-chunk files (5,000 rows each = 3 chunks each) to test
+          # multi-partition `cold_entries.size >= partitions` path in build_cold_shards / open_cold_entry_stream
+          2.times do |fi|
+            b = make_v3_batch(schema, pool, 10_000 + fi * 5_000, 5_000)
+            tbl.append(b, wal_seq: (10 + fi).to_u64)
+            b.release
+            tbl.flush_to_cold(pool).should eq(5_000_i64)
+          end
+
+          # IN lookup hitting 1 row in each of the 3 cold files with target_partitions = 2 (files=3 >= partitions=2)
+          # Raw scan prunes 7 of 10 chunks (decodes only 1856 + 2048 + 2048 = 5952 rows out of 18,000 total!);
+          # FilterExec on top yields the exact 3 matching rows.
+          tids = [sprintf("trace-%08x", 6_500), sprintf("trace-%08x", 12_500), sprintf("trace-%08x", 17_500)]
+          in_pred = Querious::InListExpr.new(
+            Querious.col("trace_id"),
+            tids.map { |t| Querious.lit(t).as(Querious::LogicalExpr) },
+            negated: false,
+          ).as(Querious::LogicalExpr)
+          scan_mp = tbl.scan([1], [in_pred], nil).with_target_partitions(2)
+          scan_mp.partitions.should eq(2)
+          scanned_mp = 0
+          scan_mp.partitions.times do |pi|
+            batches = scan_mp.execute(pi, ctx).collect_batches
+            scanned_mp += batches.sum(&.row_count)
+            batches.each(&.release)
+          end
+          scanned_mp.should eq(1_856 + 2_048 + 2_048)
+
+          phys_in = Querious::PhysicalExprCompiler.compile(in_pred, scan_mp.schema)
+          filter_mp = Querious::Physical::FilterExec.new(scan_mp, phys_in)
+          found_mp = 0
+          scan_mp.partitions.times do |pi|
+            batches = filter_mp.execute(pi, ctx).collect_batches
+            found_mp += batches.sum(&.row_count)
+            batches.each(&.release)
+          end
+          found_mp.should eq(3)
         ensure
           tbl.release
         end
