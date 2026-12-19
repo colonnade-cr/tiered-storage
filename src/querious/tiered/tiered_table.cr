@@ -2563,7 +2563,8 @@ module Querious
         cold_bytes = 0_i64
         eff_tenant = tenant_id || (@config.multi_tenant? ? @config.tenant_id : nil)
 
-        if snap = latest_manifest(eff_tenant)
+        snap = latest_manifest(eff_tenant)
+        if snap
           snap.files.each do |entry|
             next if eff_tenant && entry.tenant_id != eff_tenant
             cold_files_count += 1
@@ -2578,21 +2579,27 @@ module Querious
         end
 
         wal_segs = include_wal ? (@wal.try(&.cached_segment_count) || 0) : 0
-        manifest_wm = latest_manifest(eff_tenant).try(&.max_wal_watermark(@config.node_id)) || 0_u64
+        manifest_wm = snap.try(&.max_wal_watermark(@config.node_id)) || 0_u64
         wal_wm = include_wal ? (@wal.try(&.cached_watermark) || 0_u64) : 0_u64
-        hot_wm = @tenant_hot_mutex.synchronize do
+        hot_wm, h_batches, h_rows = @tenant_hot_mutex.synchronize do
           best = 0_u64
-          @tenant_hot.each_value do |c|
+          bc = 0
+          rc = 0_i64
+          @tenant_hot.each do |tid, c|
             w = c.durable_watermark
             best = w if w > best
+            if eff_tenant.nil? || tid == eff_tenant
+              bc += c.batch_count
+              rc += c.row_count
+            end
           end
-          best
+          {best, bc, rc}
         end
         durable_wm = Math.max(Math.max(hot_wm, wal_wm), manifest_wm)
 
         StorageStats.new(
-          hot_batches: hot_batch_count(eff_tenant),
-          hot_rows: hot_row_count(eff_tenant),
+          hot_batches: h_batches,
+          hot_rows: h_rows,
           cold_files: cold_files_count,
           cold_bytes: cold_bytes,
           wal_segments: wal_segs,
@@ -3380,31 +3387,40 @@ module Querious
         end
         return nil if col_indices.empty?
 
-        docs = [] of {Int64, String}
         rc = batch.row_count
-        rc.times do |row|
-          if col_indices.size == 1
-            col = batch[col_indices[0]].as(Columnar::Utf8ViewArray)
-            next if col.null?(row)
-            docs << {row.to_i64, String.new(col.raw_bytes(row))}
-          else
-            parts = [] of String
-            col_indices.each do |ci|
-              col = batch[ci].as(Columnar::Utf8ViewArray)
-              next if col.null?(row)
-              parts << String.new(col.raw_bytes(row))
-            end
-            docs << {row.to_i64, parts.join(' ')} unless parts.empty?
-          end
-        end
-        return nil if docs.empty?
+        return nil if rc <= 0
 
-        seg = Search::InvertedIndexSegment.build(
-          docs,
+        builder = Search::InvertedIndexSegment::Builder.new(
           include_positions: true,
           max_terms: @config.fts_max_terms,
+          initial_docs: rc,
         )
-        seg.to_bytes
+
+        if col_indices.size == 1
+          col = batch[col_indices[0]].as(Columnar::Utf8ViewArray)
+          has_nulls = !col.validity.nil? && col.null_count > 0
+          rc.times do |row|
+            next if has_nulls && col.null?(row)
+            builder.add_bytes(row.to_i64, col.raw_bytes(row))
+          end
+        else
+          cols = col_indices.map { |ci| batch[ci].as(Columnar::Utf8ViewArray) }
+          join_io = IO::Memory.new(256)
+          rc.times do |row|
+            join_io.clear
+            any = false
+            cols.each do |col|
+              next if col.null?(row)
+              join_io.write_byte(' '.ord.to_u8) if any
+              join_io.write(col.raw_bytes(row))
+              any = true
+            end
+            builder.add_bytes(row.to_i64, join_io.to_slice) if any
+          end
+        end
+        return nil if builder.empty?
+
+        builder.finish.to_bytes
       end
 
       private def next_part_paths(ts_ns : Int64, tenant_id : String = @config.tenant_id) : {String, String, String}
@@ -4121,7 +4137,7 @@ module Querious
             end
 
             batch = if !@hot_pre_projected && (proj = @projection)
-                      projected = raw.project(proj)
+                      projected = raw.project_with_schema(proj, @schema)
                       raw.release
                       projected
                     else

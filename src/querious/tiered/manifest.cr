@@ -426,6 +426,11 @@ module Querious
       property files : Array(ManifestFileEntry) = [] of ManifestFileEntry
       property pending_deletes : Array(PendingDeleteEntry) = [] of PendingDeleteEntry
 
+      @[JSON::Field(ignore: true)]
+      @stats_cache_mutex = Mutex.new
+      @[JSON::Field(ignore: true)]
+      @stats_cache : Hash(String?, TableStatistics)? = nil
+
       def initialize(
         @snapshot_id : UInt64 = 0_u64,
         @fencing_token : UInt64 = 0_u64,
@@ -475,13 +480,36 @@ module Querious
       end
 
       # Computes CBO `TableStatistics` directly from manifest aggregates in O(files)
-      # without opening any Parquet or Vortex files.
+      # without opening any Parquet or Vortex files. Caches immutable cold-only
+      # statistics per `tenant_id` on this immutable `TableManifest` snapshot.
       def to_table_statistics(
         schema : Columnar::Schema,
         hot_rows : Int64 = 0_i64,
         tenant_id : String? = nil,
       ) : TableStatistics
-        total_rows = hot_rows
+        base = @stats_cache_mutex.synchronize do
+          @stats_cache.try(&.[tenant_id]?)
+        end
+        unless base
+          base = compute_cold_table_statistics(schema, tenant_id)
+          @stats_cache_mutex.synchronize do
+            cache = (@stats_cache ||= Hash(String?, TableStatistics).new)
+            cache[tenant_id] = base
+          end
+        end
+        return base if hot_rows == 0_i64
+        TableStatistics.new(
+          row_count: (base.row_count || 0_i64) + hot_rows,
+          total_byte_size: base.total_byte_size,
+          column_statistics: base.column_statistics,
+        )
+      end
+
+      private def compute_cold_table_statistics(
+        schema : Columnar::Schema,
+        tenant_id : String?,
+      ) : TableStatistics
+        total_rows = 0_i64
         total_bytes = 0_i64
         col_mins_i64 = {} of String => Int64
         col_maxs_i64 = {} of String => Int64
