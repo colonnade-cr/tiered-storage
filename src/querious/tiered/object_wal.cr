@@ -1,4 +1,5 @@
 require "digest/crc32"
+require "sync"
 require "./query_scope"
 
 module Querious
@@ -88,8 +89,8 @@ module Querious
         end
       end
 
-      @mutex = Mutex.new
-      @io_mutex = Mutex.new
+      @mutex = Sync::Mutex.new
+      @io_mutex = Sync::Mutex.new
       @next_seq : UInt64 = 1_u64
       @next_segment_num : UInt64 = 1_u64
       @pending_buf = IO::Memory.new

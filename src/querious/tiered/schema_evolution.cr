@@ -1,5 +1,5 @@
 require "querious-engine"
-require "querious-vortex"
+require "arrow-vortex"
 
 module Querious
   module Tiered
@@ -21,7 +21,7 @@ module Querious
 
       # Returns `true` iff `file_schema` and `target_schema` have identical
       # column names, ordering, and data types.
-      def exact_match?(file_schema : Columnar::Schema, target_schema : Columnar::Schema) : Bool
+      def exact_match?(file_schema : Arrow::Schema, target_schema : Arrow::Schema) : Bool
         return false unless file_schema.size == target_schema.size
         file_schema.size.times do |i|
           ff = file_schema[i]
@@ -40,8 +40,8 @@ module Querious
       # - `col_map[i]` is the column index in the inner batch returned by reading
       #   `file_projection`, or `nil` if `out_schema[i]` does not exist in `file_schema`.
       def plan_projection(
-        file_schema : Columnar::Schema,
-        out_schema : Columnar::Schema,
+        file_schema : Arrow::Schema,
+        out_schema : Arrow::Schema,
       ) : {Array(Int32), Array(Int32?)}
         file_proj = [] of Int32
         seen = {} of Int32 => Int32
@@ -74,7 +74,7 @@ module Querious
       # UDFs, and arbitrary expressions so full 3-valued SQL semantics are preserved.
       def provably_false_on_missing_columns?(
         filters : Array(LogicalExpr),
-        file_schema : Columnar::Schema,
+        file_schema : Arrow::Schema,
       ) : Bool
         filters.each do |filter|
           filter.split_conjuncts.each do |conj|
@@ -102,7 +102,7 @@ module Querious
       # pruners from failing on columns added in newer schema versions.
       def filters_for_file_schema(
         filters : Array(LogicalExpr),
-        file_schema : Columnar::Schema,
+        file_schema : Arrow::Schema,
       ) : Array(LogicalExpr)
         return filters if filters.empty?
         out = [] of LogicalExpr
@@ -125,14 +125,14 @@ module Querious
       # their dictionary data types. Caller retains ownership of `batch` and is
       # responsible for releasing both `batch` and the returned aligned batch.
       def align_batch(
-        batch : Columnar::RecordBatch,
-        out_schema : Columnar::Schema,
-        pool : Columnar::MemoryPool,
+        batch : Arrow::RecordBatch,
+        out_schema : Arrow::Schema,
+        pool : Arrow::MemoryPool,
         col_map : Array(Int32?)? = nil,
         preserve_dictionary : Bool = false,
-      ) : Columnar::RecordBatch
+      ) : Arrow::RecordBatch
         phys_rc = batch.physical_row_count
-        cols = Array(Columnar::ColumnArray).new(out_schema.size)
+        cols = Array(Arrow::ColumnArray).new(out_schema.size)
         sel = batch.selection.try(&.retain)
         has_dict_mismatch = false
         begin
@@ -147,20 +147,20 @@ module Querious
             end
           end
           actual_schema = if has_dict_mismatch
-                            fields = Array(Columnar::Field).new(out_schema.size) do |i|
+                            fields = Array(Arrow::Field).new(out_schema.size) do |i|
                               f = out_schema[i]
                               col_dt = cols[i].data_type
                               if col_dt == f.data_type
                                 f
                               else
-                                Columnar::Field.new(f.name, col_dt, nullable: f.nullable?, qualifier: f.qualifier, metadata: f.metadata)
+                                Arrow::Field.new(f.name, col_dt, nullable: f.nullable?, qualifier: f.qualifier, metadata: f.metadata)
                               end
                             end
-                            Columnar::Schema.new(fields, out_schema.metadata)
+                            Arrow::Schema.new(fields, out_schema.metadata)
                           else
                             out_schema
                           end
-          Columnar::RecordBatch.new(actual_schema, cols, phys_rc, sel)
+          Arrow::RecordBatch.new(actual_schema, cols, phys_rc, sel)
         rescue ex
           sel.try(&.release)
           cols.each(&.release)
@@ -170,111 +170,111 @@ module Querious
 
       # Adapts a single column array to `target_dt`, zero-copy retaining when the
       # type already matches or shares physical layout, and widening numeric types
-      # via `Columnar::Kernels.cast_numeric` when needed.
+      # via `Arrow::Kernels.cast_numeric` when needed.
       def adapt_column(
-        col : Columnar::ColumnArray,
-        target_dt : Columnar::DataType,
-        pool : Columnar::MemoryPool,
+        col : Arrow::ColumnArray,
+        target_dt : Arrow::DataType,
+        pool : Arrow::MemoryPool,
         preserve_dictionary : Bool = false,
-      ) : Columnar::ColumnArray
+      ) : Arrow::ColumnArray
         return col.retain if col.data_type == target_dt
 
         case col
-        when Columnar::Int8Array
+        when Arrow::Int8Array
           case target_dt.kind
-          when .int8?                           then Columnar::Int8Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .int16?                          then Columnar::Kernels.cast_numeric(col, Int16, pool)
-          when .int32?, .date32?                then retag_int32(Columnar::Kernels.cast_numeric(col, Int32, pool), target_dt)
-          when .int64?, .timestamp?, .duration? then retag_int64(Columnar::Kernels.cast_numeric(col, Int64, pool), target_dt)
-          when .float32?                        then Columnar::Kernels.cast_numeric(col, Float32, pool)
-          when .float64?                        then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          when .int8?                           then Arrow::Int8Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .int16?                          then Arrow::Kernels.cast_numeric(col, Int16, pool)
+          when .int32?, .date32?                then retag_int32(Arrow::Kernels.cast_numeric(col, Int32, pool), target_dt)
+          when .int64?, .timestamp?, .duration? then retag_int64(Arrow::Kernels.cast_numeric(col, Int64, pool), target_dt)
+          when .float32?                        then Arrow::Kernels.cast_numeric(col, Float32, pool)
+          when .float64?                        then Arrow::Kernels.cast_numeric(col, Float64, pool)
           else                                       raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::Int16Array
+        when Arrow::Int16Array
           case target_dt.kind
-          when .int16?                          then Columnar::Int16Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .int32?, .date32?                then retag_int32(Columnar::Kernels.cast_numeric(col, Int32, pool), target_dt)
-          when .int64?, .timestamp?, .duration? then retag_int64(Columnar::Kernels.cast_numeric(col, Int64, pool), target_dt)
-          when .float32?                        then Columnar::Kernels.cast_numeric(col, Float32, pool)
-          when .float64?                        then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          when .int16?                          then Arrow::Int16Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .int32?, .date32?                then retag_int32(Arrow::Kernels.cast_numeric(col, Int32, pool), target_dt)
+          when .int64?, .timestamp?, .duration? then retag_int64(Arrow::Kernels.cast_numeric(col, Int64, pool), target_dt)
+          when .float32?                        then Arrow::Kernels.cast_numeric(col, Float32, pool)
+          when .float64?                        then Arrow::Kernels.cast_numeric(col, Float64, pool)
           else                                       raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::Int32Array
+        when Arrow::Int32Array
           case target_dt.kind
           when .int32?, .date32?
-            Columnar::Int32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+            Arrow::Int32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
           when .int64?, .timestamp?, .duration?
-            retag_int64(Columnar::Kernels.cast_numeric(col, Int64, pool), target_dt)
+            retag_int64(Arrow::Kernels.cast_numeric(col, Int64, pool), target_dt)
           when .float64?
-            Columnar::Kernels.cast_numeric(col, Float64, pool)
+            Arrow::Kernels.cast_numeric(col, Float64, pool)
           else
             raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           case target_dt.kind
           when .int64?, .timestamp?, .duration?
-            Columnar::Int64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+            Arrow::Int64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
           when .float64?
-            Columnar::Kernels.cast_numeric(col, Float64, pool)
+            Arrow::Kernels.cast_numeric(col, Float64, pool)
           else
             raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::UInt8Array
+        when Arrow::UInt8Array
           case target_dt.kind
-          when .uint8?   then Columnar::UInt8Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .uint16?  then Columnar::Kernels.cast_numeric(col, UInt16, pool)
-          when .uint32?  then Columnar::Kernels.cast_numeric(col, UInt32, pool)
-          when .uint64?  then Columnar::Kernels.cast_numeric(col, UInt64, pool)
-          when .int16?   then Columnar::Kernels.cast_numeric(col, Int16, pool)
-          when .int32?   then Columnar::Kernels.cast_numeric(col, Int32, pool)
-          when .int64?   then Columnar::Kernels.cast_numeric(col, Int64, pool)
-          when .float32? then Columnar::Kernels.cast_numeric(col, Float32, pool)
-          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          when .uint8?   then Arrow::UInt8Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .uint16?  then Arrow::Kernels.cast_numeric(col, UInt16, pool)
+          when .uint32?  then Arrow::Kernels.cast_numeric(col, UInt32, pool)
+          when .uint64?  then Arrow::Kernels.cast_numeric(col, UInt64, pool)
+          when .int16?   then Arrow::Kernels.cast_numeric(col, Int16, pool)
+          when .int32?   then Arrow::Kernels.cast_numeric(col, Int32, pool)
+          when .int64?   then Arrow::Kernels.cast_numeric(col, Int64, pool)
+          when .float32? then Arrow::Kernels.cast_numeric(col, Float32, pool)
+          when .float64? then Arrow::Kernels.cast_numeric(col, Float64, pool)
           else                raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::UInt16Array
+        when Arrow::UInt16Array
           case target_dt.kind
-          when .uint16?  then Columnar::UInt16Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .uint32?  then Columnar::Kernels.cast_numeric(col, UInt32, pool)
-          when .uint64?  then Columnar::Kernels.cast_numeric(col, UInt64, pool)
-          when .int32?   then Columnar::Kernels.cast_numeric(col, Int32, pool)
-          when .int64?   then Columnar::Kernels.cast_numeric(col, Int64, pool)
-          when .float32? then Columnar::Kernels.cast_numeric(col, Float32, pool)
-          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          when .uint16?  then Arrow::UInt16Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .uint32?  then Arrow::Kernels.cast_numeric(col, UInt32, pool)
+          when .uint64?  then Arrow::Kernels.cast_numeric(col, UInt64, pool)
+          when .int32?   then Arrow::Kernels.cast_numeric(col, Int32, pool)
+          when .int64?   then Arrow::Kernels.cast_numeric(col, Int64, pool)
+          when .float32? then Arrow::Kernels.cast_numeric(col, Float32, pool)
+          when .float64? then Arrow::Kernels.cast_numeric(col, Float64, pool)
           else                raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::UInt32Array
+        when Arrow::UInt32Array
           case target_dt.kind
-          when .uint32?  then Columnar::UInt32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .uint64?  then Columnar::Kernels.cast_numeric(col, UInt64, pool)
-          when .int64?   then Columnar::Kernels.cast_numeric(col, Int64, pool)
-          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          when .uint32?  then Arrow::UInt32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .uint64?  then Arrow::Kernels.cast_numeric(col, UInt64, pool)
+          when .int64?   then Arrow::Kernels.cast_numeric(col, Int64, pool)
+          when .float64? then Arrow::Kernels.cast_numeric(col, Float64, pool)
           else                raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::UInt64Array
+        when Arrow::UInt64Array
           case target_dt.kind
-          when .uint64?  then Columnar::UInt64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          when .uint64?  then Arrow::UInt64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .float64? then Arrow::Kernels.cast_numeric(col, Float64, pool)
           else                raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::Float32Array
+        when Arrow::Float32Array
           case target_dt.kind
-          when .float32? then Columnar::Float32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
-          when .float64? then Columnar::Kernels.cast_numeric(col, Float64, pool)
+          when .float32? then Arrow::Float32Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .float64? then Arrow::Kernels.cast_numeric(col, Float64, pool)
           else                raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           case target_dt.kind
-          when .float64? then Columnar::Float64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
+          when .float64? then Arrow::Float64Array.new(col.values.retain, col.length, col.validity.try(&.retain), target_dt)
           else                raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           if target_dt.kind.utf8_view? || target_dt.kind.binary_view?
             col.retain
           else
             raise unsupported_cast(col.data_type, target_dt)
           end
-        when Columnar::DictionaryArray
+        when Arrow::DictionaryArray
           val_dt = col.values.data_type
           if preserve_dictionary && (val_dt == target_dt ||
              ((val_dt.kind.utf8_view? || val_dt.kind.binary_view?) &&
@@ -291,13 +291,13 @@ module Querious
       # Builds an all-null `ColumnArray` of length `len` for `dt`, allocating all
       # buffers from `pool`.
       def build_null_column(
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         len : Int32,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::ColumnArray
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
         case dt.kind
         when .utf8_view?, .binary_view?
-          b = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
+          b = Arrow::Utf8ViewArrayBuilder.new(len, pool: pool)
           begin
             len.times { b.append_null }
             b.finish
@@ -306,33 +306,33 @@ module Querious
             raise ex
           end
         else
-          vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
+          vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
           len.times { vb.append(false) }
           val = vb.finish
 
           begin
             case dt.kind
             when .boolean?
-              words = Columnar::ValidityBitmap.words_for_bits(len)
-              vbuf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-              Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(vbuf, 0, len), val, len)
-            when .int8?  then Columnar::Int8Array.new(Columnar::AlignedBuffer.allocate(len, pool: pool, zero: true), len, val, dt)
-            when .int16? then Columnar::Int16Array.new(Columnar::AlignedBuffer.allocate(len * 2, pool: pool, zero: true), len, val, dt)
+              words = Arrow::ValidityBitmap.words_for_bits(len)
+              vbuf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+              Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(vbuf, 0, len), val, len)
+            when .int8?  then Arrow::Int8Array.new(Arrow::AlignedBuffer.allocate(len, pool: pool, zero: true), len, val, dt)
+            when .int16? then Arrow::Int16Array.new(Arrow::AlignedBuffer.allocate(len * 2, pool: pool, zero: true), len, val, dt)
             when .int32?, .date32?
-              Columnar::Int32Array.new(Columnar::AlignedBuffer.allocate(len * 4, pool: pool, zero: true), len, val, dt)
+              Arrow::Int32Array.new(Arrow::AlignedBuffer.allocate(len * 4, pool: pool, zero: true), len, val, dt)
             when .int64?, .timestamp?, .duration?
-              Columnar::Int64Array.new(Columnar::AlignedBuffer.allocate(len * 8, pool: pool, zero: true), len, val, dt)
-            when .uint8?   then Columnar::UInt8Array.new(Columnar::AlignedBuffer.allocate(len, pool: pool, zero: true), len, val, dt)
-            when .uint16?  then Columnar::UInt16Array.new(Columnar::AlignedBuffer.allocate(len * 2, pool: pool, zero: true), len, val, dt)
-            when .uint32?  then Columnar::UInt32Array.new(Columnar::AlignedBuffer.allocate(len * 4, pool: pool, zero: true), len, val, dt)
-            when .uint64?  then Columnar::UInt64Array.new(Columnar::AlignedBuffer.allocate(len * 8, pool: pool, zero: true), len, val, dt)
-            when .float32? then Columnar::Float32Array.new(Columnar::AlignedBuffer.allocate(len * 4, pool: pool, zero: true), len, val, dt)
-            when .float64? then Columnar::Float64Array.new(Columnar::AlignedBuffer.allocate(len * 8, pool: pool, zero: true), len, val, dt)
+              Arrow::Int64Array.new(Arrow::AlignedBuffer.allocate(len * 8, pool: pool, zero: true), len, val, dt)
+            when .uint8?   then Arrow::UInt8Array.new(Arrow::AlignedBuffer.allocate(len, pool: pool, zero: true), len, val, dt)
+            when .uint16?  then Arrow::UInt16Array.new(Arrow::AlignedBuffer.allocate(len * 2, pool: pool, zero: true), len, val, dt)
+            when .uint32?  then Arrow::UInt32Array.new(Arrow::AlignedBuffer.allocate(len * 4, pool: pool, zero: true), len, val, dt)
+            when .uint64?  then Arrow::UInt64Array.new(Arrow::AlignedBuffer.allocate(len * 8, pool: pool, zero: true), len, val, dt)
+            when .float32? then Arrow::Float32Array.new(Arrow::AlignedBuffer.allocate(len * 4, pool: pool, zero: true), len, val, dt)
+            when .float64? then Arrow::Float64Array.new(Arrow::AlignedBuffer.allocate(len * 8, pool: pool, zero: true), len, val, dt)
             when .list?
-              obuf = Columnar::AlignedBuffer.allocate((len + 1) * 4, pool: pool, zero: true)
-              elem_dt = dt.child_types.try(&.first?) || Columnar::DataType.int64
+              obuf = Arrow::AlignedBuffer.allocate((len + 1) * 4, pool: pool, zero: true)
+              elem_dt = dt.child_types.try(&.first?) || Arrow::DataType.int64
               vals = Vortex::Codec.build_empty_array(Vortex::DType.from_data_type(elem_dt, true), pool)
-              Columnar::ListArray.new(obuf, vals, len, val, 0, dt)
+              Arrow::ListArray.new(obuf, vals, len, val, 0, dt)
             else
               val.try(&.release)
               Vortex::Codec.build_empty_array(Vortex::DType.from_data_type(dt, true), pool)
@@ -348,21 +348,21 @@ module Querious
         op.eq? || op.neq? || op.lt? || op.lte? || op.gt? || op.gte?
       end
 
-      private def retag_int32(arr : Columnar::Int32Array, dt : Columnar::DataType) : Columnar::Int32Array
+      private def retag_int32(arr : Arrow::Int32Array, dt : Arrow::DataType) : Arrow::Int32Array
         return arr if arr.data_type == dt
-        res = Columnar::Int32Array.new(arr.values.retain, arr.length, arr.validity.try(&.retain), dt)
+        res = Arrow::Int32Array.new(arr.values.retain, arr.length, arr.validity.try(&.retain), dt)
         arr.release
         res
       end
 
-      private def retag_int64(arr : Columnar::Int64Array, dt : Columnar::DataType) : Columnar::Int64Array
+      private def retag_int64(arr : Arrow::Int64Array, dt : Arrow::DataType) : Arrow::Int64Array
         return arr if arr.data_type == dt
-        res = Columnar::Int64Array.new(arr.values.retain, arr.length, arr.validity.try(&.retain), dt)
+        res = Arrow::Int64Array.new(arr.values.retain, arr.length, arr.validity.try(&.retain), dt)
         arr.release
         res
       end
 
-      private def unsupported_cast(src : Columnar::DataType, dst : Columnar::DataType) : CastError
+      private def unsupported_cast(src : Arrow::DataType, dst : Arrow::DataType) : CastError
         CastError.new("Cannot evolve cold column type from #{src} to #{dst}")
       end
     end

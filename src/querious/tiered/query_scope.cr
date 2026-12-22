@@ -1,4 +1,4 @@
-require "querious-parquet"
+require "arrow-parquet"
 
 module Querious
   module Tiered

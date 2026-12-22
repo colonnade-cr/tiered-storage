@@ -1,5 +1,6 @@
-require "querious-parquet"
-require "querious-vortex"
+require "sync"
+require "arrow-parquet"
+require "arrow-vortex"
 require "./query_scope"
 require "./manifest"
 
@@ -119,12 +120,12 @@ module Querious
       end
 
       private class RollupSingleBatchStream < RecordBatchStream
-        getter schema : Columnar::Schema
-        @batch : Columnar::RecordBatch?
+        getter schema : Arrow::Schema
+        @batch : Arrow::RecordBatch?
         @watermark_sent = false
         @closed = false
 
-        def initialize(@schema : Columnar::Schema, batch : Columnar::RecordBatch)
+        def initialize(@schema : Arrow::Schema, batch : Arrow::RecordBatch)
           @batch = batch
         end
 
@@ -155,10 +156,10 @@ module Querious
       getter store : IOStore::ObjectStore
       getter config : RollupConfig
       getter node_id : String
-      getter rollup_schema : Columnar::Schema
+      getter rollup_schema : Arrow::Schema
 
       @seq = Atomic(UInt64).new(0_u64)
-      @manifest_mutex = Mutex.new
+      @manifest_mutex = Sync::RWLock.new
       @manifests = {} of String => ManifestStore
 
       def initialize(
@@ -169,16 +170,16 @@ module Querious
         @rollup_schema = RollupManager.build_rollup_schema
       end
 
-      def self.build_rollup_schema : Columnar::Schema
-        Columnar::Schema.new([
-          Columnar::Field.new("tenant_id", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("series_id", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("bucket_start_ns", Columnar::DataType.int64, nullable: false),
-          Columnar::Field.new("min_val", Columnar::DataType.float64, nullable: false),
-          Columnar::Field.new("max_val", Columnar::DataType.float64, nullable: false),
-          Columnar::Field.new("sum_val", Columnar::DataType.float64, nullable: false),
-          Columnar::Field.new("count_val", Columnar::DataType.int64, nullable: false),
-          Columnar::Field.new("last_val", Columnar::DataType.float64, nullable: false),
+      def self.build_rollup_schema : Arrow::Schema
+        Arrow::Schema.new([
+          Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("series_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("bucket_start_ns", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("min_val", Arrow::DataType.float64, nullable: false),
+          Arrow::Field.new("max_val", Arrow::DataType.float64, nullable: false),
+          Arrow::Field.new("sum_val", Arrow::DataType.float64, nullable: false),
+          Arrow::Field.new("count_val", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("last_val", Arrow::DataType.float64, nullable: false),
         ])
       end
 
@@ -187,7 +188,10 @@ module Querious
       end
 
       def manifest_store_for(tier_name : String) : ManifestStore
-        @manifest_mutex.synchronize do
+        if existing = @manifest_mutex.read { @manifests[tier_name]? }
+          return existing
+        end
+        @manifest_mutex.write do
           @manifests[tier_name] ||= ManifestStore.new(
             @store,
             StorePaths.join(rollup_dir(tier_name), "_manifest"),
@@ -210,11 +214,11 @@ module Querious
       # Computes a pre-aggregated rollup `RecordBatch` for a single `interval_ns`
       # from a raw metric batch. Caller owns and must `#release` the returned batch.
       def compute_rollup_batch(
-        raw_batch : Columnar::RecordBatch,
+        raw_batch : Arrow::RecordBatch,
         interval_ns : Int64,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         default_tenant_id : String = "default",
-      ) : Columnar::RecordBatch
+      ) : Arrow::RecordBatch
         raise ArgumentError.new("interval_ns must be > 0") if interval_ns <= 0_i64
 
         schema = raw_batch.schema
@@ -265,8 +269,8 @@ module Querious
       # Computes and persists rollup cold files for every configured tier under
       # `_rollups/{tier.name}/`. Returns a map of `tier_name => persisted_path`.
       def ingest_batch(
-        raw_batch : Columnar::RecordBatch,
-        pool : Columnar::MemoryPool,
+        raw_batch : Arrow::RecordBatch,
+        pool : Arrow::MemoryPool,
         tenant_id : String = "default",
       ) : Hash(String, String)
         written = {} of String => String
@@ -306,11 +310,11 @@ module Querious
       def query_rollup(
         start_ns : Int64,
         end_ns : Int64,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         tenant_id : String? = nil,
         series_id : String? = nil,
         tier : RollupTier? = nil,
-      ) : Columnar::RecordBatch
+      ) : Arrow::RecordBatch
         selected = tier || select_rollup_tier(end_ns - start_ns) || @config.tiers.first
         snap = manifest_store_for(selected.name).load_latest
         return build_batch_from_accs({} of BucketKey => BucketAcc, pool) unless snap
@@ -337,14 +341,14 @@ module Querious
 
           stream.each_batch do |batch|
             begin
-              tid_col = batch["tenant_id"].as(Columnar::Utf8ViewArray)
-              sid_col = batch["series_id"].as(Columnar::Utf8ViewArray)
-              bkt_col = batch["bucket_start_ns"].as(Columnar::Int64Array)
-              min_col = batch["min_val"].as(Columnar::Float64Array)
-              max_col = batch["max_val"].as(Columnar::Float64Array)
-              sum_col = batch["sum_val"].as(Columnar::Float64Array)
-              cnt_col = batch["count_val"].as(Columnar::Int64Array)
-              lst_col = batch["last_val"].as(Columnar::Float64Array)
+              tid_col = batch["tenant_id"].as(Arrow::Utf8ViewArray)
+              sid_col = batch["series_id"].as(Arrow::Utf8ViewArray)
+              bkt_col = batch["bucket_start_ns"].as(Arrow::Int64Array)
+              min_col = batch["min_val"].as(Arrow::Float64Array)
+              max_col = batch["max_val"].as(Arrow::Float64Array)
+              sum_col = batch["sum_val"].as(Arrow::Float64Array)
+              cnt_col = batch["count_val"].as(Arrow::Int64Array)
+              lst_col = batch["last_val"].as(Arrow::Float64Array)
 
               sel = batch.selection
               batch.row_count.times do |i|
@@ -409,9 +413,9 @@ module Querious
 
       private def persist_rollup_batch(
         tier : RollupTier,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         tenant_id : String,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
       ) : String
         io = IO::Memory.new
         stream = RollupSingleBatchStream.new(@rollup_schema, batch.retain)
@@ -422,7 +426,7 @@ module Querious
         end
         cold_bytes = io.to_slice
 
-        bkt_col = batch["bucket_start_ns"].as(Columnar::Int64Array)
+        bkt_col = batch["bucket_start_ns"].as(Arrow::Int64Array)
         min_t : Int64? = nil
         max_t : Int64? = nil
         batch.row_count.times do |i|
@@ -470,8 +474,8 @@ module Querious
 
       private def build_batch_from_accs(
         accs : Hash(BucketKey, BucketAcc),
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch
         keys = accs.keys
         keys.sort! do |a, b|
           c = a.tenant_id <=> b.tenant_id
@@ -504,48 +508,48 @@ module Querious
         end
 
         cols = [
-          Columnar::Utf8ViewArray.from_values(tenants, pool: pool),
-          Columnar::Utf8ViewArray.from_values(series, pool: pool),
-          Columnar::Int64Array.from_values(buckets, pool: pool),
-          Columnar::Float64Array.from_values(mins, pool: pool),
-          Columnar::Float64Array.from_values(maxs, pool: pool),
-          Columnar::Float64Array.from_values(sums, pool: pool),
-          Columnar::Int64Array.from_values(counts, pool: pool),
-          Columnar::Float64Array.from_values(lasts, pool: pool),
-        ] of Columnar::ColumnArray
+          Arrow::Utf8ViewArray.from_values(tenants, pool: pool),
+          Arrow::Utf8ViewArray.from_values(series, pool: pool),
+          Arrow::Int64Array.from_values(buckets, pool: pool),
+          Arrow::Float64Array.from_values(mins, pool: pool),
+          Arrow::Float64Array.from_values(maxs, pool: pool),
+          Arrow::Float64Array.from_values(sums, pool: pool),
+          Arrow::Int64Array.from_values(counts, pool: pool),
+          Arrow::Float64Array.from_values(lasts, pool: pool),
+        ] of Arrow::ColumnArray
 
-        Columnar::RecordBatch.new(@rollup_schema, cols, n, nil)
+        Arrow::RecordBatch.new(@rollup_schema, cols, n, nil)
       end
 
-      private def extract_int64(col : Columnar::ColumnArray, row : Int32) : Int64?
+      private def extract_int64(col : Arrow::ColumnArray, row : Int32) : Int64?
         case col
-        when Columnar::Int64Array  then col.raw_value(row)
-        when Columnar::Int32Array  then col.raw_value(row).to_i64
-        when Columnar::UInt64Array then col.raw_value(row).to_i64!
-        when Columnar::UInt32Array then col.raw_value(row).to_i64
-        else                            nil
+        when Arrow::Int64Array  then col.raw_value(row)
+        when Arrow::Int32Array  then col.raw_value(row).to_i64
+        when Arrow::UInt64Array then col.raw_value(row).to_i64!
+        when Arrow::UInt32Array then col.raw_value(row).to_i64
+        else                         nil
         end
       end
 
-      private def extract_float64(col : Columnar::ColumnArray, row : Int32) : Float64?
+      private def extract_float64(col : Arrow::ColumnArray, row : Int32) : Float64?
         case col
-        when Columnar::Float64Array then col.raw_value(row)
-        when Columnar::Float32Array then col.raw_value(row).to_f64
-        when Columnar::Int64Array   then col.raw_value(row).to_f64
-        when Columnar::Int32Array   then col.raw_value(row).to_f64
-        when Columnar::UInt64Array  then col.raw_value(row).to_f64
-        when Columnar::UInt32Array  then col.raw_value(row).to_f64
-        else                             nil
+        when Arrow::Float64Array then col.raw_value(row)
+        when Arrow::Float32Array then col.raw_value(row).to_f64
+        when Arrow::Int64Array   then col.raw_value(row).to_f64
+        when Arrow::Int32Array   then col.raw_value(row).to_f64
+        when Arrow::UInt64Array  then col.raw_value(row).to_f64
+        when Arrow::UInt32Array  then col.raw_value(row).to_f64
+        else                          nil
         end
       end
 
-      private def extract_string(col : Columnar::ColumnArray, row : Int32) : String
+      private def extract_string(col : Arrow::ColumnArray, row : Int32) : String
         case col
-        when Columnar::Utf8ViewArray then String.new(col.raw_bytes(row))
-        when Columnar::Int64Array    then col.raw_value(row).to_s
-        when Columnar::UInt64Array   then col.raw_value(row).to_s
-        when Columnar::Int32Array    then col.raw_value(row).to_s
-        else                              ""
+        when Arrow::Utf8ViewArray then String.new(col.raw_bytes(row))
+        when Arrow::Int64Array    then col.raw_value(row).to_s
+        when Arrow::UInt64Array   then col.raw_value(row).to_s
+        when Arrow::Int32Array    then col.raw_value(row).to_s
+        else                           ""
         end
       end
     end

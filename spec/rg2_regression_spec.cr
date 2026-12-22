@@ -77,38 +77,38 @@ private class FaultInjectingObjectStore
   end
 end
 
-private def make_rg2_schema : Querious::Columnar::Schema
-  Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-    Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+private def make_rg2_schema : Arrow::Schema
+  Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
   ])
 end
 
 private def make_rg2_batch(
-  schema : Querious::Columnar::Schema,
-  pool : Querious::Columnar::MemoryPool,
+  schema : Arrow::Schema,
+  pool : Arrow::MemoryPool,
   ts : Array(Int64),
   traces : Array(String),
   services : Array(String),
   bodies : Array(String?),
   latencies : Array(Int64),
-) : Querious::Columnar::RecordBatch
-  Querious::Columnar::RecordBatch.new(schema, [
-    Querious::Columnar::Int64Array.from_values(ts, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(traces, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(services, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_nullable(bodies, pool: pool),
-    Querious::Columnar::Int64Array.from_values(latencies, pool: pool),
-  ] of Querious::Columnar::ColumnArray)
+) : Arrow::RecordBatch
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(ts, pool: pool),
+    Arrow::Utf8ViewArray.from_values(traces, pool: pool),
+    Arrow::Utf8ViewArray.from_values(services, pool: pool),
+    Arrow::Utf8ViewArray.from_nullable(bodies, pool: pool),
+    Arrow::Int64Array.from_values(latencies, pool: pool),
+  ] of Arrow::ColumnArray)
 end
 
-private def rg2_collect_str(batches : Array(Querious::Columnar::RecordBatch), col : String) : Array(String)
+private def rg2_collect_str(batches : Array(Arrow::RecordBatch), col : String) : Array(String)
   out = [] of String
   batches.each do |b|
-    arr = b[col].as(Querious::Columnar::Utf8ViewArray)
+    arr = b[col].as(Arrow::Utf8ViewArray)
     b.row_count.times do |i|
       phys = b.selection ? b.selection.not_nil![i].to_i32 : i
       next if arr.null?(phys)

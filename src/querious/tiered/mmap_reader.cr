@@ -1,3 +1,4 @@
+require "sync"
 require "querious-engine"
 
 module Querious
@@ -111,7 +112,7 @@ module Querious
     class MmapFileCache
       getter max_entries : Int32
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @map = Hash(String, MmapRegion).new
       @hits : Int64 = 0_i64
       @misses : Int64 = 0_i64

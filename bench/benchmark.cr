@@ -107,13 +107,13 @@ json_mode = ARGV.includes?("--json")
 results = [] of BenchResult
 sink = 0_i64
 
-pool = Querious::Columnar::MemoryPool.new
-schema = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-  Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+pool = Arrow::MemoryPool.new
+schema = Arrow::Schema.new([
+  Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+  Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
 ])
 
 num_batches = 25
@@ -127,7 +127,7 @@ bodies = [
   "cache miss fetched cold vortex segment from store",
 ]
 
-batches = Array(Querious::Columnar::RecordBatch).new(num_batches) do |bi|
+batches = Array(Arrow::RecordBatch).new(num_batches) do |bi|
   base = bi * batch_rows
   timestamps = Array(Int64).new(batch_rows) { |r| 1_700_000_000_000_000_000_i64 + (base + r).to_i64 * 1_000_000_i64 }
   trace_ids = Array(String).new(batch_rows) { |r| sprintf("trace-%08x", base + r) }
@@ -135,13 +135,13 @@ batches = Array(Querious::Columnar::RecordBatch).new(num_batches) do |bi|
   msgs = Array(String).new(batch_rows) { |r| bodies[(base + r) % bodies.size] }
   latencies = Array(Int64).new(batch_rows) { |r| (((base + r) * 13) % 850 + 5).to_i64 }
 
-  Querious::Columnar::RecordBatch.new(schema, [
-    Querious::Columnar::Int64Array.from_values(timestamps, pool: pool, data_type: schema[0].data_type),
-    Querious::Columnar::Utf8ViewArray.from_values(trace_ids, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(msgs, pool: pool),
-    Querious::Columnar::Int64Array.from_values(latencies, pool: pool),
-  ] of Querious::Columnar::ColumnArray)
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(timestamps, pool: pool, data_type: schema[0].data_type),
+    Arrow::Utf8ViewArray.from_values(trace_ids, pool: pool),
+    Arrow::Utf8ViewArray.from_values(svcs, pool: pool),
+    Arrow::Utf8ViewArray.from_values(msgs, pool: pool),
+    Arrow::Int64Array.from_values(latencies, pool: pool),
+  ] of Arrow::ColumnArray)
 end
 wal_payloads = Array(Bytes).new(num_batches) { |bi| Bytes.new(4096) { |j| ((bi * 31 + j) & 0xFF).to_u8 } }
 
@@ -254,17 +254,17 @@ begin
       Querious::BinaryExpr.new(
         Querious::ColumnExpr.new("ts"),
         Querious::BinaryOp::Gte,
-        Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.int64, 1_700_000_000_000_000_000_i64 + 100_i64 * 60_000_000_000_i64)),
+        Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.int64, 1_700_000_000_000_000_000_i64 + 100_i64 * 60_000_000_000_i64)),
       ).as(Querious::LogicalExpr),
       Querious::BinaryExpr.new(
         Querious::ColumnExpr.new("service"),
         Querious::BinaryOp::Eq,
-        Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.utf8_view, "svc-10")),
+        Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.utf8_view, "svc-10")),
       ).as(Querious::LogicalExpr),
       Querious::BinaryExpr.new(
         Querious::ColumnExpr.new("status"),
         Querious::BinaryOp::Gte,
-        Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.int64, 500_i64)),
+        Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.int64, 500_i64)),
       ).as(Querious::LogicalExpr),
     ]
 

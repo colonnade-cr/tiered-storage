@@ -1,5 +1,5 @@
 require "querious-bloom"
-require "querious-parquet"
+require "arrow-parquet"
 require "querious-search"
 require "./querious/tiered/query_scope"
 require "./querious/tiered/lru_cache"

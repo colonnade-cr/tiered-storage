@@ -1,5 +1,5 @@
 require "querious-bloom"
-require "querious-parquet"
+require "arrow-parquet"
 require "querious-search"
 
 module Querious
@@ -391,27 +391,27 @@ module Querious
         Bool    =   7_u8
         Unknown = 255_u8
 
-        def self.for_column(col : Columnar::ColumnArray) : SbbfValueKind
+        def self.for_column(col : Arrow::ColumnArray) : SbbfValueKind
           case col
-          when Columnar::Utf8ViewArray, Columnar::BinaryViewArray
+          when Arrow::Utf8ViewArray, Arrow::BinaryViewArray
             Bytes
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             Int64
-          when Columnar::Int32Array, Columnar::Int16Array, Columnar::Int8Array
+          when Arrow::Int32Array, Arrow::Int16Array, Arrow::Int8Array
             Int32
-          when Columnar::UInt64Array
+          when Arrow::UInt64Array
             Uint64
-          when Columnar::UInt32Array, Columnar::UInt16Array, Columnar::UInt8Array
+          when Arrow::UInt32Array, Arrow::UInt16Array, Arrow::UInt8Array
             Uint32
-          when Columnar::Float64Array
+          when Arrow::Float64Array
             Float64
-          when Columnar::Float32Array
+          when Arrow::Float32Array
             Float32
-          when Columnar::BooleanArray
+          when Arrow::BooleanArray
             Bool
-          when Columnar::ConstantArray
+          when Arrow::ConstantArray
             for_column(col.value)
-          when Columnar::DictionaryArray
+          when Arrow::DictionaryArray
             for_column(col.values)
           else
             Unknown
@@ -492,7 +492,7 @@ module Querious
       # for `bloom_cols`, adaptive `TrigramIndex`es for `trigram_cols`, and optional
       # timestamp min/max bounds for `time_col`.
       def self.build(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         bloom_cols : Array(String),
         trigram_cols : Array(String),
         time_col : String?,
@@ -515,7 +515,7 @@ module Querious
             col = batch[tc_idx]
             has_nulls = !col.validity.nil? && col.null_count > 0
             case col
-            when Columnar::Int64Array
+            when Arrow::Int64Array
               ptr = col.values_ptr
               if sel.nil? && !has_nulls
                 if row_count > 0
@@ -543,7 +543,7 @@ module Querious
                   max_time = v if max_time.nil? || v > max_time
                 end
               end
-            when Columnar::Int32Array
+            when Arrow::Int32Array
               ptr = col.values_ptr
               if sel.nil? && !has_nulls
                 if row_count > 0
@@ -621,7 +621,7 @@ module Querious
           col_idx = schema.index_of?(col_name)
           next unless col_idx
           col = batch[col_idx]
-          next unless col.is_a?(Columnar::Utf8ViewArray)
+          next unless col.is_a?(Arrow::Utf8ViewArray)
           ti = TrigramIndex.for_rows(row_count)
           has_nulls = !col.validity.nil? && col.null_count > 0
           vptr = col.views_ptr
@@ -640,7 +640,7 @@ module Querious
               vp = vptr + i
               slen = vp.value.length
               if slen >= 3
-                src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                src = if slen <= Arrow::StringView::INLINE_MAX_LEN
                         vp.as(Pointer(UInt8)) + 4
                       else
                         bptrs[vp.value.buffer_index] + vp.value.buffer_offset
@@ -648,7 +648,7 @@ module Querious
                 h = IndexHash.fast_hash64(src, slen)
                 slot = seen_ptr + (h & 255_u64)
                 if slot.value.len == slen && slot.value.hash == h &&
-                   (slot.value.ptr == src || Columnar::AlignedLibC.memcmp(slot.value.ptr.as(Void*), src.as(Void*), slen.to_u64) == 0)
+                   (slot.value.ptr == src || Arrow::AlignedLibC.memcmp(slot.value.ptr.as(Void*), src.as(Void*), slen.to_u64) == 0)
                   # Exact byte match already indexed in `ti`
                 else
                   slot.value = CachedTrigramSlice.new(src, slen, h)
@@ -664,7 +664,7 @@ module Querious
               vp = vptr + phys
               slen = vp.value.length
               next if slen < 3
-              src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+              src = if slen <= Arrow::StringView::INLINE_MAX_LEN
                       vp.as(Pointer(UInt8)) + 4
                     else
                       bptrs[vp.value.buffer_index] + vp.value.buffer_offset
@@ -672,7 +672,7 @@ module Querious
               h = IndexHash.fast_hash64(src, slen)
               slot = seen_ptr + (h & 255_u64)
               if slot.value.len == slen && slot.value.hash == h &&
-                 (slot.value.ptr == src || Columnar::AlignedLibC.memcmp(slot.value.ptr.as(Void*), src.as(Void*), slen.to_u64) == 0)
+                 (slot.value.ptr == src || Arrow::AlignedLibC.memcmp(slot.value.ptr.as(Void*), src.as(Void*), slen.to_u64) == 0)
                 next
               end
               slot.value = CachedTrigramSlice.new(src, slen, h)
@@ -702,15 +702,15 @@ module Querious
       private def self.insert_column_range_dual(
         file_sbbf : Querious::Bloom::SplitBlockBloomFilter,
         chunk_sbbf : Querious::Bloom::SplitBlockBloomFilter,
-        col : Columnar::ColumnArray,
-        sel : Columnar::SelectionVector?,
+        col : Arrow::ColumnArray,
+        sel : Arrow::SelectionVector?,
         start_row : Int32,
         end_row : Int32,
       ) : Nil
         has_nulls = col.null_count > 0
         if sel.nil? && !has_nulls
           case col
-          when Columnar::Utf8ViewArray
+          when Arrow::Utf8ViewArray
             r = start_row
             limit = end_row &- 3
             while r < limit
@@ -740,7 +740,7 @@ module Querious
               r &+= 1
             end
             return
-          when Columnar::BinaryViewArray
+          when Arrow::BinaryViewArray
             r = start_row
             limit = end_row &- 3
             while r < limit
@@ -770,7 +770,7 @@ module Querious
               r &+= 1
             end
             return
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             ptr = col.values_ptr
             r = start_row
             limit = end_row &- 3
@@ -796,7 +796,7 @@ module Querious
               r &+= 1
             end
             return
-          when Columnar::UInt64Array
+          when Arrow::UInt64Array
             ptr = col.values_ptr
             r = start_row
             limit = end_row &- 3
@@ -822,7 +822,7 @@ module Querious
               r &+= 1
             end
             return
-          when Columnar::Int32Array
+          when Arrow::Int32Array
             ptr = col.values_ptr
             r = start_row
             limit = end_row &- 3
@@ -848,7 +848,7 @@ module Querious
               r &+= 1
             end
             return
-          when Columnar::UInt32Array
+          when Arrow::UInt32Array
             ptr = col.values_ptr
             r = start_row
             limit = end_row &- 3
@@ -874,7 +874,7 @@ module Querious
               r &+= 1
             end
             return
-          when Columnar::Float64Array
+          when Arrow::Float64Array
             ptr = col.values_ptr.as(Pointer(UInt64))
             r = start_row
             limit = end_row &- 3
@@ -900,7 +900,7 @@ module Querious
               r &+= 1
             end
             return
-          when Columnar::Float32Array
+          when Arrow::Float32Array
             ptr = col.values_ptr.as(Pointer(UInt32))
             r = start_row
             limit = end_row &- 3

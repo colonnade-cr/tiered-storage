@@ -12,11 +12,11 @@ dependencies:
   querious-bloom:
     github: querious-cr/bloom
     branch: main
-  querious-parquet:
-    github: querious-cr/parquet
+  arrow-parquet:
+    github: arrow-cr/arrow-parquet
     branch: main
-  querious-vortex:
-    github: querious-cr/vortex
+  arrow-vortex:
+    github: arrow-cr/arrow-vortex
     branch: main
   querious-search:
     github: querious-cr/search

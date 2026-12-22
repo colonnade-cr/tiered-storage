@@ -1,5 +1,6 @@
+require "sync"
 require "querious-bloom"
-require "querious-parquet"
+require "arrow-parquet"
 require "./manifest"
 require "./companion_index"
 
@@ -36,7 +37,7 @@ module Querious
         end
       end
 
-      getter batch : Columnar::RecordBatch
+      getter batch : Arrow::RecordBatch
       getter wal_seq : UInt64
       getter ingested_at_ns : Int64
       getter estimated_bytes : Int64
@@ -44,18 +45,18 @@ module Querious
       getter flushed : Atomic(Bool)
 
       @refcount : Atomic(Int32)
-      @meta_mutex = Mutex.new
+      @meta_mutex = Sync::Mutex.new
       @stats_mask = Atomic(UInt64).new(0_u64)
       @col_stats : Array(ColumnStatSummary?)? = nil
       @sbbf_mask = Atomic(UInt64).new(0_u64)
       @sbbf_filters : Array(Querious::Bloom::SplitBlockBloomFilter?)? = nil
       @sbbf_built : Array(Bool)? = nil
       @dict_mask = Atomic(UInt64).new(0_u64)
-      @dict_cache : Array(Columnar::DictionaryArray?)? = nil
+      @dict_cache : Array(Arrow::DictionaryArray?)? = nil
       @dict_state : Array(UInt8)? = nil
 
       def initialize(
-        @batch : Columnar::RecordBatch,
+        @batch : Arrow::RecordBatch,
         @wal_seq : UInt64 = 0_u64,
         @ingested_at_ns : Int64 = Time.utc.to_unix_ns.to_i64,
         @explicit_tenant : Bool = false,
@@ -162,8 +163,8 @@ module Querious
       # call and MUST `#release` the returned `DictionaryArray`.
       def retain_dict_if_eligible(
         col_idx : Int32,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::DictionaryArray?
+        pool : Arrow::MemoryPool,
+      ) : Arrow::DictionaryArray?
         return nil unless dict_eligible?
         ncols = @batch.column_count
         return nil if col_idx < 0 || col_idx >= ncols
@@ -177,7 +178,7 @@ module Querious
 
         @meta_mutex.synchronize do
           states = (@dict_state ||= Array(UInt8).new(ncols, DICT_STATE_UNCOMPUTED))
-          cache = (@dict_cache ||= Array(Columnar::DictionaryArray?).new(ncols, nil))
+          cache = (@dict_cache ||= Array(Arrow::DictionaryArray?).new(ncols, nil))
           state = states[col_idx]
           if state != DICT_STATE_UNCOMPUTED
             cached = cache[col_idx]
@@ -185,7 +186,7 @@ module Querious
           end
 
           col = @batch[col_idx]
-          if utf8 = col.as?(Columnar::Utf8ViewArray)
+          if utf8 = col.as?(Arrow::Utf8ViewArray)
             encoded = begin
               self.class.try_encode_dict_utf8(utf8, pool)
             rescue Querious::MemoryLimitError
@@ -212,7 +213,7 @@ module Querious
       # compaction fiber BEFORE the node is published into `BatchChain`).
       def prebuild_compacted_metadata(
         bloom_col_indices : Array(Int32),
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
       ) : Nil
         return if @batch.row_count <= 0
 
@@ -227,9 +228,9 @@ module Querious
         ncols.times do |ci|
           col = @batch[ci]
           case col
-          when Columnar::Int64Array, Columnar::Int32Array, Columnar::Int16Array, Columnar::Int8Array,
-               Columnar::UInt64Array, Columnar::UInt32Array, Columnar::UInt16Array, Columnar::UInt8Array,
-               Columnar::Float64Array, Columnar::Float32Array
+          when Arrow::Int64Array, Arrow::Int32Array, Arrow::Int16Array, Arrow::Int8Array,
+               Arrow::UInt64Array, Arrow::UInt32Array, Arrow::UInt16Array, Arrow::UInt8Array,
+               Arrow::Float64Array, Arrow::Float32Array
             column_stat(ci)
           end
         end
@@ -241,22 +242,22 @@ module Querious
         #    columns (high-cardinality columns abort in <1us during 64-row probe).
         if dict_eligible?
           ncols.times do |ci|
-            next unless @batch[ci].is_a?(Columnar::Utf8ViewArray)
+            next unless @batch[ci].is_a?(Arrow::Utf8ViewArray)
             prebuild_dict(ci, pool)
           end
         end
       end
 
-      private def prebuild_dict(col_idx : Int32, pool : Columnar::MemoryPool) : Nil
+      private def prebuild_dict(col_idx : Int32, pool : Arrow::MemoryPool) : Nil
         ncols = @batch.column_count
         return if col_idx < 0 || col_idx >= ncols
 
         @meta_mutex.synchronize do
           states = (@dict_state ||= Array(UInt8).new(ncols, DICT_STATE_UNCOMPUTED))
-          cache = (@dict_cache ||= Array(Columnar::DictionaryArray?).new(ncols, nil))
+          cache = (@dict_cache ||= Array(Arrow::DictionaryArray?).new(ncols, nil))
           return if states[col_idx] != DICT_STATE_UNCOMPUTED
 
-          if utf8 = @batch[col_idx].as?(Columnar::Utf8ViewArray)
+          if utf8 = @batch[col_idx].as?(Arrow::Utf8ViewArray)
             encoded = begin
               self.class.try_encode_dict_utf8(utf8, pool)
             rescue Querious::MemoryLimitError
@@ -283,13 +284,13 @@ module Querious
         if len >= 8
           return false if a.as(Pointer(UInt64)).value != b.as(Pointer(UInt64)).value
           return true if len == 8
-          return Columnar::AlignedLibC.memcmp((a + 8).as(Void*), (b + 8).as(Void*), (len - 8).to_u64) == 0
+          return Arrow::AlignedLibC.memcmp((a + 8).as(Void*), (b + 8).as(Void*), (len - 8).to_u64) == 0
         elsif len >= 4
           return false if a.as(Pointer(UInt32)).value != b.as(Pointer(UInt32)).value
           return true if len == 4
-          return Columnar::AlignedLibC.memcmp((a + 4).as(Void*), (b + 4).as(Void*), (len - 4).to_u64) == 0
+          return Arrow::AlignedLibC.memcmp((a + 4).as(Void*), (b + 4).as(Void*), (len - 4).to_u64) == 0
         else
-          Columnar::AlignedLibC.memcmp(a.as(Void*), b.as(Void*), len.to_u64) == 0
+          Arrow::AlignedLibC.memcmp(a.as(Void*), b.as(Void*), len.to_u64) == 0
         end
       end
 
@@ -297,14 +298,14 @@ module Querious
       #
       # 1. Samples the first 64 non-null rows in a zero-allocation stack table:
       #    aborts immediately if distinct > 32.
-      # 2. Encodes into a `Columnar::DictionaryArray` backed entirely by `pool`
+      # 2. Encodes into a `Arrow::DictionaryArray` backed entirely by `pool`
       #    `AlignedBuffer`s (zero GC `Hash`, zero per-row `String` allocations).
       # 3. Aborts early if distinct exceeds `min(4096, len / 4)` (> 25% of rows),
       #    deterministically releasing all temporary buffers in `ensure`.
       def self.try_encode_dict_utf8(
-        col : Columnar::Utf8ViewArray,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::DictionaryArray?
+        col : Arrow::Utf8ViewArray,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::DictionaryArray?
         len = col.length
         return nil if len < MIN_DICT_ROWS
 
@@ -330,7 +331,7 @@ module Querious
           end
           vp = views_ptr + si
           slen = vp.value.length
-          sptr = if slen <= Columnar::StringView::INLINE_MAX_LEN
+          sptr = if slen <= Arrow::StringView::INLINE_MAX_LEN
                    vp.as(Pointer(UInt8)) + 4
                  else
                    data_bufs_ptr[vp.value.buffer_index].data_ptr + vp.value.buffer_offset
@@ -361,19 +362,19 @@ module Querious
         grow_at = (cap * 7) // 10
         uviews_cap = Math.min(max_unique, 64)
 
-        keys_buf : Columnar::AlignedBuffer? = nil
-        slots_buf : Columnar::AlignedBuffer? = nil
-        uviews_buf : Columnar::AlignedBuffer? = nil
-        vals_col : Columnar::Utf8ViewArray? = nil
+        keys_buf : Arrow::AlignedBuffer? = nil
+        slots_buf : Arrow::AlignedBuffer? = nil
+        uviews_buf : Arrow::AlignedBuffer? = nil
+        vals_col : Arrow::Utf8ViewArray? = nil
 
         begin
-          keys_buf = Columnar::AlignedBuffer.allocate(len.to_i64 * sizeof(Int32), pool: pool, zero: true)
-          slots_buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(HotDictSlot), pool: pool, zero: true)
-          uviews_buf = Columnar::AlignedBuffer.allocate(uviews_cap.to_i64 * sizeof(Columnar::StringView), pool: pool, zero: false)
+          keys_buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Int32), pool: pool, zero: true)
+          slots_buf = Arrow::AlignedBuffer.allocate(cap.to_i64 * sizeof(HotDictSlot), pool: pool, zero: true)
+          uviews_buf = Arrow::AlignedBuffer.allocate(uviews_cap.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: false)
 
           keys_ptr = keys_buf.not_nil!.as_ptr(Int32)
           slots_ptr = slots_buf.not_nil!.as_ptr(HotDictSlot)
-          uviews_ptr = uviews_buf.not_nil!.as_ptr(Columnar::StringView)
+          uviews_ptr = uviews_buf.not_nil!.as_ptr(Arrow::StringView)
 
           unique_count = 0
           aborted = false
@@ -387,7 +388,7 @@ module Querious
 
             v_ptr = views_ptr + i
             slen = v_ptr.value.length
-            sptr = if slen <= Columnar::StringView::INLINE_MAX_LEN
+            sptr = if slen <= Arrow::StringView::INLINE_MAX_LEN
                      v_ptr.as(Pointer(UInt8)) + 4
                    else
                      data_bufs_ptr[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
@@ -407,7 +408,7 @@ module Querious
                 if unique_count >= grow_at
                   new_cap = cap << 1
                   new_mask = new_cap - 1
-                  new_slots_buf = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(HotDictSlot), pool: pool, zero: true)
+                  new_slots_buf = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(HotDictSlot), pool: pool, zero: true)
                   new_slots_ptr = new_slots_buf.as_ptr(HotDictSlot)
                   old_i = 0
                   while old_i < cap
@@ -436,15 +437,15 @@ module Querious
 
                 if unique_count >= uviews_cap
                   new_ucap = Math.min(max_unique, uviews_cap << 1)
-                  new_uviews_buf = Columnar::AlignedBuffer.allocate(new_ucap.to_i64 * sizeof(Columnar::StringView), pool: pool, zero: false)
-                  Columnar::AlignedLibC.memcpy(
+                  new_uviews_buf = Arrow::AlignedBuffer.allocate(new_ucap.to_i64 * sizeof(Arrow::StringView), pool: pool, zero: false)
+                  Arrow::AlignedLibC.memcpy(
                     new_uviews_buf.data_ptr.as(Void*),
                     uviews_ptr.as(Void*),
-                    (unique_count.to_i64 * sizeof(Columnar::StringView)).to_u64,
+                    (unique_count.to_i64 * sizeof(Arrow::StringView)).to_u64,
                   )
                   uviews_buf.not_nil!.release
                   uviews_buf = new_uviews_buf
-                  uviews_ptr = new_uviews_buf.as_ptr(Columnar::StringView)
+                  uviews_ptr = new_uviews_buf.as_ptr(Arrow::StringView)
                   uviews_cap = new_ucap
                 end
 
@@ -459,7 +460,7 @@ module Querious
                 ev_ptr = uviews_ptr + code
                 matched = if slen == 0
                             true
-                          elsif slen <= Columnar::StringView::INLINE_MAX_LEN
+                          elsif slen <= Arrow::StringView::INLINE_MAX_LEN
                             eptr = ev_ptr.as(Pointer(UInt8)) + 4
                             bytes_equal_fast?(sptr, eptr, slen)
                           else
@@ -487,13 +488,13 @@ module Querious
           return nil if aborted || unique_count == 0
 
           # Build compact unique dictionary Utf8ViewArray.
-          vb = Columnar::Utf8ViewArrayBuilder.new(unique_count, pool: pool)
+          vb = Arrow::Utf8ViewArrayBuilder.new(unique_count, pool: pool)
           begin
             c = 0
             while c < unique_count
               uv_ptr = uviews_ptr + c
               ulen = uv_ptr.value.length
-              uptr = if ulen <= Columnar::StringView::INLINE_MAX_LEN
+              uptr = if ulen <= Arrow::StringView::INLINE_MAX_LEN
                        uv_ptr.as(Pointer(UInt8)) + 4
                      else
                        data_bufs_ptr[uv_ptr.value.buffer_index].data_ptr + uv_ptr.value.buffer_offset
@@ -512,12 +513,12 @@ module Querious
 
           owned_keys = keys_buf.not_nil!
           keys_buf = nil
-          keys_arr = Columnar::Int32Array.new(owned_keys, len, nil)
+          keys_arr = Arrow::Int32Array.new(owned_keys, len, nil)
           owned_vals = vals_col.not_nil!
           vals_col = nil
           valid_bm = has_nulls ? col.validity.try(&.retain) : nil
 
-          Columnar::DictionaryArray.new(keys_arr, owned_vals, valid_bm)
+          Arrow::DictionaryArray.new(keys_arr, owned_vals, valid_bm)
         ensure
           slots_buf.try(&.release)
           uviews_buf.try(&.release)
@@ -618,7 +619,7 @@ module Querious
 
       def self.compile(
         filters : Array(LogicalExpr),
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         bloom_col_indices : Array(Int32),
       ) : HotNodeFilter
         int_preds = [] of IntPred
@@ -996,7 +997,7 @@ module Querious
       # Returns `{hash, impossible, supported}` matching `SplitBlockBloomFilter#insert_column`.
       private def self.hash_literal_for_dtype(
         lit : ScalarValue,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
       ) : {UInt64?, Bool, Bool}
         eff = dt
         while eff.dictionary?
@@ -1108,26 +1109,59 @@ module Querious
     class BatchChain
       include TableProvider
 
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter bloom_col_indices : Array(Int32)
 
-      @mutex = Mutex.new
+      @bloom_columns : Array(String)
+      @mutex = Sync::RWLock.new
       @nodes = [] of ChainNode
       @max_ingested_seq = Atomic(UInt64).new(0_u64)
       @durable_watermark = Atomic(UInt64).new(0_u64)
       @hot_nodes_pruned_total = Atomic(Int64).new(0_i64)
 
       def initialize(
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         bloom_columns : Array(String) = [] of String,
       )
+        @bloom_columns = bloom_columns.dup
+        @bloom_col_indices = resolve_bloom_indices(@schema, @bloom_columns)
+      end
+
+      private def resolve_bloom_indices(schema : Arrow::Schema, names : Array(String)) : Array(Int32)
         indices = [] of Int32
-        bloom_columns.each do |col_name|
-          if ci = @schema.index_of?(col_name)
+        names.each do |col_name|
+          if ci = schema.index_of?(col_name)
             indices << ci unless indices.includes?(ci)
           end
         end
-        @bloom_col_indices = indices
+        indices
+      end
+
+      # Dynamically evolves this hot `BatchChain` to `new_schema`, aligning every
+      # unflushed in-memory `ChainNode` cleanly (synthesizing all-null columns for
+      # newly appended nullable fields and widening compatible numeric types).
+      def evolve_schema!(new_schema : Arrow::Schema, pool : Arrow::MemoryPool = Arrow::MemoryPool.default) : Nil
+        @mutex.write do
+          return unless SchemaEvolution.needs_alignment?(@schema, new_schema)
+          new_nodes = Array(ChainNode).new(@nodes.size)
+          begin
+            @nodes.each do |node|
+              if node.flushed?
+                next
+              end
+              aligned = SchemaEvolution.align_batch(node.batch, new_schema, pool)
+              new_nodes << ChainNode.new(aligned, node.wal_seq, node.ingested_at_ns, explicit_tenant: node.explicit_tenant?)
+            end
+          rescue ex
+            new_nodes.each(&.release)
+            raise ex
+          end
+          old_nodes = @nodes
+          @nodes = new_nodes
+          @schema = new_schema
+          @bloom_col_indices = resolve_bloom_indices(@schema, @bloom_columns)
+          old_nodes.each(&.release)
+        end
       end
 
       def boundedness : Boundedness
@@ -1146,25 +1180,30 @@ module Querious
       # Performs zero stats/SBBF/dictionary work on the ingest path so tiny appends
       # stay latency-free.
       def append(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         wal_seq : UInt64 = 0_u64,
         ingested_at_ns : Int64 = Time.utc.to_unix_ns.to_i64,
         explicit_tenant : Bool = false,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : ChainNode
-        owned = batch.retain
-        node = ChainNode.new(owned, wal_seq, ingested_at_ns, explicit_tenant: explicit_tenant)
-        @mutex.synchronize do
+        @mutex.write do
+          owned = if SchemaEvolution.needs_alignment?(batch.schema, @schema)
+                    SchemaEvolution.align_batch(batch, @schema, pool)
+                  else
+                    batch.retain
+                  end
+          node = ChainNode.new(owned, wal_seq, ingested_at_ns, explicit_tenant: explicit_tenant)
           @nodes << node
           if wal_seq > @max_ingested_seq.get
             @max_ingested_seq.set(wal_seq)
           end
+          node
         end
-        node
       end
 
       # Returns a snapshot of nodes not yet marked flushed.
       def unflushed_nodes : Array(ChainNode)
-        @mutex.synchronize do
+        @mutex.read do
           @nodes.reject(&.flushed?)
         end
       end
@@ -1172,10 +1211,10 @@ module Querious
       # Atomically snapshots all unflushed nodes AND retains their `RecordBatch`
       # handles under `@mutex` so concurrent hot compaction or eviction cannot
       # release a batch before the caller retains it.
-      def snapshot_unflushed_nodes_and_batches : {Array(ChainNode), Array(Columnar::RecordBatch)}
-        @mutex.synchronize do
+      def snapshot_unflushed_nodes_and_batches : {Array(ChainNode), Array(Arrow::RecordBatch)}
+        @mutex.read do
           nodes = [] of ChainNode
-          batches = [] of Columnar::RecordBatch
+          batches = [] of Arrow::RecordBatch
           @nodes.each do |node|
             next if node.flushed?
             nodes << node
@@ -1190,7 +1229,7 @@ module Querious
       # (or pass the array to `#materialize_nodes_for_scan`, which releases them
       # deterministically in `ensure`).
       def retain_unflushed_nodes : Array(ChainNode)
-        @mutex.synchronize do
+        @mutex.read do
           list = Array(ChainNode).new(@nodes.size)
           @nodes.each do |node|
             next if node.flushed?
@@ -1211,11 +1250,11 @@ module Querious
       # never free buffers in use.
       def snapshot_unflushed_batches(
         projection : Array(Int32)? = nil,
-        projected_schema : Columnar::Schema? = nil,
+        projected_schema : Arrow::Schema? = nil,
         filters : Array(LogicalExpr)? = nil,
         preserve_dictionary : Bool = false,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Array(Columnar::RecordBatch)
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Array(Arrow::RecordBatch)
         materialize_nodes_for_scan(
           retain_unflushed_nodes,
           projection: projection,
@@ -1232,14 +1271,14 @@ module Querious
       def materialize_nodes_for_scan(
         retained_nodes : Array(ChainNode),
         projection : Array(Int32)? = nil,
-        projected_schema : Columnar::Schema? = nil,
+        projected_schema : Arrow::Schema? = nil,
         filters : Array(LogicalExpr)? = nil,
         preserve_dictionary : Bool = false,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Array(Columnar::RecordBatch)
-        return [] of Columnar::RecordBatch if retained_nodes.empty?
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Array(Arrow::RecordBatch)
+        return [] of Arrow::RecordBatch if retained_nodes.empty?
 
-        out = Array(Columnar::RecordBatch).new(retained_nodes.size)
+        out = Array(Arrow::RecordBatch).new(retained_nodes.size)
         pruned_count = 0_i64
 
         begin
@@ -1258,11 +1297,11 @@ module Querious
               end
 
               b = node.batch
-              cols = Array(Columnar::ColumnArray).new(proj.size)
+              cols = Array(Arrow::ColumnArray).new(proj.size)
               any_dict = false
               if preserve_dictionary && node.dict_eligible?
                 proj.each do |ci|
-                  if b[ci].is_a?(Columnar::Utf8ViewArray) && (dict = node.retain_dict_if_eligible(ci, pool))
+                  if b[ci].is_a?(Arrow::Utf8ViewArray) && (dict = node.retain_dict_if_eligible(ci, pool))
                     cols << dict
                     any_dict = true
                   else
@@ -1274,7 +1313,7 @@ module Querious
               end
 
               batch_schema = any_dict ? ExecutionPlan.schema_for_columns(proj_schema, cols) : proj_schema
-              out << Columnar::RecordBatch.new(
+              out << Arrow::RecordBatch.new(
                 batch_schema,
                 cols,
                 b.physical_row_count,
@@ -1292,10 +1331,10 @@ module Querious
               b = node.batch
               if preserve_dictionary && node.dict_eligible?
                 ncols = b.column_count
-                cols = Array(Columnar::ColumnArray).new(ncols)
+                cols = Array(Arrow::ColumnArray).new(ncols)
                 any_dict = false
                 ncols.times do |ci|
-                  if b[ci].is_a?(Columnar::Utf8ViewArray) && (dict = node.retain_dict_if_eligible(ci, pool))
+                  if b[ci].is_a?(Arrow::Utf8ViewArray) && (dict = node.retain_dict_if_eligible(ci, pool))
                     cols << dict
                     any_dict = true
                   else
@@ -1304,7 +1343,7 @@ module Querious
                 end
                 if any_dict
                   batch_schema = ExecutionPlan.schema_for_columns(@schema, cols)
-                  out << Columnar::RecordBatch.new(
+                  out << Arrow::RecordBatch.new(
                     batch_schema,
                     cols,
                     b.physical_row_count,
@@ -1312,7 +1351,7 @@ module Querious
                     b.ops.try(&.retain),
                   )
                 else
-                  out << Columnar::RecordBatch.new(
+                  out << Arrow::RecordBatch.new(
                     @schema,
                     cols,
                     b.physical_row_count,
@@ -1345,10 +1384,10 @@ module Querious
           max_seq = node.wal_seq if node.wal_seq > max_seq
         end
         if max_seq > 0_u64
-          @mutex.synchronize do
-            if max_seq > @durable_watermark.get
-              @durable_watermark.set(max_seq)
-            end
+          loop do
+            cur = @durable_watermark.get
+            break if max_seq <= cur
+            break if @durable_watermark.compare_and_set(cur, max_seq)[1]
           end
         end
       end
@@ -1358,7 +1397,7 @@ module Querious
       # the number of evicted nodes.
       def evict_flushed : Int32
         evicted = [] of ChainNode
-        @mutex.synchronize do
+        @mutex.write do
           kept = [] of ChainNode
           @nodes.each do |node|
             if node.flushed?
@@ -1384,7 +1423,7 @@ module Querious
 
       # Total logical rows across all unflushed hot batches.
       def row_count : Int64
-        @mutex.synchronize do
+        @mutex.read do
           total = 0_i64
           @nodes.each do |node|
             total += node.batch.row_count.to_i64 unless node.flushed?
@@ -1395,7 +1434,7 @@ module Querious
 
       # Number of unflushed hot batches currently in the chain.
       def batch_count : Int32
-        @mutex.synchronize do
+        @mutex.read do
           count = 0
           @nodes.each do |node|
             count += 1 unless node.flushed?
@@ -1406,7 +1445,7 @@ module Querious
 
       # Fast O(1) upper bound on unflushed batch count (for cheap trigger checks).
       def approx_batch_count : Int32
-        @mutex.synchronize { @nodes.size }
+        @mutex.read { @nodes.size }
       end
 
       # O(N) non-blocking hot-tier batch coalescer.
@@ -1422,7 +1461,7 @@ module Querious
       # total copy work, avoiding O(N^2) append compaction amplification).
       # Returns the number of small batches replaced (0 if no eligible run was found).
       def compact_small_batches(
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         target_rows : Int32 = 32_768,
         max_small_rows : Int32 = 4_096,
         min_small_batches : Int32 = 16,
@@ -1431,12 +1470,12 @@ module Querious
         return 0 if target_rows <= 0 || min_small_batches < 2
 
         target_nodes : Array(ChainNode)? = nil
-        retained = [] of Columnar::RecordBatch
+        retained = [] of Arrow::RecordBatch
         max_seq = 0_u64
         min_ts = Int64::MAX
         run_explicit = false
 
-        @mutex.synchronize do
+        @mutex.read do
           n = @nodes.size
           return 0 if n < min_small_batches
 
@@ -1477,9 +1516,9 @@ module Querious
         run = target_nodes
         return 0 unless run
 
-        merged : Columnar::RecordBatch? = nil
+        merged : Arrow::RecordBatch? = nil
         begin
-          merged = Columnar::Kernels.concat_batches(retained, @schema, pool)
+          merged = Arrow::Kernels.concat_batches(retained, @schema, pool)
         ensure
           retained.each(&.release)
         end
@@ -1506,7 +1545,7 @@ module Querious
         swapped_old = [] of ChainNode
         replaced = 0
 
-        @mutex.synchronize do
+        @mutex.write do
           # Locate the exact contiguous run by object identity and verify none were flushed.
           first = run[0]
           start_idx : Int32? = nil
@@ -1546,7 +1585,7 @@ module Querious
 
       # Total estimated in-memory bytes across all unflushed hot batches.
       def estimated_bytes : Int64
-        @mutex.synchronize do
+        @mutex.read do
           total = 0_i64
           @nodes.each do |node|
             total += node.estimated_bytes unless node.flushed?
@@ -1557,7 +1596,7 @@ module Querious
 
       # Ingestion timestamp (UTC epoch ns) of the oldest unflushed hot batch, or `nil` if empty.
       def oldest_unflushed_ns : Int64?
-        @mutex.synchronize do
+        @mutex.read do
           oldest : Int64? = nil
           @nodes.each do |node|
             next if node.flushed?
@@ -1571,7 +1610,7 @@ module Querious
       # Releases all nodes in the chain and returns the number of unflushed rows cleared.
       def clear_all : Int64
         cleared_rows = 0_i64
-        to_release = @mutex.synchronize do
+        to_release = @mutex.write do
           nodes = @nodes
           @nodes = [] of ChainNode
           nodes
@@ -1594,7 +1633,7 @@ module Querious
       # Deterministically releases every `RecordBatch` and shadow `DictionaryArray`
       # held by the chain.
       def release_all : Nil
-        to_release = @mutex.synchronize do
+        to_release = @mutex.write do
           nodes = @nodes
           @nodes = [] of ChainNode
           nodes
@@ -1605,11 +1644,11 @@ module Querious
       # Replaces unflushed hot batches by yielding each batch to `&transform`.
       # If `&transform` returns a new `RecordBatch`, the old node is replaced and
       # released; if it returns `nil`, the node is removed. Returns total rows removed.
-      def replace_unflushed(&transform : Columnar::RecordBatch -> Columnar::RecordBatch?) : Int64
+      def replace_unflushed(&transform : Arrow::RecordBatch -> Arrow::RecordBatch?) : Int64
         old_nodes = [] of ChainNode
         removed_rows = 0_i64
 
-        @mutex.synchronize do
+        @mutex.write do
           new_nodes = Array(ChainNode).new(@nodes.size)
           @nodes.each do |node|
             if node.flushed?
@@ -1648,8 +1687,8 @@ module Querious
     # unyielded handles in `BatchChainStream#close`.
     class BatchChainScanExec < ExecutionPlan
       getter chain : BatchChain
-      getter full_schema : Columnar::Schema
-      getter schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter schema : Arrow::Schema
       getter projection : Array(Int32)?
       getter filters : Array(LogicalExpr)
       getter fetch : Int64?
@@ -1709,8 +1748,8 @@ module Querious
       end
 
       private class BatchChainStream < RecordBatchStream
-        getter schema : Columnar::Schema
-        @batches : Array(Columnar::RecordBatch)
+        getter schema : Arrow::Schema
+        @batches : Array(Arrow::RecordBatch)
         @projection : Array(Int32)?
         @fetch : Int64?
         @context : TaskContext

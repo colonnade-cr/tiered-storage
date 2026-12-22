@@ -70,12 +70,12 @@ describe "Manifest Zone-Map Pruning & Compact Serialization" do
       Querious::BinaryExpr.new(
         Querious::ColumnExpr.new("service"),
         Querious::BinaryOp::Eq,
-        Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.utf8_view, "checkout")),
+        Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.utf8_view, "checkout")),
       ).as(Querious::LogicalExpr),
       Querious::BinaryExpr.new(
         Querious::ColumnExpr.new("status"),
         Querious::BinaryOp::Gte,
-        Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.int64, 500_i64)),
+        Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.int64, 500_i64)),
       ).as(Querious::LogicalExpr),
     ]
     matched, pruned = manifest.prune_files(f_str_int, time_column: "ts", tenant_id: "t1")
@@ -88,7 +88,7 @@ describe "Manifest Zone-Map Pruning & Compact Serialization" do
       Querious::BinaryExpr.new(
         Querious::ColumnExpr.new("score"),
         Querious::BinaryOp::Gt,
-        Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.float64, 0.7)),
+        Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.float64, 0.7)),
       ).as(Querious::LogicalExpr),
     ]
     matched2, pruned2 = manifest.prune_files(f_null)
@@ -100,8 +100,8 @@ describe "Manifest Zone-Map Pruning & Compact Serialization" do
       Querious::InListExpr.new(
         Querious::ColumnExpr.new("status"),
         [
-          Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.int64, 200_i64)).as(Querious::LogicalExpr),
-          Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.int64, 201_i64)).as(Querious::LogicalExpr),
+          Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.int64, 200_i64)).as(Querious::LogicalExpr),
+          Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.int64, 201_i64)).as(Querious::LogicalExpr),
         ],
       ).as(Querious::LogicalExpr),
     ]
@@ -119,10 +119,10 @@ describe "Manifest Zone-Map Pruning & Compact Serialization" do
   end
 
   it "integrates zero-IO zone-map pruning into TieredTable#scan_with_scope without reading missing .cidx files" do
-    schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("time_ns", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("latency", Querious::Columnar::DataType.int64, nullable: false),
+    schema = Arrow::Schema.new([
+      Arrow::Field.new("time_ns", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("latency", Arrow::DataType.int64, nullable: false),
     ])
     store = Querious::IOStore::MemoryObjectStore.new
     cfg = Querious::Tiered::TieredConfig.new(
@@ -156,12 +156,12 @@ describe "Manifest Zone-Map Pruning & Compact Serialization" do
       Querious::BinaryExpr.new(
         Querious::ColumnExpr.new("service"),
         Querious::BinaryOp::Eq,
-        Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.utf8_view, "svc-7")),
+        Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.utf8_view, "svc-7")),
       ).as(Querious::LogicalExpr),
       Querious::BinaryExpr.new(
         Querious::ColumnExpr.new("latency"),
         Querious::BinaryOp::Gte,
-        Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.int64, 700_i64)),
+        Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.int64, 700_i64)),
       ).as(Querious::LogicalExpr),
     ]
     scan = table.scan_with_scope(Querious::Tiered::QueryScope::ColdOnly, nil, filters, nil).as(Querious::Tiered::TieredScanExec)

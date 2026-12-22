@@ -1,6 +1,8 @@
+require "sync"
+require "wait_group"
 require "querious-bloom"
-require "querious-parquet"
-require "querious-vortex"
+require "arrow-parquet"
+require "arrow-vortex"
 require "querious-search"
 require "./query_scope"
 require "./lru_cache"
@@ -122,12 +124,12 @@ module Querious
     # Internal single-batch stream feeding `Parquet::Writer` / `Vortex::Writer` with
     # deterministic cleanup on early exit or error.
     private class SingleBatchStream < RecordBatchStream
-      getter schema : Columnar::Schema
-      @batch : Columnar::RecordBatch?
+      getter schema : Arrow::Schema
+      @batch : Arrow::RecordBatch?
       @watermark_sent = false
       @closed = false
 
-      def initialize(@schema : Columnar::Schema, batch : Columnar::RecordBatch)
+      def initialize(@schema : Arrow::Schema, batch : Arrow::RecordBatch)
         @batch = batch
       end
 
@@ -158,11 +160,11 @@ module Querious
     # Zero-IO empty cold stream returned when a predicate on a column missing from
     # an older cold file is provably false (all-NULL comparison) for every row.
     private class EmptyColdStream < RecordBatchStream
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       @watermark_sent = false
       @closed = false
 
-      def initialize(@schema : Columnar::Schema)
+      def initialize(@schema : Arrow::Schema)
       end
 
       def next_message : StreamMessage
@@ -184,18 +186,18 @@ module Querious
     # into the caller's expected projected schema (filling missing columns with nulls,
     # reordering columns, and widening compatible numeric types).
     private class SchemaAdaptStream < RecordBatchStream
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       @inner : RecordBatchStream
       @col_map : Array(Int32?)
-      @pool : Columnar::MemoryPool
+      @pool : Arrow::MemoryPool
       @preserve_dictionary : Bool
       @closed = false
 
       def initialize(
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @inner : RecordBatchStream,
         @col_map : Array(Int32?),
-        @pool : Columnar::MemoryPool,
+        @pool : Arrow::MemoryPool,
         @preserve_dictionary : Bool = false,
       )
       end
@@ -204,7 +206,7 @@ module Querious
         return EndOfStream.new if @closed
         msg = @inner.next_message
         case msg
-        when Columnar::RecordBatch
+        when Arrow::RecordBatch
           begin
             TieredSchemaEvolution.align_batch(
               msg,
@@ -234,18 +236,18 @@ module Querious
     # Zero-copy deletion-vector filtering stream that masks out tombstoned
     # file-local row IDs during cold-file scans.
     private class DeletionVectorStream < RecordBatchStream
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       @inner : RecordBatchStream
       @deleted_ids : Set(Int64)
-      @pool : Columnar::MemoryPool
+      @pool : Arrow::MemoryPool
       @row_offset : Int64 = 0_i64
       @closed = false
 
       def initialize(
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @inner : RecordBatchStream,
         @deleted_ids : Set(Int64),
-        @pool : Columnar::MemoryPool,
+        @pool : Arrow::MemoryPool,
       )
       end
 
@@ -254,7 +256,7 @@ module Querious
         loop do
           msg = @inner.next_message
           case msg
-          when Columnar::RecordBatch
+          when Arrow::RecordBatch
             rc = msg.row_count
             if rc == 0
               msg.release
@@ -288,10 +290,10 @@ module Querious
               next
             end
 
-            sel = Columnar::SelectionVector.from_indices(keep, pool: @pool)
+            sel = Arrow::SelectionVector.from_indices(keep, pool: @pool)
             begin
-              cols = Array(Columnar::ColumnArray).new(msg.column_count) { |ci| msg[ci].retain }
-              filtered = Columnar::RecordBatch.new(msg.schema, cols, msg.physical_row_count, sel)
+              cols = Array(Arrow::ColumnArray).new(msg.column_count) { |ci| msg[ci].retain }
+              filtered = Arrow::RecordBatch.new(msg.schema, cols, msg.physical_row_count, sel)
               msg.release
               return filtered
             rescue ex
@@ -340,7 +342,7 @@ module Querious
       TOMBSTONE_SUFFIX       = ".tombstone"
       INLINE_TOMBSTONE_LIMIT = 10_000
 
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter store : IOStore::ObjectStore
       getter config : TieredConfig
       getter hot : BatchChain
@@ -349,36 +351,41 @@ module Querious
       getter trace_index : TraceIndexManager?
 
       {% if flag?(:execution_context) %}
-        @@flush_ctx_mutex = Mutex.new
-        @@flush_exec_ctx : Fiber::ExecutionContext::Parallel? = nil
+        @@flush_ctx_mutex = Sync::Mutex.new
+        @@flush_exec_ctx = Atomic(Fiber::ExecutionContext::Parallel?).new(nil)
 
         protected def self.shared_flush_execution_context : Fiber::ExecutionContext::Parallel
-          if ctx = @@flush_exec_ctx
+          if ctx = @@flush_exec_ctx.get
             return ctx
           end
           @@flush_ctx_mutex.synchronize do
-            @@flush_exec_ctx ||= begin
-              workers = Math.min(8, Math.max(2, System.cpu_count.to_i32))
-              Fiber::ExecutionContext::Parallel.new("querious-cold-flush", maximum: workers).tap(&.scale_up)
+            if ctx = @@flush_exec_ctx.get
+              return ctx
             end
+            workers = Math.min(8, Math.max(2, System.cpu_count.to_i32))
+            ctx = Fiber::ExecutionContext::Parallel.new("querious-cold-flush", maximum: workers).tap(&.scale_up)
+            @@flush_exec_ctx.set(ctx)
+            ctx
           end
         end
       {% end %}
 
-      @flush_mutex = Mutex.new
-      @transition_mutex = Mutex.new
-      @cache_mutex = Mutex.new
-      @tenant_hot_mutex = Mutex.new
+      @flush_mutex = Sync::Mutex.new
+      @transition_mutex = Sync::RWLock.new
+      @cache_mutex = Sync::RWLock.new
+      @tenant_hot_mutex = Sync::RWLock.new
       @tenant_hot = {} of String => BatchChain
-      @tenant_flush_mutexes = {} of String => Mutex
-      @tenant_transition_mutexes = {} of String => Mutex
+      @tenant_flush_mutexes = {} of String => Sync::Mutex
+      @tenant_transition_mutexes = {} of String => Sync::RWLock
       @tenant_auto_flushing = {} of String => Atomic(Bool)
       @tenant_hot_compacting = {} of String => Atomic(Bool)
+      @hot_compact_wg = WaitGroup.new
+      @hot_compact_inflight = Atomic(Int32).new(0)
       @released = Atomic(Bool).new(false)
-      @tenant_manifests_mutex = Mutex.new
+      @tenant_manifests_mutex = Sync::RWLock.new
       @tenant_manifests = {} of String => ManifestStore
-      @bucket_compact_mutex = Mutex.new
-      @bucket_compact_locks = {} of {String, Int64} => Mutex
+      @bucket_compact_mutex = Sync::RWLock.new
+      @bucket_compact_locks = {} of {String, Int64} => Sync::Mutex
       @part_seq : Atomic(UInt64)
       @cold_files_cache = {} of String? => {Array(String), Time::Instant}
       @cold_files_cache_ttl : Time::Span = 2.seconds
@@ -388,16 +395,16 @@ module Querious
       @cidx_cache : LruCache(String, CompanionIndex?)
       @fts_cache : LruCache(String, Search::InvertedIndexSegment?)
       @cidx_reads_count = Atomic(Int64).new(0_i64)
-      @auto_flush_pool : Columnar::MemoryPool?
+      @auto_flush_pool : Arrow::MemoryPool?
       @mmap_store : MmapLocalReadStore? = nil
       @hot_bloom_columns : Array(String)
 
       def initialize(
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @store : IOStore::ObjectStore,
         @config : TieredConfig,
         @wal : ObjectWal? = nil,
-        @auto_flush_pool : Columnar::MemoryPool? = nil,
+        @auto_flush_pool : Arrow::MemoryPool? = nil,
       )
         hot_blooms = @config.bloom_columns.dup
         if (tc = @config.trace_id_column) && !hot_blooms.includes?(tc)
@@ -473,7 +480,10 @@ module Querious
       def manifest_store_for(tenant_id : String? = nil) : ManifestStore
         return @manifest_store unless @config.multi_tenant?
         tid = tenant_id || @config.tenant_id
-        @tenant_manifests_mutex.synchronize do
+        if existing = @tenant_manifests_mutex.read { @tenant_manifests[tid]? }
+          return existing
+        end
+        @tenant_manifests_mutex.write do
           @tenant_manifests[tid] ||= ManifestStore.new(@store, manifest_dir_for(tid), cache_ttl: @config.manifest_cache_ttl)
         end
       end
@@ -487,28 +497,48 @@ module Querious
         latest_manifest(tenant_id).try(&.snapshot_id)
       end
 
+      # Dynamically evolves this table's schema in-place (e.g. when auto-promoting
+      # newly discovered telemetry attributes into first-class Vortex columns).
+      # Aligns all hot `BatchChain`s immediately; historical cold Vortex/Parquet
+      # files continue to be read lazily via `TieredSchemaEvolution`.
+      def evolve_schema!(
+        new_schema : Arrow::Schema,
+        pool : Arrow::MemoryPool = @auto_flush_pool || Arrow::MemoryPool.default,
+      ) : Nil
+        @tenant_hot_mutex.write do
+          return unless SchemaEvolution.needs_alignment?(@schema, new_schema)
+          @tenant_hot.each_value do |chain|
+            chain.evolve_schema!(new_schema, pool)
+          end
+          @schema = new_schema
+        end
+      end
+
       # Returns the isolated hot `BatchChain` for `tenant_id`.
       def hot_chain_for(tenant_id : String) : BatchChain
-        @tenant_hot_mutex.synchronize do
+        if existing = @tenant_hot_mutex.read { @tenant_hot[tenant_id]? }
+          return existing
+        end
+        @tenant_hot_mutex.write do
           @tenant_hot[tenant_id] ||= BatchChain.new(@schema, bloom_columns: @hot_bloom_columns)
         end
       end
 
       def hot_nodes_pruned_total(tenant_id : String? = nil) : Int64
         eff_tid = tenant_id || @config.tenant_id
-        chain = @tenant_hot_mutex.synchronize { @tenant_hot[eff_tid]? }
+        chain = @tenant_hot_mutex.read { @tenant_hot[eff_tid]? }
         chain ? chain.hot_nodes_pruned_total : 0_i64
       end
 
       def reset_hot_nodes_pruned_total(tenant_id : String? = nil) : Nil
         eff_tid = tenant_id || @config.tenant_id
-        chain = @tenant_hot_mutex.synchronize { @tenant_hot[eff_tid]? }
+        chain = @tenant_hot_mutex.read { @tenant_hot[eff_tid]? }
         chain.try(&.reset_hot_nodes_pruned_total)
       end
 
       # Returns all tenant IDs currently holding unflushed hot data.
       def hot_tenant_ids : Array(String)
-        @tenant_hot_mutex.synchronize do
+        @tenant_hot_mutex.read do
           ids = [] of String
           @tenant_hot.each do |tid, chain|
             ids << tid if chain.batch_count > 0
@@ -521,20 +551,20 @@ module Querious
       # Total hot row count for `tenant_id`, or across all tenants when `tenant_id` is nil.
       def hot_row_count(tenant_id : String? = nil) : Int64
         if tid = tenant_id
-          chain = @tenant_hot_mutex.synchronize { @tenant_hot[tid]? }
+          chain = @tenant_hot_mutex.read { @tenant_hot[tid]? }
           return chain ? chain.row_count : 0_i64
         end
-        chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
+        chains = @tenant_hot_mutex.read { @tenant_hot.values }
         chains.sum(&.row_count)
       end
 
       # Total hot batch count for `tenant_id`, or across all tenants when `tenant_id` is nil.
       def hot_batch_count(tenant_id : String? = nil) : Int32
         if tid = tenant_id
-          chain = @tenant_hot_mutex.synchronize { @tenant_hot[tid]? }
+          chain = @tenant_hot_mutex.read { @tenant_hot[tid]? }
           return chain ? chain.batch_count : 0
         end
-        chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
+        chains = @tenant_hot_mutex.read { @tenant_hot.values }
         chains.sum(&.batch_count)
       end
 
@@ -542,10 +572,10 @@ module Querious
       def discover_all_tenant_ids : Array(String)
         return [@config.tenant_id] unless @config.multi_tenant?
         tenants = Set(String).new
-        @tenant_hot_mutex.synchronize do
+        @tenant_hot_mutex.read do
           @tenant_hot.each_key { |k| tenants << k }
         end
-        @tenant_manifests_mutex.synchronize do
+        @tenant_manifests_mutex.read do
           @tenant_manifests.each_key { |k| tenants << k }
         end
         prefix = StorePaths.join(manifest_dir, "tenants") + "/"
@@ -559,33 +589,49 @@ module Querious
         tenants.to_a.sort!
       end
 
-      private def flush_mutex_for(tenant_id : String) : Mutex
-        @tenant_hot_mutex.synchronize do
-          @tenant_flush_mutexes[tenant_id] ||= Mutex.new
+      private def flush_mutex_for(tenant_id : String) : Sync::Mutex
+        if existing = @tenant_hot_mutex.read { @tenant_flush_mutexes[tenant_id]? }
+          return existing
+        end
+        @tenant_hot_mutex.write do
+          @tenant_flush_mutexes[tenant_id] ||= Sync::Mutex.new
         end
       end
 
-      private def transition_mutex_for(tenant_id : String) : Mutex
-        @tenant_hot_mutex.synchronize do
-          @tenant_transition_mutexes[tenant_id] ||= Mutex.new
+      private def transition_mutex_for(tenant_id : String) : Sync::RWLock
+        if existing = @tenant_hot_mutex.read { @tenant_transition_mutexes[tenant_id]? }
+          return existing
+        end
+        @tenant_hot_mutex.write do
+          @tenant_transition_mutexes[tenant_id] ||= Sync::RWLock.new
         end
       end
 
       private def auto_flush_flag_for(tenant_id : String) : Atomic(Bool)
-        @tenant_hot_mutex.synchronize do
+        if existing = @tenant_hot_mutex.read { @tenant_auto_flushing[tenant_id]? }
+          return existing
+        end
+        @tenant_hot_mutex.write do
           @tenant_auto_flushing[tenant_id] ||= Atomic(Bool).new(false)
         end
       end
 
       private def hot_compact_flag_for(tenant_id : String) : Atomic(Bool)
-        @tenant_hot_mutex.synchronize do
+        if existing = @tenant_hot_mutex.read { @tenant_hot_compacting[tenant_id]? }
+          return existing
+        end
+        @tenant_hot_mutex.write do
           @tenant_hot_compacting[tenant_id] ||= Atomic(Bool).new(false)
         end
       end
 
-      private def bucket_compact_mutex_for(tenant_id : String, bucket_id : Int64) : Mutex
-        @bucket_compact_mutex.synchronize do
-          @bucket_compact_locks[{tenant_id, bucket_id}] ||= Mutex.new
+      private def bucket_compact_mutex_for(tenant_id : String, bucket_id : Int64) : Sync::Mutex
+        key = {tenant_id, bucket_id}
+        if existing = @bucket_compact_mutex.read { @bucket_compact_locks[key]? }
+          return existing
+        end
+        @bucket_compact_mutex.write do
+          @bucket_compact_locks[key] ||= Sync::Mutex.new
         end
       end
 
@@ -599,7 +645,7 @@ module Querious
 
       private def with_flush_locks(tenant_ids : Array(String), &block)
         sorted = tenant_ids.uniq.sort
-        acquired = Array(Mutex).new(sorted.size)
+        acquired = Array(Sync::Mutex).new(sorted.size)
         begin
           sorted.each do |tid|
             m = flush_mutex_for(tid)
@@ -613,7 +659,7 @@ module Querious
       end
 
       def invalidate_cold_cache : Nil
-        @cache_mutex.synchronize do
+        @cache_mutex.write do
           @cold_files_cache.clear
         end
       end
@@ -688,36 +734,37 @@ module Querious
       # `hot_max_rows`, `hot_max_bytes`, or `hot_max_age_ns`, triggers a non-blocking
       # background flush for that tenant.
       def append(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         wal_seq : UInt64 = 0_u64,
         tenant_id : String? = nil,
         ingested_at_ns : Int64 = Time.utc.to_unix_ns.to_i64,
       ) : ChainNode
+        pool = @auto_flush_pool || Arrow::MemoryPool.default
         if tid = tenant_id
-          node = hot_chain_for(tid).append(batch, wal_seq, ingested_at_ns, explicit_tenant: true)
+          node = hot_chain_for(tid).append(batch, wal_seq, ingested_at_ns, explicit_tenant: true, pool: pool)
           maybe_trigger_hot_compact(tid)
           maybe_trigger_auto_flush(tid, ingested_at_ns)
           return node
         end
 
         if @config.multi_tenant? && batch.row_count > 0
-          if tid_col_idx = @schema.index_of?("tenant_id")
+          if tid_col_idx = batch.schema.index_of?("tenant_id")
             col = batch[tid_col_idx]
-            if col.is_a?(Columnar::Utf8ViewArray)
+            if col.is_a?(Arrow::Utf8ViewArray)
               return append_split_by_tenant_column(batch, col, wal_seq, ingested_at_ns)
             end
           end
         end
 
-        node = @hot.append(batch, wal_seq, ingested_at_ns, explicit_tenant: false)
+        node = @hot.append(batch, wal_seq, ingested_at_ns, explicit_tenant: false, pool: pool)
         maybe_trigger_hot_compact(@config.tenant_id)
         maybe_trigger_auto_flush(@config.tenant_id, ingested_at_ns)
         node
       end
 
       private def append_split_by_tenant_column(
-        batch : Columnar::RecordBatch,
-        col : Columnar::Utf8ViewArray,
+        batch : Arrow::RecordBatch,
+        col : Arrow::Utf8ViewArray,
         wal_seq : UInt64,
         ingested_at_ns : Int64,
       ) : ChainNode
@@ -752,12 +799,12 @@ module Querious
           (groups[t] ||= [] of UInt32) << phys.to_u32
         end
 
-        pool = @auto_flush_pool || Columnar::MemoryPool.default
+        pool = @auto_flush_pool || Arrow::MemoryPool.default
         last_node : ChainNode? = nil
         groups.each do |tid, indices|
-          sel = Columnar::SelectionVector.from_indices(indices, pool: pool)
-          cols = Array(Columnar::ColumnArray).new(batch.column_count) { |ci| batch[ci].retain }
-          sub = Columnar::RecordBatch.new(batch.schema, cols, batch.physical_row_count, sel)
+          sel = Arrow::SelectionVector.from_indices(indices, pool: pool)
+          cols = Array(Arrow::ColumnArray).new(batch.column_count) { |ci| batch[ci].retain }
+          sub = Arrow::RecordBatch.new(batch.schema, cols, batch.physical_row_count, sel)
           begin
             last_node = hot_chain_for(tid).append(sub, wal_seq, ingested_at_ns, explicit_tenant: true)
             maybe_trigger_hot_compact(tid)
@@ -776,12 +823,12 @@ module Querious
         now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
       ) : Bool
         if tid = tenant_id
-          chain = @tenant_hot_mutex.synchronize { @tenant_hot[tid]? }
+          chain = @tenant_hot_mutex.read { @tenant_hot[tid]? }
           return false unless chain
           return chain_needs_flush?(chain, now_ns)
         end
 
-        chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
+        chains = @tenant_hot_mutex.read { @tenant_hot.values }
         chains.any? { |c| chain_needs_flush?(c, now_ns) }
       end
 
@@ -804,7 +851,16 @@ module Querious
         flag = hot_compact_flag_for(tenant_id)
         return if flag.swap(true)
 
-        pool = @auto_flush_pool || Columnar::MemoryPool.default
+        @hot_compact_wg.add(1)
+        @hot_compact_inflight.add(1)
+        if @released.get
+          flag.set(false)
+          @hot_compact_inflight.sub(1)
+          @hot_compact_wg.done
+          return
+        end
+
+        pool = @auto_flush_pool || Arrow::MemoryPool.default
         f_mutex = flush_mutex_for(tenant_id)
         spawn do
           begin
@@ -820,6 +876,8 @@ module Querious
             # Non-critical background compaction; hot batches remain intact on error.
           ensure
             flag.set(false)
+            @hot_compact_inflight.sub(1)
+            @hot_compact_wg.done
           end
         end
       end
@@ -830,7 +888,7 @@ module Querious
         flag = auto_flush_flag_for(tenant_id)
         return if flag.swap(true)
 
-        pool = @auto_flush_pool || Columnar::MemoryPool.default
+        pool = @auto_flush_pool || Arrow::MemoryPool.default
         spawn do
           begin
             flush_to_cold(pool, tenant_id: tenant_id)
@@ -849,7 +907,7 @@ module Querious
       def durable_wal_watermark(tenant_id : String? = nil) : UInt64
         manifest_wm = latest_manifest(tenant_id).try(&.max_wal_watermark(@config.node_id)) || 0_u64
         wal_wm = @wal.try(&.load_watermark) || 0_u64
-        hot_wm = @tenant_hot_mutex.synchronize do
+        hot_wm = @tenant_hot_mutex.read do
           best = 0_u64
           @tenant_hot.each_value do |c|
             w = c.durable_watermark
@@ -869,7 +927,7 @@ module Querious
       # tenant-tagged cold file and tenant manifest so multi-tenant data never leaks
       # across tenants or into `"default"`.
       def flush_to_cold(
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         tenant_id : String? = nil,
         fencing_token : UInt64? = @config.fencing_token,
       ) : Int64
@@ -887,7 +945,7 @@ module Querious
       end
 
       private def flush_single_tenant_to_cold(
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         tenant_id : String,
         fencing_token : UInt64?,
       ) : Int64
@@ -909,7 +967,7 @@ module Querious
 
             non_empty = batches.reject(&.empty?)
             if non_empty.empty?
-              t_mutex.synchronize { chain.mark_flushed(nodes) }
+              t_mutex.write { chain.mark_flushed(nodes) }
               chain.evict_flushed
               return 0_i64
             end
@@ -917,7 +975,7 @@ module Querious
             dense = if non_empty.size == 1 && non_empty[0].selection.nil?
                       non_empty[0].retain
                     else
-                      Columnar::Kernels.concat_batches(non_empty, @schema, pool)
+                      Arrow::Kernels.concat_batches(non_empty, @schema, pool)
                     end
             begin
               flushed_rows = dense.row_count.to_i64
@@ -975,8 +1033,8 @@ module Querious
                 end
               end
 
-              # Fast in-memory atomic swap ONLY under tenant's transition mutex!
-              t_mutex.synchronize do
+              # Fast in-memory atomic swap ONLY under tenant's transition lock!
+              t_mutex.write do
                 chain.mark_flushed(nodes)
               end
               invalidate_cold_cache
@@ -1054,7 +1112,7 @@ module Querious
 
         use_cache = @store.is_a?(IOStore::LocalObjectStore)
         if use_cache
-          @cache_mutex.synchronize do
+          @cache_mutex.read do
             if entry = @cold_files_cache[eff_tenant]?
               cached, at = entry
               if (Time.instant - at) < @cold_files_cache_ttl
@@ -1123,7 +1181,7 @@ module Querious
         res = matched.to_a
         res.sort!
         if use_cache
-          @cache_mutex.synchronize do
+          @cache_mutex.write do
             @cold_files_cache[eff_tenant] = {res, Time.instant}
           end
         end
@@ -1232,7 +1290,7 @@ module Querious
       # Runs WITHOUT holding a global flush lock so hot flushes and disjoint-bucket
       # compactions proceed concurrently.
       def compact_cold(
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         min_files : Int32 = 2,
         all_nodes : Bool = false,
         bucket_ns : Int64 = @config.compaction_bucket_ns,
@@ -1317,7 +1375,7 @@ module Querious
         tenant_id : String? = nil,
         projection : Array(Int32)? = nil,
         filters : Array(LogicalExpr) = [] of LogicalExpr,
-        pool : Columnar::MemoryPool = @auto_flush_pool || Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = @auto_flush_pool || Arrow::MemoryPool.default,
         fetch : Int64? = nil,
       ) : ExecutionPlan
         raise Error.new("scan_at_version requires TableManifest (use_manifest: true)") unless @config.use_manifest?
@@ -1334,7 +1392,7 @@ module Querious
         tenant_id : String? = nil,
         projection : Array(Int32)? = nil,
         filters : Array(LogicalExpr) = [] of LogicalExpr,
-        pool : Columnar::MemoryPool = @auto_flush_pool || Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = @auto_flush_pool || Arrow::MemoryPool.default,
         fetch : Int64? = nil,
       ) : ExecutionPlan
         raise Error.new("scan_at_time requires TableManifest (use_manifest: true)") unless @config.use_manifest?
@@ -1590,7 +1648,7 @@ module Querious
       end
 
       private def compact_single_manifest(
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         min_files : Int32,
         all_nodes : Bool,
         bucket_ns : Int64,
@@ -1662,7 +1720,7 @@ module Querious
           b_mutex.synchronize do
             new_entries = [] of ManifestFileEntry
             uploaded_paths = [] of String
-            acc_batches = [] of Columnar::RecordBatch
+            acc_batches = [] of Arrow::RecordBatch
             acc_est_bytes = 0_i64
             old_path_set = bucket_entries.map(&.path).to_set
 
@@ -1756,7 +1814,7 @@ module Querious
                   evict_cold_caches(bucket_entries.map(&.path))
                 end
               else
-                transition_mutex_for(b_tenant).synchronize do
+                transition_mutex_for(b_tenant).write do
                   if grace_period <= Time::Span.zero
                     delete_paths_and_evict_caches(superseded_paths, bucket_entries.map(&.path))
                   end
@@ -1869,7 +1927,7 @@ module Querious
       # vectors in the transactional `TableManifest` for every affected cold file.
       # Returns total rows deleted.
       def delete_where_predicate(
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         predicate : LogicalExpr,
         tenant_id : String? = nil,
         fencing_token : UInt64? = @config.fencing_token,
@@ -1880,7 +1938,7 @@ module Querious
         lock_tids = if tid = eff_tenant
                       [tid]
                     else
-                      tids = @tenant_hot_mutex.synchronize { @tenant_hot.keys }
+                      tids = @tenant_hot_mutex.read { @tenant_hot.keys }
                       tids << @config.tenant_id unless tids.includes?(@config.tenant_id)
                       tids
                     end
@@ -1890,10 +1948,10 @@ module Querious
 
           # 1. Filter matching rows out of target tenant's hot BatchChain(s)
           target_chains = if tid = eff_tenant
-                            c = @tenant_hot_mutex.synchronize { @tenant_hot[tid]? }
+                            c = @tenant_hot_mutex.read { @tenant_hot[tid]? }
                             c ? [c] : [] of BatchChain
                           else
-                            @tenant_hot_mutex.synchronize { @tenant_hot.values }
+                            @tenant_hot_mutex.read { @tenant_hot.values }
                           end
 
           target_chains.each do |chain|
@@ -1914,10 +1972,10 @@ module Querious
                 elsif keep.empty?
                   nil # drop entire batch
                 else
-                  sel = Columnar::SelectionVector.from_indices(keep, pool: pool)
+                  sel = Arrow::SelectionVector.from_indices(keep, pool: pool)
                   begin
-                    cols = Array(Columnar::ColumnArray).new(batch.column_count) { |ci| batch[ci].retain }
-                    Columnar::RecordBatch.new(batch.schema, cols, batch.physical_row_count, sel)
+                    cols = Array(Arrow::ColumnArray).new(batch.column_count) { |ci| batch[ci].retain }
+                    Arrow::RecordBatch.new(batch.schema, cols, batch.physical_row_count, sel)
                   rescue ex
                     sel.release
                     raise ex
@@ -2026,8 +2084,8 @@ module Querious
 
         f_mutex.synchronize do
           # 1. Purge tenant's hot BatchChain so zero hot rows remain for this tenant
-          t_mutex.synchronize do
-            if chain = @tenant_hot_mutex.synchronize { @tenant_hot[tenant_id]? }
+          t_mutex.write do
+            if chain = @tenant_hot_mutex.read { @tenant_hot[tenant_id]? }
               chain.clear_all
             end
           end
@@ -2097,7 +2155,7 @@ module Querious
             if manifest_empty_after
               mstore.purge_all
               if @config.multi_tenant?
-                @tenant_manifests_mutex.synchronize { @tenant_manifests.delete(tenant_id) }
+                @tenant_manifests_mutex.write { @tenant_manifests.delete(tenant_id) }
               end
             end
 
@@ -2108,7 +2166,7 @@ module Querious
           # Fallback when no manifest exists (also clean up any stray manifest version files)
           if @config.use_manifest? && @config.multi_tenant?
             manifest_store_for(tenant_id).purge_all
-            @tenant_manifests_mutex.synchronize { @tenant_manifests.delete(tenant_id) }
+            @tenant_manifests_mutex.write { @tenant_manifests.delete(tenant_id) }
           end
 
           prefix = StorePaths.join(@config.cold_root, "tenants", tenant_id) + "/"
@@ -2199,7 +2257,7 @@ module Querious
           end
 
           unless to_delete.empty?
-            @transition_mutex.synchronize do
+            @transition_mutex.write do
               delete_paths_and_evict_caches(to_delete, cold_paths)
             end
             invalidate_cold_cache
@@ -2212,7 +2270,7 @@ module Querious
       # compaction (if enough eligible cold files exist), pending-delete GC, and
       # retention (if `retention_ns` is configured).
       def run_maintenance(
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
         min_compact_files : Int32 = 4,
       ) : MaintenanceStats
@@ -2302,25 +2360,25 @@ module Querious
         scope : QueryScope,
         tenant_id : String? = nil,
         projection : Array(Int32)? = nil,
-        projected_schema : Columnar::Schema? = nil,
+        projected_schema : Arrow::Schema? = nil,
         filters : Array(LogicalExpr)? = nil,
         preserve_dictionary : Bool = false,
-        pool : Columnar::MemoryPool? = nil,
-      ) : Array(Columnar::RecordBatch)
-        return [] of Columnar::RecordBatch unless scope.all? || scope.hot_only?
+        pool : Arrow::MemoryPool? = nil,
+      ) : Array(Arrow::RecordBatch)
+        return [] of Arrow::RecordBatch unless scope.all? || scope.hot_only?
         eff_tid = tenant_id || @config.tenant_id
         t_mutex = transition_mutex_for(eff_tid)
-        chain, retained_nodes = t_mutex.synchronize do
-          c = @tenant_hot_mutex.synchronize { @tenant_hot[eff_tid]? }
+        chain, retained_nodes = t_mutex.read do
+          c = @tenant_hot_mutex.read { @tenant_hot[eff_tid]? }
           if c
             {c, c.retain_unflushed_nodes}
           else
             {nil, [] of ChainNode}
           end
         end
-        return [] of Columnar::RecordBatch unless chain && !retained_nodes.empty?
+        return [] of Arrow::RecordBatch unless chain && !retained_nodes.empty?
 
-        eff_pool = @auto_flush_pool || pool || Columnar::MemoryPool.default
+        eff_pool = @auto_flush_pool || pool || Arrow::MemoryPool.default
         chain.materialize_nodes_for_scan(
           retained_nodes,
           projection: projection,
@@ -2337,7 +2395,7 @@ module Querious
         filters : Array(LogicalExpr),
         tenant_id : String? = nil,
         assigned_files : Set(String)? = nil,
-      ) : {Array(Columnar::RecordBatch), Array(ManifestFileEntry), Int32}
+      ) : {Array(Arrow::RecordBatch), Array(ManifestFileEntry), Int32}
         hot_batches = snapshot_hot_for_scan(scope, tenant_id: tenant_id, filters: filters)
         cold_candidates = [] of ManifestFileEntry
 
@@ -2596,7 +2654,7 @@ module Querious
           rstore = cold_read_store
           meta = cached_vortex_metadata(rstore, cold_path)
           if tc_idx = meta.schema.index_of?(time_col)
-            zm_pool = Columnar::MemoryPool.default
+            zm_pool = Arrow::MemoryPool.default
             zone_maps = rstore.open_read(cold_path) do |io|
               Vortex::Reader.load_zone_maps(io, meta, [tc_idx], zm_pool)
             end
@@ -2604,14 +2662,14 @@ module Querious
               if zm = zone_maps[tc_idx]?
                 file_min : Int64? = nil
                 file_max : Int64? = nil
-                if min_c = zm.min_col.as?(Columnar::Int64Array)
+                if min_c = zm.min_col.as?(Arrow::Int64Array)
                   min_c.length.times do |i|
                     next if min_c.null?(i)
                     v = min_c.values_ptr[i]
                     file_min = file_min ? Math.min(file_min, v) : v
                   end
                 end
-                if max_c = zm.max_col.as?(Columnar::Int64Array)
+                if max_c = zm.max_col.as?(Arrow::Int64Array)
                   max_c.length.times do |i|
                     next if max_c.null?(i)
                     v = max_c.values_ptr[i]
@@ -2723,7 +2781,7 @@ module Querious
         wal_segs = include_wal ? (@wal.try(&.cached_segment_count) || 0) : 0
         manifest_wm = snap.try(&.max_wal_watermark(@config.node_id)) || 0_u64
         wal_wm = include_wal ? (@wal.try(&.cached_watermark) || 0_u64) : 0_u64
-        hot_wm, h_batches, h_rows = @tenant_hot_mutex.synchronize do
+        hot_wm, h_batches, h_rows = @tenant_hot_mutex.read do
           best = 0_u64
           bc = 0
           rc = 0_i64
@@ -2751,12 +2809,18 @@ module Querious
 
       def release : Nil
         @released.set(true)
-        flags = @tenant_hot_mutex.synchronize { @tenant_hot_compacting.values }
-        deadline = Time.instant + 500.milliseconds
-        while flags.any?(&.get) && Time.instant < deadline
-          Fiber.yield
+        if @hot_compact_inflight.get > 0
+          done = Channel(Nil).new(1)
+          spawn do
+            @hot_compact_wg.wait
+            done.send(nil)
+          end
+          select
+          when done.receive
+          when timeout(500.milliseconds)
+          end
         end
-        chains = @tenant_hot_mutex.synchronize { @tenant_hot.values }
+        chains = @tenant_hot_mutex.read { @tenant_hot.values }
         chains.each(&.release_all)
         @mmap_store.try(&.evict_all)
       end
@@ -2833,7 +2897,7 @@ module Querious
           meta,
           file_schema,
           file_filters,
-          Columnar::MemoryPool.default,
+          Arrow::MemoryPool.default,
           candidates: sbbf_candidates,
         )
         active
@@ -2844,8 +2908,8 @@ module Querious
       protected def open_cold_entry_stream(
         store : IOStore::ObjectStore,
         entry : ManifestFileEntry,
-        full_schema : Columnar::Schema,
-        out_schema : Columnar::Schema,
+        full_schema : Arrow::Schema,
+        out_schema : Arrow::Schema,
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
         rem_fetch : Int64?,
@@ -2892,8 +2956,8 @@ module Querious
       protected def open_cold_file_stream(
         store : IOStore::ObjectStore,
         cold_path : String,
-        full_schema : Columnar::Schema,
-        out_schema : Columnar::Schema,
+        full_schema : Arrow::Schema,
+        out_schema : Arrow::Schema,
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
         rem_fetch : Int64?,
@@ -2989,7 +3053,7 @@ module Querious
           end
         else
           meta = cached_parquet_metadata(store, cold_path)
-          file_schema = meta.to_querious_schema
+          file_schema = meta.to_arrow_schema
 
           if TieredSchemaEvolution.provably_false_on_missing_columns?(filters, file_schema)
             return EmptyColdStream.new(out_schema)
@@ -3044,13 +3108,13 @@ module Querious
       end
 
       private def write_compacted_chunk(
-        batches : Array(Columnar::RecordBatch),
+        batches : Array(Arrow::RecordBatch),
         tenant_id : String,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         uploaded_paths : Array(String),
         old_paths : Set(String)? = nil,
       ) : ManifestFileEntry?
-        dense = Columnar::Kernels.concat_batches(batches, @schema, pool)
+        dense = Arrow::Kernels.concat_batches(batches, @schema, pool)
         begin
           return nil if dense.row_count == 0
           cold_buf, cidx_bytes, fts_bytes, min_t, max_t, col_stats = encode_cold_artifacts(dense, pool)
@@ -3100,12 +3164,12 @@ module Querious
         end
       end
 
-      private def estimate_batch_bytes(batch : Columnar::RecordBatch) : Int64
+      private def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
         # Lightweight upper-bound memory estimate for streaming compaction target_file_bytes
         est = batch.row_count.to_i64 * batch.column_count.to_i64 * 16_i64
         batch.column_count.times do |ci|
           col = batch[ci]
-          if col.is_a?(Columnar::Utf8ViewArray)
+          if col.is_a?(Arrow::Utf8ViewArray)
             sample = Math.min(batch.row_count, 32)
             if sample > 0
               sbytes = 0_i64
@@ -3120,12 +3184,12 @@ module Querious
         est
       end
 
-      private def eval_bool_true?(arr : Columnar::ColumnArray, row : Int32) : Bool
-        if arr.is_a?(Columnar::ConstantArray)
+      private def eval_bool_true?(arr : Arrow::ColumnArray, row : Int32) : Bool
+        if arr.is_a?(Arrow::ConstantArray)
           return eval_bool_true?(arr.value, 0)
         end
         return false if arr.null?(row)
-        arr.as(Columnar::BooleanArray).raw_value(row)
+        arr.as(Arrow::BooleanArray).raw_value(row)
       end
 
       private def pushable_filter?(expr : LogicalExpr) : Bool
@@ -3154,9 +3218,9 @@ module Querious
       end
 
       private def encode_cold_artifacts(
-        dense : Columnar::RecordBatch,
-        pool : Columnar::MemoryPool,
-      ) : {Columnar::AlignedBuffer, Bytes?, Bytes?, Int64?, Int64?, Hash(String, ColumnStatSummary)}
+        dense : Arrow::RecordBatch,
+        pool : Arrow::MemoryPool,
+      ) : {Arrow::AlignedBuffer, Bytes?, Bytes?, Int64?, Int64?, Hash(String, ColumnStatSummary)}
         sorted_batch = sort_batch_for_cold(dense, pool)
         begin
           {% if flag?(:execution_context) %}
@@ -3165,8 +3229,8 @@ module Querious
             end
           {% end %}
 
-          io = Columnar::AlignedBufferIO.new(65_536, pool: pool)
-          cold_buf : Columnar::AlignedBuffer? = nil
+          io = Arrow::AlignedBufferIO.new(65_536, pool: pool)
+          cold_buf : Arrow::AlignedBuffer? = nil
           begin
             case @config.cold_format
             when .vortex?
@@ -3238,9 +3302,9 @@ module Querious
         # `sorted_batch`, joining every fiber before returning so `sorted_batch` stays alive
         # and exceptions propagate deterministically with zero `MemoryPool` leaks.
         private def encode_cold_artifacts_parallel(
-          sorted_batch : Columnar::RecordBatch,
-          pool : Columnar::MemoryPool,
-        ) : {Columnar::AlignedBuffer, Bytes?, Bytes?, Int64?, Int64?, Hash(String, ColumnStatSummary)}
+          sorted_batch : Arrow::RecordBatch,
+          pool : Arrow::MemoryPool,
+        ) : {Arrow::AlignedBuffer, Bytes?, Bytes?, Int64?, Int64?, Hash(String, ColumnStatSummary)}
           exec_ctx : Fiber::ExecutionContext = if configured = @config.vortex_options.execution_context
             if pctx = configured.as?(Fiber::ExecutionContext::Parallel)
               pctx.scale_up if pctx.size < pctx.capacity
@@ -3272,7 +3336,7 @@ module Querious
           if tc = @config.time_column
             if tc_idx = @schema.index_of?(tc)
               tcol = sorted_batch[tc_idx]
-              time_covered_by_stats = tcol.is_a?(Columnar::Int64Array) || tcol.is_a?(Columnar::Int32Array)
+              time_covered_by_stats = tcol.is_a?(Arrow::Int64Array) || tcol.is_a?(Arrow::Int32Array)
             end
           end
 
@@ -3316,9 +3380,9 @@ module Querious
           end
 
           # Run primary cold file encoding on current fiber into off-GC AlignedBufferIO
-          io = Columnar::AlignedBufferIO.new(65_536, pool: pool)
+          io = Arrow::AlignedBufferIO.new(65_536, pool: pool)
           cold_err : Exception? = nil
-          cold_buf : Columnar::AlignedBuffer? = nil
+          cold_buf : Arrow::AlignedBuffer? = nil
           begin
             case @config.cold_format
             when .vortex?
@@ -3386,9 +3450,9 @@ module Querious
       # Column type dispatch is hoisted completely out of the O(N log N) comparator.
       # Returns a retained `RecordBatch` owned by the caller.
       private def sort_batch_for_cold(
-        dense : Columnar::RecordBatch,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch
+        dense : Arrow::RecordBatch,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch
         return dense.retain if @config.sort_columns.empty? || dense.row_count <= 1
 
         sort_cols = [] of Int32
@@ -3408,14 +3472,14 @@ module Querious
                 end
         return dense.retain if order.nil?
 
-        sel = Columnar::SelectionVector.from_indices(order, pool: pool)
+        sel = Arrow::SelectionVector.from_indices(order, pool: pool)
         begin
-          cols = Array(Columnar::ColumnArray).new(dense.column_count)
+          cols = Array(Arrow::ColumnArray).new(dense.column_count)
           begin
             dense.column_count.times do |ci|
-              cols << Columnar::Kernels.take(dense[ci], sel, pool)
+              cols << Arrow::Kernels.take(dense[ci], sel, pool)
             end
-            Columnar::RecordBatch.new(@schema, cols, rc, nil)
+            Arrow::RecordBatch.new(@schema, cols, rc, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -3427,10 +3491,10 @@ module Querious
 
       # Returns `nil` if already sorted; otherwise returns sorted row indices with
       # column type dispatch hoisted outside the O(N log N) comparator loop.
-      private def compute_single_column_sort_order(col : Columnar::ColumnArray, rc : Int32) : Array(UInt32)?
+      private def compute_single_column_sort_order(col : Arrow::ColumnArray, rc : Int32) : Array(UInt32)?
         has_nulls = !col.validity.nil?
         case col
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           i64_ptr = col.values_ptr
           if !has_nulls
             return nil if already_sorted?(rc) { |a, b| i64_ptr[a] <=> i64_ptr[b] }
@@ -3451,7 +3515,7 @@ module Querious
             end
             return order
           end
-        when Columnar::Int32Array
+        when Arrow::Int32Array
           i32_ptr = col.values_ptr
           if !has_nulls
             return nil if already_sorted?(rc) { |a, b| i32_ptr[a] <=> i32_ptr[b] }
@@ -3472,7 +3536,7 @@ module Querious
             end
             return order
           end
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           f64_ptr = col.values_ptr
           if !has_nulls
             return nil if already_sorted?(rc) { |a, b| compare_floats(f64_ptr[a], f64_ptr[b]) }
@@ -3484,7 +3548,7 @@ module Querious
             end
             return order
           end
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           if !has_nulls
             return nil if already_sorted?(rc) { |a, b| compare_byte_slices(col.raw_bytes(a), col.raw_bytes(b)) }
             order = Array(UInt32).new(rc) { |i| i.to_u32 }
@@ -3564,34 +3628,34 @@ module Querious
 
       # Resolves the concrete column type ONCE and returns a specialized comparator
       # closure (NULLS LAST, NaN last) for multi-column or fallback cold sorting.
-      private def build_column_comparator(col : Columnar::ColumnArray) : Proc(Int32, Int32, Int32)
+      private def build_column_comparator(col : Arrow::ColumnArray) : Proc(Int32, Int32, Int32)
         has_nulls = !col.validity.nil?
         case col
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           i64_ptr = col.values_ptr
           has_nulls ? ->(a : Int32, b : Int32) { cmp_nullable_ord(col, i64_ptr, a, b) } : ->(a : Int32, b : Int32) { i64_ptr[a] <=> i64_ptr[b] }
-        when Columnar::Int32Array
+        when Arrow::Int32Array
           i32_ptr = col.values_ptr
           has_nulls ? ->(a : Int32, b : Int32) { cmp_nullable_ord(col, i32_ptr, a, b) } : ->(a : Int32, b : Int32) { i32_ptr[a] <=> i32_ptr[b] }
-        when Columnar::Int16Array
+        when Arrow::Int16Array
           i16_ptr = col.values_ptr
           has_nulls ? ->(a : Int32, b : Int32) { cmp_nullable_ord(col, i16_ptr, a, b) } : ->(a : Int32, b : Int32) { i16_ptr[a] <=> i16_ptr[b] }
-        when Columnar::Int8Array
+        when Arrow::Int8Array
           i8_ptr = col.values_ptr
           has_nulls ? ->(a : Int32, b : Int32) { cmp_nullable_ord(col, i8_ptr, a, b) } : ->(a : Int32, b : Int32) { i8_ptr[a] <=> i8_ptr[b] }
-        when Columnar::UInt64Array
+        when Arrow::UInt64Array
           u64_ptr = col.values_ptr
           has_nulls ? ->(a : Int32, b : Int32) { cmp_nullable_ord(col, u64_ptr, a, b) } : ->(a : Int32, b : Int32) { u64_ptr[a] <=> u64_ptr[b] }
-        when Columnar::UInt32Array
+        when Arrow::UInt32Array
           u32_ptr = col.values_ptr
           has_nulls ? ->(a : Int32, b : Int32) { cmp_nullable_ord(col, u32_ptr, a, b) } : ->(a : Int32, b : Int32) { u32_ptr[a] <=> u32_ptr[b] }
-        when Columnar::UInt16Array
+        when Arrow::UInt16Array
           u16_ptr = col.values_ptr
           has_nulls ? ->(a : Int32, b : Int32) { cmp_nullable_ord(col, u16_ptr, a, b) } : ->(a : Int32, b : Int32) { u16_ptr[a] <=> u16_ptr[b] }
-        when Columnar::UInt8Array
+        when Arrow::UInt8Array
           u8_ptr = col.values_ptr
           has_nulls ? ->(a : Int32, b : Int32) { cmp_nullable_ord(col, u8_ptr, a, b) } : ->(a : Int32, b : Int32) { u8_ptr[a] <=> u8_ptr[b] }
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           f64_ptr = col.values_ptr
           if has_nulls
             ->(a : Int32, b : Int32) do
@@ -3602,7 +3666,7 @@ module Querious
           else
             ->(a : Int32, b : Int32) { compare_floats(f64_ptr[a], f64_ptr[b]) }
           end
-        when Columnar::Float32Array
+        when Arrow::Float32Array
           f32_ptr = col.values_ptr
           if has_nulls
             ->(a : Int32, b : Int32) do
@@ -3613,7 +3677,7 @@ module Querious
           else
             ->(a : Int32, b : Int32) { compare_floats(f32_ptr[a].to_f64, f32_ptr[b].to_f64) }
           end
-        when Columnar::BooleanArray
+        when Arrow::BooleanArray
           if has_nulls
             ->(a : Int32, b : Int32) do
               na = col.null?(a); nb = col.null?(b)
@@ -3623,7 +3687,7 @@ module Querious
           else
             ->(a : Int32, b : Int32) { (col.raw_value(a) ? 1 : 0) <=> (col.raw_value(b) ? 1 : 0) }
           end
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           if has_nulls
             ->(a : Int32, b : Int32) do
               na = col.null?(a); nb = col.null?(b)
@@ -3648,17 +3712,17 @@ module Querious
       private def compare_byte_slices(a : Bytes, b : Bytes) : Int32
         lim = Math.min(a.size, b.size)
         if lim > 0
-          c = Columnar::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), lim.to_u64)
+          c = Arrow::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), lim.to_u64)
           return c if c != 0
         end
         a.size <=> b.size
       end
 
-      private def build_fts_segment_bytes(batch : Columnar::RecordBatch) : Bytes?
+      private def build_fts_segment_bytes(batch : Arrow::RecordBatch) : Bytes?
         col_indices = [] of Int32
         @config.fts_columns.each do |cname|
           if ci = @schema.index_of?(cname)
-            col_indices << ci if batch[ci].is_a?(Columnar::Utf8ViewArray)
+            col_indices << ci if batch[ci].is_a?(Arrow::Utf8ViewArray)
           end
         end
         return nil if col_indices.empty?
@@ -3673,14 +3737,14 @@ module Querious
         )
 
         if col_indices.size == 1
-          col = batch[col_indices[0]].as(Columnar::Utf8ViewArray)
+          col = batch[col_indices[0]].as(Arrow::Utf8ViewArray)
           has_nulls = !col.validity.nil? && col.null_count > 0
           rc.times do |row|
             next if has_nulls && col.null?(row)
             builder.add_bytes(row.to_i64, col.raw_bytes(row))
           end
         else
-          cols = col_indices.map { |ci| batch[ci].as(Columnar::Utf8ViewArray) }
+          cols = col_indices.map { |ci| batch[ci].as(Arrow::Utf8ViewArray) }
           join_io = IO::Memory.new(256)
           rc.times do |row|
             join_io.clear
@@ -3722,11 +3786,11 @@ module Querious
         {cold_path, TieredTable.cidx_path_for(cold_path), TieredTable.fts_path_for(cold_path)}
       end
 
-      private def extract_batch_timestamp_ns(batch : Columnar::RecordBatch) : Int64
+      private def extract_batch_timestamp_ns(batch : Arrow::RecordBatch) : Int64
         if tc = @config.time_column
           if idx = @schema.index_of?(tc)
             col = batch[idx]
-            if col.is_a?(Columnar::Int64Array) && col.length > 0
+            if col.is_a?(Arrow::Int64Array) && col.length > 0
               col.length.times do |i|
                 next if col.null?(i)
                 v = col.values_ptr[i]
@@ -3762,7 +3826,7 @@ module Querious
       end
 
       private def evict_cold_caches(cold_paths : Array(String)) : Nil
-        @cache_mutex.synchronize do
+        @cache_mutex.write do
           @cold_files_cache.clear
         end
         cold_paths.each do |p|
@@ -3821,7 +3885,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @table.schema
       end
 
@@ -3867,8 +3931,8 @@ module Querious
       getter scope : QueryScope
       getter tenant_id : String?
       getter assigned_files : Set(String)?
-      getter full_schema : Columnar::Schema
-      getter schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter schema : Arrow::Schema
       getter projection : Array(Int32)?
       getter filters : Array(LogicalExpr)
       getter fetch : Int64?
@@ -3883,9 +3947,9 @@ module Querious
       @manifest_snapshot_id : UInt64?
       @pinned_snapshot : Bool
       @planned_cold_rows : Int64 = 0_i64
-      @snapshot_mutex = Mutex.new
+      @snapshot_mutex = Sync::Mutex.new
       @executed_partitions = Set(Int32).new
-      @exec_hot_shards : Array(Array(Columnar::RecordBatch))? = nil
+      @exec_hot_shards : Array(Array(Arrow::RecordBatch))? = nil
       @exec_cold_shards : Array(Array(ColdScanUnit))? = nil
 
       def initialize(
@@ -4110,7 +4174,7 @@ module Querious
             if snap_hot.empty?
               @exec_hot_shards = nil
             else
-              shards = Array(Array(Columnar::RecordBatch)).new(@partitions) { [] of Columnar::RecordBatch }
+              shards = Array(Array(Arrow::RecordBatch)).new(@partitions) { [] of Arrow::RecordBatch }
               if @partitions == 1
                 shards[0] = snap_hot
               else
@@ -4135,10 +4199,10 @@ module Querious
 
           part_hot = if shards = @exec_hot_shards
                        claimed = shards[partition]
-                       shards[partition] = [] of Columnar::RecordBatch
+                       shards[partition] = [] of Arrow::RecordBatch
                        claimed
                      else
-                       [] of Columnar::RecordBatch
+                       [] of Arrow::RecordBatch
                      end
           part_cold = if cshards = @exec_cold_shards
                         cshards[partition]
@@ -4307,11 +4371,11 @@ module Querious
       end
 
       private class TieredScanStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @table : TieredTable
-        @full_schema : Columnar::Schema
+        @full_schema : Arrow::Schema
         @store : IOStore::ObjectStore
-        @hot_batches : Array(Columnar::RecordBatch)
+        @hot_batches : Array(Arrow::RecordBatch)
         @cold_entries : Array(ColdScanUnit)
         @projection : Array(Int32)?
         @filters : Array(LogicalExpr)
@@ -4412,7 +4476,7 @@ module Querious
                     end
                     msg = stream.next_message
                     case msg
-                    when Columnar::RecordBatch
+                    when Arrow::RecordBatch
                       if msg.empty?
                         msg.release
                         next
@@ -4526,7 +4590,7 @@ module Querious
                 end
 
                 case msg
-                when Columnar::RecordBatch
+                when Arrow::RecordBatch
                   if msg.empty?
                     msg.release
                     next
@@ -4562,7 +4626,7 @@ module Querious
                   next
                 end
                 case msg
-                when Columnar::RecordBatch
+                when Arrow::RecordBatch
                   if msg.empty?
                     msg.release
                     next
@@ -4640,7 +4704,7 @@ module Querious
             @prefetch_ch = nil
             ch.close
             while (queued = ch.receive?)
-              queued.release if queued.is_a?(Columnar::RecordBatch)
+              queued.release if queued.is_a?(Arrow::RecordBatch)
             end
           end
           if done = @prefetch_done
@@ -4649,7 +4713,7 @@ module Querious
           end
         end
 
-        private def record_batch_scan_bytes!(batch : Columnar::RecordBatch) : Nil
+        private def record_batch_scan_bytes!(batch : Arrow::RecordBatch) : Nil
           @context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
         rescue ex
           batch.release
@@ -4664,7 +4728,7 @@ module Querious
           end
         end
 
-        private def apply_fetch_limit(batch : Columnar::RecordBatch) : Columnar::RecordBatch
+        private def apply_fetch_limit(batch : Arrow::RecordBatch) : Arrow::RecordBatch
           if f = @fetch
             rem = (f - @emitted).to_i32
             if batch.row_count > rem

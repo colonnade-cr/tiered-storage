@@ -101,23 +101,23 @@ module TieredStorageInteropValidator
   ABSENT_SVC   = "service-NEVER-EXISTED"
   ABSENT_BODY  = "zzzyyyxxx_never_present_sentinel"
 
-  private def make_schema : Querious::Columnar::Schema
-    Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-      Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: true),
-      Querious::Columnar::Field.new("score", Querious::Columnar::DataType.float64, nullable: true),
-      Querious::Columnar::Field.new("status", Querious::Columnar::DataType.int32, nullable: false),
+  private def make_schema : Arrow::Schema
+    Arrow::Schema.new([
+      Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+      Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
+      Arrow::Field.new("score", Arrow::DataType.float64, nullable: true),
+      Arrow::Field.new("status", Arrow::DataType.int32, nullable: false),
     ])
   end
 
   private def rows_to_batch(
-    schema : Querious::Columnar::Schema,
-    pool : Querious::Columnar::MemoryPool,
+    schema : Arrow::Schema,
+    pool : Arrow::MemoryPool,
     rows : Array(RefRow),
-  ) : Querious::Columnar::RecordBatch
+  ) : Arrow::RecordBatch
     ts_vals = rows.map(&.ts)
     id_vals = rows.map(&.id)
     trace_vals = rows.map(&.trace_id)
@@ -126,27 +126,27 @@ module TieredStorageInteropValidator
     score_vals = rows.map(&.score)
     status_vals = rows.map(&.status)
 
-    Querious::Columnar::RecordBatch.new(schema, [
-      Querious::Columnar::Int64Array.from_values(ts_vals, pool: pool, data_type: schema[0].data_type),
-      Querious::Columnar::Int64Array.from_values(id_vals, pool: pool),
-      Querious::Columnar::Utf8ViewArray.from_values(trace_vals, pool: pool),
-      Querious::Columnar::Utf8ViewArray.from_values(svc_vals, pool: pool),
-      Querious::Columnar::Utf8ViewArray.from_nullable(body_vals, pool: pool),
-      Querious::Columnar::Float64Array.from_nullable(score_vals, pool: pool),
-      Querious::Columnar::Int32Array.from_values(status_vals, pool: pool),
-    ] of Querious::Columnar::ColumnArray)
+    Arrow::RecordBatch.new(schema, [
+      Arrow::Int64Array.from_values(ts_vals, pool: pool, data_type: schema[0].data_type),
+      Arrow::Int64Array.from_values(id_vals, pool: pool),
+      Arrow::Utf8ViewArray.from_values(trace_vals, pool: pool),
+      Arrow::Utf8ViewArray.from_values(svc_vals, pool: pool),
+      Arrow::Utf8ViewArray.from_nullable(body_vals, pool: pool),
+      Arrow::Float64Array.from_nullable(score_vals, pool: pool),
+      Arrow::Int32Array.from_values(status_vals, pool: pool),
+    ] of Arrow::ColumnArray)
   end
 
-  private def extract_rows(batches : Array(Querious::Columnar::RecordBatch)) : Array(RefRow)
+  private def extract_rows(batches : Array(Arrow::RecordBatch)) : Array(RefRow)
     out = [] of RefRow
     batches.each do |b|
-      ts_arr = b["ts"].as(Querious::Columnar::Int64Array)
-      id_arr = b["id"].as(Querious::Columnar::Int64Array)
-      tr_arr = b["trace_id"].as(Querious::Columnar::Utf8ViewArray)
-      sv_arr = b["service"].as(Querious::Columnar::Utf8ViewArray)
-      bd_arr = b["body"].as(Querious::Columnar::Utf8ViewArray)
-      sc_arr = b["score"].as(Querious::Columnar::Float64Array)
-      st_arr = b["status"].as(Querious::Columnar::Int32Array)
+      ts_arr = b["ts"].as(Arrow::Int64Array)
+      id_arr = b["id"].as(Arrow::Int64Array)
+      tr_arr = b["trace_id"].as(Arrow::Utf8ViewArray)
+      sv_arr = b["service"].as(Arrow::Utf8ViewArray)
+      bd_arr = b["body"].as(Arrow::Utf8ViewArray)
+      sc_arr = b["score"].as(Arrow::Float64Array)
+      st_arr = b["status"].as(Arrow::Int32Array)
       sel = b.selection
 
       b.row_count.times do |i|
@@ -168,7 +168,7 @@ module TieredStorageInteropValidator
     out
   end
 
-  private def query_all_rows(tbl : Querious::Tiered::TieredTable, pool : Querious::Columnar::MemoryPool) : Array(RefRow)
+  private def query_all_rows(tbl : Querious::Tiered::TieredTable, pool : Arrow::MemoryPool) : Array(RefRow)
     ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
     plan = tbl.scan(nil, [] of Querious::LogicalExpr, nil)
     batches = plan.execute(0, ctx).collect_batches
@@ -182,7 +182,7 @@ module TieredStorageInteropValidator
   private def query_version_rows(
     tbl : Querious::Tiered::TieredTable,
     version : Int64,
-    pool : Querious::Columnar::MemoryPool,
+    pool : Arrow::MemoryPool,
   ) : Array(RefRow)
     ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
     plan = tbl.scan_at_version(version, pool: pool)
@@ -348,7 +348,7 @@ module TieredStorageInteropValidator
 
   # Phase 1: Randomized state-machine model checker (70 ops) + DuckDB external Parquet verification + .cidx check.
   def run_state_machine_and_duckdb(tmp_dir : String) : Nil
-    pool = Querious::Columnar::MemoryPool.new
+    pool = Arrow::MemoryPool.new
     cold_dir = File.join(tmp_dir, "parquet_state_machine")
     Dir.mkdir_p(cold_dir)
 
@@ -630,7 +630,7 @@ module TieredStorageInteropValidator
 
   # Phase 2: Dedicated v4 .cidx per-chunk SBBF validation (zero false negatives & chunk pruning).
   def run_cidx_v4_chunk_sbbf_validation(tmp_dir : String) : Nil
-    pool = Querious::Columnar::MemoryPool.new
+    pool = Arrow::MemoryPool.new
     vortex_dir = File.join(tmp_dir, "vortex_cidx_v4")
     Dir.mkdir_p(vortex_dir)
 

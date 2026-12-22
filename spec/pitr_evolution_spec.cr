@@ -1,55 +1,55 @@
 require "./spec_helper"
 
-private def make_pitr_schema : Querious::Columnar::Schema
-  Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-    Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("status", Querious::Columnar::DataType.int64, nullable: false),
+private def make_pitr_schema : Arrow::Schema
+  Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+    Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("status", Arrow::DataType.int64, nullable: false),
   ])
 end
 
 private def make_pitr_batch(
-  schema : Querious::Columnar::Schema,
-  pool : Querious::Columnar::MemoryPool,
+  schema : Arrow::Schema,
+  pool : Arrow::MemoryPool,
   ts : Array(Int64),
   services : Array(String),
   bodies : Array(String?),
   statuses : Array(Int64),
-) : Querious::Columnar::RecordBatch
-  Querious::Columnar::RecordBatch.new(schema, [
-    Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
-    Querious::Columnar::Utf8ViewArray.from_values(services, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_nullable(bodies, pool: pool),
-    Querious::Columnar::Int64Array.from_values(statuses, pool: pool),
-  ] of Querious::Columnar::ColumnArray)
+) : Arrow::RecordBatch
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+    Arrow::Utf8ViewArray.from_values(services, pool: pool),
+    Arrow::Utf8ViewArray.from_nullable(bodies, pool: pool),
+    Arrow::Int64Array.from_values(statuses, pool: pool),
+  ] of Arrow::ColumnArray)
 end
 
-private def make_v1_evo_schema : Querious::Columnar::Schema
-  Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-    Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("status", Querious::Columnar::DataType.int32, nullable: false),
-    Querious::Columnar::Field.new("legacy_col", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("score", Querious::Columnar::DataType.float32, nullable: false),
+private def make_v1_evo_schema : Arrow::Schema
+  Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+    Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("status", Arrow::DataType.int32, nullable: false),
+    Arrow::Field.new("legacy_col", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("score", Arrow::DataType.float32, nullable: false),
   ])
 end
 
-private def make_v2_evo_schema : Querious::Columnar::Schema
-  Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-    Querious::Columnar::Field.new("status", Querious::Columnar::DataType.int64, nullable: false),
-    Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("new_str_col", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("new_int_col", Querious::Columnar::DataType.int64, nullable: true),
-    Querious::Columnar::Field.new("score", Querious::Columnar::DataType.float64, nullable: false),
+private def make_v2_evo_schema : Arrow::Schema
+  Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+    Arrow::Field.new("status", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("new_str_col", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("new_int_col", Arrow::DataType.int64, nullable: true),
+    Arrow::Field.new("score", Arrow::DataType.float64, nullable: false),
   ])
 end
 
-private def collect_nullable_strings(batches : Array(Querious::Columnar::RecordBatch), col : String) : Array(String?)
+private def collect_nullable_strings(batches : Array(Arrow::RecordBatch), col : String) : Array(String?)
   out = [] of String?
   batches.each do |b|
-    arr = b[col].as(Querious::Columnar::Utf8ViewArray)
+    arr = b[col].as(Arrow::Utf8ViewArray)
     sel = b.selection
     b.row_count.times do |i|
       phys = sel ? sel[i].to_i32 : i
@@ -59,10 +59,10 @@ private def collect_nullable_strings(batches : Array(Querious::Columnar::RecordB
   out
 end
 
-private def collect_nullable_int64s(batches : Array(Querious::Columnar::RecordBatch), col : String) : Array(Int64?)
+private def collect_nullable_int64s(batches : Array(Arrow::RecordBatch), col : String) : Array(Int64?)
   out = [] of Int64?
   batches.each do |b|
-    arr = b[col].as(Querious::Columnar::Int64Array)
+    arr = b[col].as(Arrow::Int64Array)
     sel = b.selection
     b.row_count.times do |i|
       phys = sel ? sel[i].to_i32 : i
@@ -72,10 +72,10 @@ private def collect_nullable_int64s(batches : Array(Querious::Columnar::RecordBa
   out
 end
 
-private def collect_float64s(batches : Array(Querious::Columnar::RecordBatch), col : String) : Array(Float64)
+private def collect_float64s(batches : Array(Arrow::RecordBatch), col : String) : Array(Float64)
   out = [] of Float64
   batches.each do |b|
-    arr = b[col].as(Querious::Columnar::Float64Array)
+    arr = b[col].as(Arrow::Float64Array)
     sel = b.selection
     b.row_count.times do |i|
       phys = sel ? sel[i].to_i32 : i
@@ -85,7 +85,7 @@ private def collect_float64s(batches : Array(Querious::Columnar::RecordBatch), c
   out
 end
 
-private def exec_plan_collect(plan : Querious::ExecutionPlan, pool : Querious::Columnar::MemoryPool) : Array(Querious::Columnar::RecordBatch)
+private def exec_plan_collect(plan : Querious::ExecutionPlan, pool : Arrow::MemoryPool) : Array(Arrow::RecordBatch)
   ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
   plan.execute(0, ctx).collect_batches
 end
@@ -350,13 +350,13 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
           # 1. Write & flush V1 cold file with schema (ts, service, status: Int32, legacy_col, score: Float32)
           tbl_v1 = Querious::Tiered::TieredTable.new(v1_schema, store, cfg)
           begin
-            v1_batch = Querious::Columnar::RecordBatch.new(v1_schema, [
-              Querious::Columnar::Int64Array.from_values([1_000_i64, 2_000_i64], pool: pool, data_type: v1_schema[0].data_type),
-              Querious::Columnar::Utf8ViewArray.from_values(["auth", "billing"], pool: pool),
-              Querious::Columnar::Int32Array.from_values([200, 500], pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_nullable(["old-a", "old-b"], pool: pool),
-              Querious::Columnar::Float32Array.from_values([1.5_f32, 2.25_f32], pool: pool),
-            ] of Querious::Columnar::ColumnArray)
+            v1_batch = Arrow::RecordBatch.new(v1_schema, [
+              Arrow::Int64Array.from_values([1_000_i64, 2_000_i64], pool: pool, data_type: v1_schema[0].data_type),
+              Arrow::Utf8ViewArray.from_values(["auth", "billing"], pool: pool),
+              Arrow::Int32Array.from_values([200, 500], pool: pool),
+              Arrow::Utf8ViewArray.from_nullable(["old-a", "old-b"], pool: pool),
+              Arrow::Float32Array.from_values([1.5_f32, 2.25_f32], pool: pool),
+            ] of Arrow::ColumnArray)
             tbl_v1.append(v1_batch)
             v1_batch.release
             tbl_v1.flush_to_cold(pool).should eq(2_i64)
@@ -372,14 +372,14 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
           session.register_table("otel_spans", tbl_v2)
 
           begin
-            v2_batch = Querious::Columnar::RecordBatch.new(v2_schema, [
-              Querious::Columnar::Int64Array.from_values([3_000_i64, 4_000_i64], pool: pool, data_type: v2_schema[0].data_type),
-              Querious::Columnar::Int64Array.from_values([201_i64, 404_i64], pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(["checkout", "auth"], pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_nullable(["beta", nil], pool: pool),
-              Querious::Columnar::Int64Array.from_nullable([42_i64, 99_i64], pool: pool),
-              Querious::Columnar::Float64Array.from_values([3.5_f64, 4.75_f64], pool: pool),
-            ] of Querious::Columnar::ColumnArray)
+            v2_batch = Arrow::RecordBatch.new(v2_schema, [
+              Arrow::Int64Array.from_values([3_000_i64, 4_000_i64], pool: pool, data_type: v2_schema[0].data_type),
+              Arrow::Int64Array.from_values([201_i64, 404_i64], pool: pool),
+              Arrow::Utf8ViewArray.from_values(["checkout", "auth"], pool: pool),
+              Arrow::Utf8ViewArray.from_nullable(["beta", nil], pool: pool),
+              Arrow::Int64Array.from_nullable([42_i64, 99_i64], pool: pool),
+              Arrow::Float64Array.from_values([3.5_f64, 4.75_f64], pool: pool),
+            ] of Arrow::ColumnArray)
             tbl_v2.append(v2_batch)
             v2_batch.release
             tbl_v2.flush_to_cold(pool).should eq(2_i64)
@@ -452,6 +452,79 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
           ensure
             tbl_v2.release
           end
+        end
+      end
+    end
+
+    it "supports live in-place TieredTable#evolve_schema! across hot batches and cold Vortex files" do
+      with_checked_pool do |pool|
+        dir = File.tempname("tiered-live-evolve")
+        Dir.mkdir_p(dir)
+        begin
+          store = Querious::IOStore::LocalObjectStore.new(dir)
+          cfg = Querious::Tiered::TieredConfig.new(
+            table_name: "live_spans",
+            cold_root: "cold",
+            time_column: "ts",
+            cold_format: Querious::Tiered::ColdFormat::Vortex,
+            use_manifest: true,
+          )
+          ts_dt = Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC")
+          schema_v1 = Arrow::Schema.new([
+            Arrow::Field.new("ts", ts_dt, nullable: false),
+            Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: true),
+          ])
+          schema_v2 = Arrow::Schema.new([
+            Arrow::Field.new("ts", ts_dt, nullable: false),
+            Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: true),
+            Arrow::Field.new("tenant.id", Arrow::DataType.utf8_view, nullable: true),
+          ])
+
+          tbl = Querious::Tiered::TieredTable.new(schema_v1, store, cfg, auto_flush_pool: pool)
+          begin
+            # Batch 1 flushed to cold under V1
+            b1 = Arrow::RecordBatch.new(schema_v1, [
+              Arrow::Int64Array.from_values([100_i64], pool: pool, data_type: ts_dt).as(Arrow::ColumnArray),
+              Arrow::Utf8ViewArray.from_nullable(["auth-svc"], pool: pool).as(Arrow::ColumnArray),
+            ])
+            tbl.append(b1, wal_seq: 1_u64)
+            b1.release
+            tbl.flush_to_cold(pool)
+
+            # Batch 2 remains in hot memory under V1
+            b2 = Arrow::RecordBatch.new(schema_v1, [
+              Arrow::Int64Array.from_values([200_i64], pool: pool, data_type: ts_dt).as(Arrow::ColumnArray),
+              Arrow::Utf8ViewArray.from_nullable(["auth-svc"], pool: pool).as(Arrow::ColumnArray),
+            ])
+            tbl.append(b2, wal_seq: 2_u64)
+            b2.release
+
+            # Evolve live in-place to V2 and append Batch 3 with new "tenant.id" column
+            tbl.evolve_schema!(schema_v2, pool)
+            b3 = Arrow::RecordBatch.new(schema_v2, [
+              Arrow::Int64Array.from_values([300_i64], pool: pool, data_type: ts_dt).as(Arrow::ColumnArray),
+              Arrow::Utf8ViewArray.from_nullable(["auth-svc"], pool: pool).as(Arrow::ColumnArray),
+              Arrow::Utf8ViewArray.from_nullable(["acme-corp"], pool: pool).as(Arrow::ColumnArray),
+            ])
+            tbl.append(b3, wal_seq: 3_u64)
+            b3.release
+
+            session = Querious::Session.new(runtime_env: Querious::RuntimeEnv.new(memory_pool: pool))
+            session.register_table("live_spans", tbl)
+
+            all_res = session.collect(session.sql(%(SELECT ts, "tenant.id" AS tid FROM live_spans ORDER BY ts)))
+            collect_nullable_int64s(all_res, "ts").should eq([100_i64, 200_i64, 300_i64] of Int64?)
+            collect_nullable_strings(all_res, "tid").should eq([nil, nil, "acme-corp"] of String?)
+            all_res.each(&.release)
+
+            flt_res = session.collect(session.sql(%(SELECT ts FROM live_spans WHERE "tenant.id" = 'acme-corp')))
+            collect_nullable_int64s(flt_res, "ts").should eq([300_i64] of Int64?)
+            flt_res.each(&.release)
+          ensure
+            tbl.release
+          end
+        ensure
+          FileUtils.rm_rf(dir)
         end
       end
     end

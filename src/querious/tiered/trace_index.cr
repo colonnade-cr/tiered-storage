@@ -1,3 +1,4 @@
+require "sync"
 require "./query_scope"
 require "./lru_cache"
 require "./companion_index"
@@ -73,7 +74,7 @@ module Querious
       end
 
       # Registers `path` and indexes every non-null value in `trace_id_col` of `batch`.
-      def add_batch(path : String, batch : Columnar::RecordBatch, trace_id_col : String) : Nil
+      def add_batch(path : String, batch : Arrow::RecordBatch, trace_id_col : String) : Nil
         col_idx = batch.schema.index_of?(trace_id_col)
         return unless col_idx
         col = batch[col_idx]
@@ -86,11 +87,11 @@ module Querious
           phys = sel ? sel[i].to_i32 : i
           next if col.null?(phys)
           raw_bytes = case col
-                      when Columnar::Utf8ViewArray then col.raw_bytes(phys)
-                      when Columnar::Int64Array    then col.raw_value(phys).to_s.to_slice
-                      when Columnar::UInt64Array   then col.raw_value(phys).to_s.to_slice
-                      when Columnar::Int32Array    then col.raw_value(phys).to_s.to_slice
-                      else                              next
+                      when Arrow::Utf8ViewArray then col.raw_bytes(phys)
+                      when Arrow::Int64Array    then col.raw_value(phys).to_s.to_slice
+                      when Arrow::UInt64Array   then col.raw_value(phys).to_s.to_slice
+                      when Arrow::Int32Array    then col.raw_value(phys).to_s.to_slice
+                      else                           next
                       end
           next if raw_bytes.empty?
           b = bucket_for(raw_bytes)
@@ -225,7 +226,7 @@ module Querious
       getter store : IOStore::ObjectStore
       getter root : String
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @cache : LruCache(String, TraceLookupIndex?)
       @reads_count = Atomic(Int64).new(0_i64)
       @cache_hits_count = Atomic(Int64).new(0_i64)
@@ -286,7 +287,7 @@ module Querious
         tenant_id : String,
         day_bucket : Int64,
         cold_path : String,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         trace_id_col : String,
       ) : Nil
         @mutex.synchronize do
@@ -309,7 +310,7 @@ module Querious
         day_bucket : Int64,
         old_paths : Set(String),
         new_path : String,
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         trace_id_col : String,
       ) : Nil
         @mutex.synchronize do

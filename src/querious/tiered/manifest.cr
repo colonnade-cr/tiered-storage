@@ -1,4 +1,5 @@
 require "json"
+require "sync"
 require "querious-engine"
 require "./query_scope"
 
@@ -88,14 +89,14 @@ module Querious
           b2 = p2[0]
           return b1.to_i32 - b2.to_i32 if b1 != b2
           if min_len > 1
-            c = Columnar::AlignedLibC.memcmp((p1 + 1).as(Void*), (p2 + 1).as(Void*), (min_len - 1).to_u64)
+            c = Arrow::AlignedLibC.memcmp((p1 + 1).as(Void*), (p2 + 1).as(Void*), (min_len - 1).to_u64)
             return c if c != 0
           end
         end
         l1 <=> l2
       end
 
-      def self.compute_for_batch(batch : Columnar::RecordBatch) : Hash(String, ColumnStatSummary)
+      def self.compute_for_batch(batch : Arrow::RecordBatch) : Hash(String, ColumnStatSummary)
         schema = batch.schema
         sel = batch.selection
         rc = batch.row_count
@@ -109,14 +110,14 @@ module Querious
       end
 
       def self.compute_for_column(
-        col : Columnar::ColumnArray,
+        col : Arrow::ColumnArray,
         rc : Int32,
-        sel : Columnar::SelectionVector? = nil,
+        sel : Arrow::SelectionVector? = nil,
       ) : ColumnStatSummary
         nulls = 0_i64
         has_nulls = !col.validity.nil? && col.null_count > 0
         case col
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           ptr = col.values_ptr
           if sel.nil? && !has_nulls
             if rc > 0
@@ -151,7 +152,7 @@ module Querious
             end
             new(min_i64: mn_i64, max_i64: mx_i64, null_count: nulls)
           end
-        when Columnar::Int32Array
+        when Arrow::Int32Array
           ptr = col.values_ptr
           if sel.nil? && !has_nulls
             if rc > 0
@@ -186,7 +187,7 @@ module Querious
             end
             new(min_i64: mn_i32, max_i64: mx_i32, null_count: nulls)
           end
-        when Columnar::Int16Array, Columnar::Int8Array, Columnar::UInt32Array, Columnar::UInt16Array, Columnar::UInt8Array
+        when Arrow::Int16Array, Arrow::Int8Array, Arrow::UInt32Array, Arrow::UInt16Array, Arrow::UInt8Array
           has_v = false
           mn_small = 0_i64
           mx_small = 0_i64
@@ -208,7 +209,7 @@ module Querious
             end
           end
           new(min_i64: has_v ? mn_small : nil, max_i64: has_v ? mx_small : nil, null_count: nulls)
-        when Columnar::UInt64Array
+        when Arrow::UInt64Array
           ptr = col.values_ptr
           mn_u64 : UInt64? = nil
           mx_u64 : UInt64? = nil
@@ -227,7 +228,7 @@ module Querious
           else
             new(null_count: nulls)
           end
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           ptr = col.values_ptr
           if sel.nil? && !has_nulls
             has_v = false
@@ -264,7 +265,7 @@ module Querious
             end
             new(min_f64: mn_f64, max_f64: mx_f64, null_count: nulls)
           end
-        when Columnar::Float32Array
+        when Arrow::Float32Array
           ptr = col.values_ptr
           if sel.nil? && !has_nulls
             has_v = false
@@ -301,7 +302,7 @@ module Querious
             end
             new(min_f64: mn_f32, max_f64: mx_f32, null_count: nulls)
           end
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           has_v = false
           min_ptr = Pointer(UInt8).null
           min_len = 0
@@ -316,7 +317,7 @@ module Querious
             while i < rc
               vp = vptr + i
               slen = vp.value.length
-              src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+              src = if slen <= Arrow::StringView::INLINE_MAX_LEN
                       vp.as(Pointer(UInt8)) + 4
                     else
                       bptrs[vp.value.buffer_index] + vp.value.buffer_offset
@@ -340,7 +341,7 @@ module Querious
               else
                 vp = vptr + phys
                 slen = vp.value.length
-                src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                src = if slen <= Arrow::StringView::INLINE_MAX_LEN
                         vp.as(Pointer(UInt8)) + 4
                       else
                         bptrs[vp.value.buffer_index] + vp.value.buffer_offset
@@ -363,8 +364,8 @@ module Querious
             max_str: has_v ? truncate_max_str(String.new(Bytes.new(max_ptr, max_len))) : nil,
             null_count: nulls,
           )
-        when Columnar::DictionaryArray
-          if vals = col.values.as?(Columnar::Utf8ViewArray)
+        when Arrow::DictionaryArray
+          if vals = col.values.as?(Arrow::Utf8ViewArray)
             has_v = false
             min_ptr = Pointer(UInt8).null
             min_len = 0
@@ -383,7 +384,7 @@ module Querious
                 code = kptr[phys]
                 vp = vptr + code
                 slen = vp.value.length
-                src = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                src = if slen <= Arrow::StringView::INLINE_MAX_LEN
                         vp.as(Pointer(UInt8)) + 4
                       else
                         bptrs[vp.value.buffer_index] + vp.value.buffer_offset
@@ -526,7 +527,7 @@ module Querious
       property pending_deletes : Array(PendingDeleteEntry) = [] of PendingDeleteEntry
 
       @[JSON::Field(ignore: true)]
-      @stats_cache_mutex = Mutex.new
+      @stats_cache_mutex = Sync::RWLock.new
       @[JSON::Field(ignore: true)]
       @stats_cache : Hash(String?, TableStatistics)? = nil
       @[JSON::Field(ignore: true)]
@@ -563,16 +564,22 @@ module Querious
       def files_for_tenant(tenant_id : String?) : Array(ManifestFileEntry)
         return @files if tenant_id.nil? || @files.empty?
         cur_size = @files.size
-        @stats_cache_mutex.synchronize do
-          cache = (@tenant_files_cache ||= Hash(String, {Int32, Array(ManifestFileEntry)}).new)
-          if cached = cache[tenant_id]?
-            return cached[1] if cached[0] == cur_size
+        cached = @stats_cache_mutex.read do
+          if c = @tenant_files_cache.try(&.[tenant_id]?)
+            c[0] == cur_size ? c[1] : nil
+          else
+            nil
           end
-          all_match = @files.all? { |e| e.tenant_id == tenant_id }
-          res = all_match ? @files : @files.select { |e| e.tenant_id == tenant_id }
-          cache[tenant_id] = {cur_size, res}
-          res
         end
+        return cached if cached
+
+        all_match = @files.all? { |e| e.tenant_id == tenant_id }
+        res = all_match ? @files : @files.select { |e| e.tenant_id == tenant_id }
+        @stats_cache_mutex.write do
+          cache = (@tenant_files_cache ||= Hash(String, {Int32, Array(ManifestFileEntry)}).new)
+          cache[tenant_id] = {cur_size, res}
+        end
+        res
       end
 
       # Zero-IO manifest-level pruning across tenant, time range, and per-column
@@ -602,16 +609,16 @@ module Querious
       # without opening any Parquet or Vortex files. Caches immutable cold-only
       # statistics per `tenant_id` on this immutable `TableManifest` snapshot.
       def to_table_statistics(
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         hot_rows : Int64 = 0_i64,
         tenant_id : String? = nil,
       ) : TableStatistics
-        base = @stats_cache_mutex.synchronize do
+        base = @stats_cache_mutex.read do
           @stats_cache.try(&.[tenant_id]?)
         end
         unless base
           base = compute_cold_table_statistics(schema, tenant_id)
-          @stats_cache_mutex.synchronize do
+          @stats_cache_mutex.write do
             cache = (@stats_cache ||= Hash(String?, TableStatistics).new)
             cache[tenant_id] = base
           end
@@ -625,7 +632,7 @@ module Querious
       end
 
       private def compute_cold_table_statistics(
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         tenant_id : String?,
       ) : TableStatistics
         total_rows = 0_i64
@@ -790,11 +797,17 @@ module Querious
       getter manifest_dir : String
       getter cache_ttl : Time::Span
 
+      private class CachedSnapshot
+        getter manifest : TableManifest?
+        getter cached_at : Time::Instant
+
+        def initialize(@manifest : TableManifest?, @cached_at : Time::Instant)
+        end
+      end
+
       @cas_retries_total = Atomic(Int64).new(0_i64)
-      @cache_mutex = Mutex.new
-      @latest_write_mutex = Mutex.new
-      @cached_manifest : TableManifest? = nil
-      @cached_at : Time::Instant? = nil
+      @cached = Atomic(CachedSnapshot?).new(nil)
+      @latest_write_mutex = Sync::Mutex.new
       @base_backoff_ms : Int32
       @max_backoff_ms : Int32
 
@@ -812,10 +825,7 @@ module Querious
       end
 
       def invalidate_cache : Nil
-        @cache_mutex.synchronize do
-          @cached_manifest = nil
-          @cached_at = nil
-        end
+        @cached.set(nil)
       end
 
       # Loads an exact historical manifest snapshot `v<version>.json`, or returns `nil`
@@ -994,11 +1004,9 @@ module Querious
       # Returns `nil` if no manifest exists yet.
       def load_latest(bypass_cache : Bool = false) : TableManifest?
         if !bypass_cache && @cache_ttl > Time::Span.zero
-          @cache_mutex.synchronize do
-            if at = @cached_at
-              if (Time.instant - at) < @cache_ttl
-                return @cached_manifest
-              end
+          if entry = @cached.get
+            if (Time.instant - entry.cached_at) < @cache_ttl
+              return entry.manifest
             end
           end
         end
@@ -1011,10 +1019,7 @@ module Querious
           snap = TableManifest.from_json(String.new(raw_v1))
         else
           if @cache_ttl > Time::Span.zero && !@store.is_a?(IOStore::MemoryObjectStore)
-            @cache_mutex.synchronize do
-              @cached_manifest = nil
-              @cached_at = Time.instant
-            end
+            @cached.set(CachedSnapshot.new(nil, Time.instant))
           end
           return nil
         end
@@ -1029,10 +1034,7 @@ module Querious
         end
 
         if @cache_ttl > Time::Span.zero
-          @cache_mutex.synchronize do
-            @cached_manifest = cur
-            @cached_at = Time.instant
-          end
+          @cached.set(CachedSnapshot.new(cur, Time.instant))
         end
         cur
       end

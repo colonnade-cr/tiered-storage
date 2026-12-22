@@ -1,38 +1,38 @@
 require "./spec_helper"
 require "file_utils"
 
-private def make_events_schema : Querious::Columnar::Schema
-  Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-    Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+private def make_events_schema : Arrow::Schema
+  Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+    Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
   ])
 end
 
 private def make_events_batch(
-  schema : Querious::Columnar::Schema,
-  pool : Querious::Columnar::MemoryPool,
+  schema : Arrow::Schema,
+  pool : Arrow::MemoryPool,
   timestamps : Array(Int64),
   trace_ids : Array(String),
   services : Array(String),
   bodies : Array(String?),
   latencies : Array(Int64),
-) : Querious::Columnar::RecordBatch
-  Querious::Columnar::RecordBatch.new(schema, [
-    Querious::Columnar::Int64Array.from_values(timestamps, pool: pool, data_type: schema[0].data_type),
-    Querious::Columnar::Utf8ViewArray.from_values(trace_ids, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(services, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_nullable(bodies, pool: pool),
-    Querious::Columnar::Int64Array.from_values(latencies, pool: pool),
-  ] of Querious::Columnar::ColumnArray)
+) : Arrow::RecordBatch
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(timestamps, pool: pool, data_type: schema[0].data_type),
+    Arrow::Utf8ViewArray.from_values(trace_ids, pool: pool),
+    Arrow::Utf8ViewArray.from_values(services, pool: pool),
+    Arrow::Utf8ViewArray.from_nullable(bodies, pool: pool),
+    Arrow::Int64Array.from_values(latencies, pool: pool),
+  ] of Arrow::ColumnArray)
 end
 
-private def collect_string_col(batches : Array(Querious::Columnar::RecordBatch), col : String) : Array(String)
+private def collect_string_col(batches : Array(Arrow::RecordBatch), col : String) : Array(String)
   out = [] of String
   batches.each do |b|
-    arr = b[col].as(Querious::Columnar::Utf8ViewArray)
+    arr = b[col].as(Arrow::Utf8ViewArray)
     b.row_count.times do |i|
       phys = b.selection ? b.selection.not_nil![i].to_i32 : i
       next if arr.null?(phys)
@@ -42,10 +42,10 @@ private def collect_string_col(batches : Array(Querious::Columnar::RecordBatch),
   out
 end
 
-private def collect_int64_col(batches : Array(Querious::Columnar::RecordBatch), col : String) : Array(Int64)
+private def collect_int64_col(batches : Array(Arrow::RecordBatch), col : String) : Array(Int64)
   out = [] of Int64
   batches.each do |b|
-    arr = b[col].as(Querious::Columnar::Int64Array)
+    arr = b[col].as(Arrow::Int64Array)
     b.row_count.times do |i|
       phys = b.selection ? b.selection.not_nil![i].to_i32 : i
       next if arr.null?(phys)
@@ -808,8 +808,8 @@ describe Querious::Tiered do
           session.register_table("otel_spans", tbl_a)
           out = session.collect(session.sql("SELECT COUNT(*) AS cnt, MAX(latency_ms) AS mx FROM otel_spans"))
           begin
-            out[0]["cnt"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(4_i64)
-            out[0]["mx"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(40_i64)
+            out[0]["cnt"].as(Arrow::Int64Array).raw_value(0).should eq(4_i64)
+            out[0]["mx"].as(Arrow::Int64Array).raw_value(0).should eq(40_i64)
           ensure
             out.each(&.release)
           end
@@ -1089,11 +1089,11 @@ describe Querious::Tiered do
     it "isolates per-tenant hot BatchChains, routes tenant_id column, flushes each tenant separately, purges hot+cold on delete_tenant, and triggers reactive/auto flushes" do
       with_checked_pool do |pool|
         store = Querious::IOStore::MemoryObjectStore.new
-        mt_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: false),
+        mt_schema = Arrow::Schema.new([
+          Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         cfg = Querious::Tiered::TieredConfig.new(
@@ -1115,22 +1115,22 @@ describe Querious::Tiered do
 
         begin
           # Append a single mixed batch containing BOTH acme and globex rows (routed by tenant_id column!)
-          mixed = Querious::Columnar::RecordBatch.new(mt_schema, [
-            Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["acme", "globex", "acme"], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["tr-a1", "tr-g1", "tr-a2"], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["m1", "m2", "m3"], pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          mixed = Arrow::RecordBatch.new(mt_schema, [
+            Arrow::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["acme", "globex", "acme"], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["tr-a1", "tr-g1", "tr-a2"], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["m1", "m2", "m3"], pool: pool),
+          ] of Arrow::ColumnArray)
           tbl.append(mixed, ingested_at_ns: 10_000_000_000_i64)
           mixed.release
 
           # Explicit tenant_id append for globex
-          b_g2 = Querious::Columnar::RecordBatch.new(mt_schema, [
-            Querious::Columnar::Int64Array.from_values([400_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["globex"], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["tr-g2"], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["m4"], pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          b_g2 = Arrow::RecordBatch.new(mt_schema, [
+            Arrow::Int64Array.from_values([400_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["globex"], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["tr-g2"], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["m4"], pool: pool),
+          ] of Arrow::ColumnArray)
           tbl.append(b_g2, tenant_id: "globex", ingested_at_ns: 10_000_000_000_i64)
           b_g2.release
 
@@ -1165,12 +1165,12 @@ describe Querious::Tiered do
           store.exists?("pb/mt_hot/_manifest/latest.json").should be_false
 
           # Add new hot row for globex, then delete_tenant("globex") -> purges BOTH hot AND cold!
-          b_g_hot = Querious::Columnar::RecordBatch.new(mt_schema, [
-            Querious::Columnar::Int64Array.from_values([500_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["globex"], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["tr-g3-hot"], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["hot-secret"], pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          b_g_hot = Arrow::RecordBatch.new(mt_schema, [
+            Arrow::Int64Array.from_values([500_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["globex"], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["tr-g3-hot"], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["hot-secret"], pool: pool),
+          ] of Arrow::ColumnArray)
           tbl.append(b_g_hot, tenant_id: "globex")
           b_g_hot.release
           tbl.hot_row_count("globex").should eq(1_i64)
@@ -1198,12 +1198,12 @@ describe Querious::Tiered do
         )
         af_tbl = Querious::Tiered::TieredTable.new(mt_schema, store, af_cfg, auto_flush_pool: pool)
         begin
-          b_af = Querious::Columnar::RecordBatch.new(mt_schema, [
-            Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["default", "default"], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["af-1", "af-2"], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["x", "y"], pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          b_af = Arrow::RecordBatch.new(mt_schema, [
+            Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["default", "default"], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["af-1", "af-2"], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["x", "y"], pool: pool),
+          ] of Arrow::ColumnArray)
           af_tbl.append(b_af)
           b_af.release
 
@@ -1325,14 +1325,14 @@ describe Querious::Tiered do
 
     it "truncates ColumnStatSummary strings to 64 bytes, prevents backwards latest.json overwrites, caches ManifestStore#load_latest, and tracks atomic CAS retries" do
       with_checked_pool do |pool|
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: false),
         ])
         huge_a = "a" * 5_000
         huge_z = "z" * 5_000
-        b = Querious::Columnar::RecordBatch.new(schema, [
-          Querious::Columnar::Utf8ViewArray.from_values([huge_a, huge_z], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        b = Arrow::RecordBatch.new(schema, [
+          Arrow::Utf8ViewArray.from_values([huge_a, huge_z], pool: pool),
+        ] of Arrow::ColumnArray)
         begin
           stats = Querious::Tiered::ColumnStatSummary.compute_for_batch(b)
           bs = stats["body"]
@@ -1460,8 +1460,8 @@ describe Querious::Tiered do
           phys.explain.should contain("partitions=4")
           res = par_session.collect(q_par)
           begin
-            res[0]["cnt"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(24_i64)
-            res[0]["tot"].as(Querious::Columnar::Int64Array).raw_value(0).should eq(10_i64 + 5_i64 * 100_i64)
+            res[0]["cnt"].as(Arrow::Int64Array).raw_value(0).should eq(24_i64)
+            res[0]["tot"].as(Arrow::Int64Array).raw_value(0).should eq(10_i64 + 5_i64 * 100_i64)
           ensure
             res.each(&.release)
           end
@@ -1586,31 +1586,31 @@ describe Querious::Tiered do
         mgr.select_rollup_tier(90_i64 * day_ns).not_nil!.name.should eq("1h")
         mgr.select_rollup_tier(365_i64 * day_ns).not_nil!.name.should eq("1h")
 
-        raw_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("series_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("value", Querious::Columnar::DataType.float64, nullable: false),
+        raw_schema = Arrow::Schema.new([
+          Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("series_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("value", Arrow::DataType.float64, nullable: false),
         ])
 
         t0 = 1_700_000_000_000_000_000_i64
         hour_base = (t0 // hour_ns) * hour_ns
 
         # Batch 1: 3 samples in hour_base for host-1 (values: 10.0, 40.0, 20.0)
-        b1 = Querious::Columnar::RecordBatch.new(raw_schema, [
-          Querious::Columnar::Int64Array.from_values([hour_base + 1_000_i64, hour_base + 2_000_i64, hour_base + 3_000_i64], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["acme", "acme", "acme"], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["host-1", "host-1", "host-1"], pool: pool),
-          Querious::Columnar::Float64Array.from_values([10.0, 40.0, 20.0], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        b1 = Arrow::RecordBatch.new(raw_schema, [
+          Arrow::Int64Array.from_values([hour_base + 1_000_i64, hour_base + 2_000_i64, hour_base + 3_000_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["acme", "acme", "acme"], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["host-1", "host-1", "host-1"], pool: pool),
+          Arrow::Float64Array.from_values([10.0, 40.0, 20.0], pool: pool),
+        ] of Arrow::ColumnArray)
 
         # Batch 2: overlapping sample in same hour_base (value: 5.0 at later ts -> new min=5.0, last=5.0) + second hour
-        b2 = Querious::Columnar::RecordBatch.new(raw_schema, [
-          Querious::Columnar::Int64Array.from_values([hour_base + 120_000_000_000_i64, hour_base + hour_ns + 5_000_i64], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["acme", "acme"], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["host-1", "host-1"], pool: pool),
-          Querious::Columnar::Float64Array.from_values([5.0, 99.5], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        b2 = Arrow::RecordBatch.new(raw_schema, [
+          Arrow::Int64Array.from_values([hour_base + 120_000_000_000_i64, hour_base + hour_ns + 5_000_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["acme", "acme"], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["host-1", "host-1"], pool: pool),
+          Arrow::Float64Array.from_values([5.0, 99.5], pool: pool),
+        ] of Arrow::ColumnArray)
 
         begin
           paths1 = mgr.ingest_batch(b1, pool, tenant_id: "acme")
@@ -1630,12 +1630,12 @@ describe Querious::Tiered do
           )
           begin
             res.row_count.should eq(2)
-            res["bucket_start_ns"].as(Querious::Columnar::Int64Array).to_a.should eq([hour_base, hour_base + hour_ns])
-            res["min_val"].as(Querious::Columnar::Float64Array).to_a.should eq([5.0, 99.5])
-            res["max_val"].as(Querious::Columnar::Float64Array).to_a.should eq([40.0, 99.5])
-            res["sum_val"].as(Querious::Columnar::Float64Array).to_a.should eq([75.0, 99.5])
-            res["count_val"].as(Querious::Columnar::Int64Array).to_a.should eq([4_i64, 1_i64])
-            res["last_val"].as(Querious::Columnar::Float64Array).to_a.should eq([5.0, 99.5])
+            res["bucket_start_ns"].as(Arrow::Int64Array).to_a.should eq([hour_base, hour_base + hour_ns])
+            res["min_val"].as(Arrow::Float64Array).to_a.should eq([5.0, 99.5])
+            res["max_val"].as(Arrow::Float64Array).to_a.should eq([40.0, 99.5])
+            res["sum_val"].as(Arrow::Float64Array).to_a.should eq([75.0, 99.5])
+            res["count_val"].as(Arrow::Int64Array).to_a.should eq([4_i64, 1_i64])
+            res["last_val"].as(Arrow::Float64Array).to_a.should eq([5.0, 99.5])
           ensure
             res.release
           end
@@ -1649,16 +1649,16 @@ describe Querious::Tiered do
 
   it "coalesces small hot BatchChain batches in O(N) without duplicating or dropping rows" do
     with_checked_pool do |pool|
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
       ])
       chain = Querious::Tiered::BatchChain.new(schema)
       begin
         20.times do |i|
           vals = Array(Int64).new(10) { |k| (i * 10 + k).to_i64 }
-          b = Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Int64Array.from_values(vals, pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          b = Arrow::RecordBatch.new(schema, [
+            Arrow::Int64Array.from_values(vals, pool: pool),
+          ] of Arrow::ColumnArray)
           begin
             chain.append(b, wal_seq: (i + 1).to_u64)
           ensure
@@ -1686,7 +1686,7 @@ describe Querious::Tiered do
         begin
           all_ids = [] of Int64
           snaps.each do |b|
-            b["id"].as(Querious::Columnar::Int64Array).to_a.each { |v| all_ids << v.not_nil! }
+            b["id"].as(Arrow::Int64Array).to_a.each { |v| all_ids << v.not_nil! }
           end
           all_ids.should eq((0_i64...200_i64).to_a)
         ensure

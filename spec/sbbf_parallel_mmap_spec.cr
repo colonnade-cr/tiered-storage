@@ -1,24 +1,24 @@
 require "./spec_helper"
 require "file_utils"
 
-private def make_v3_schema : Querious::Columnar::Schema
-  Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-    Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
-    Querious::Columnar::Field.new("status_code", Querious::Columnar::DataType.int32, nullable: false),
+private def make_v3_schema : Arrow::Schema
+  Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+    Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("status_code", Arrow::DataType.int32, nullable: false),
   ])
 end
 
 private def make_v3_batch(
-  schema : Querious::Columnar::Schema,
-  pool : Querious::Columnar::MemoryPool,
+  schema : Arrow::Schema,
+  pool : Arrow::MemoryPool,
   row_offset : Int32,
   row_count : Int32,
   body_template : String = "request completed smoothly on cluster",
-) : Querious::Columnar::RecordBatch
+) : Arrow::RecordBatch
   ts = Array(Int64).new(row_count) { |i| 1_700_000_000_000_000_000_i64 + (row_offset + i).to_i64 * 1_000_000_i64 }
   traces = Array(String).new(row_count) { |i| sprintf("trace-%08x", row_offset + i) }
   services = Array(String).new(row_count) { |i| "svc-#{(row_offset + i) % 5}" }
@@ -26,14 +26,14 @@ private def make_v3_batch(
   latencies = Array(Int64).new(row_count) { |i| ((row_offset + i) % 500 + 10).to_i64 }
   statuses = Array(Int32).new(row_count) { |i| (i % 10 == 0) ? 500 : 200 }
 
-  Querious::Columnar::RecordBatch.new(schema, [
-    Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
-    Querious::Columnar::Utf8ViewArray.from_values(traces, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(services, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_nullable(bodies, pool: pool),
-    Querious::Columnar::Int64Array.from_values(latencies, pool: pool),
-    Querious::Columnar::Int32Array.from_values(statuses, pool: pool),
-  ] of Querious::Columnar::ColumnArray)
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+    Arrow::Utf8ViewArray.from_values(traces, pool: pool),
+    Arrow::Utf8ViewArray.from_values(services, pool: pool),
+    Arrow::Utf8ViewArray.from_nullable(bodies, pool: pool),
+    Arrow::Int64Array.from_values(latencies, pool: pool),
+    Arrow::Int32Array.from_values(statuses, pool: pool),
+  ] of Arrow::ColumnArray)
 end
 
 describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
@@ -109,11 +109,11 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             # Pre-compiled CompanionIndexFilter with LIKE & equality
             like_match = Querious::LikeExpr.new(
               Querious::ColumnExpr.new("body"),
-              Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.utf8_view, "%gateway%")),
+              Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.utf8_view, "%gateway%")),
             ).as(Querious::LogicalExpr)
             like_miss = Querious::LikeExpr.new(
               Querious::ColumnExpr.new("body"),
-              Querious::LiteralExpr.new(Querious::ScalarValue.new(Querious::Columnar::DataType.utf8_view, "%kubernetes%")),
+              Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.utf8_view, "%kubernetes%")),
             ).as(Querious::LogicalExpr)
             idx.matches_filters?([like_match]).should be_true
             idx.matches_filters?([like_miss]).should be_false
@@ -348,11 +348,11 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
     it "emits DictionaryArray from cold Vortex files when enabled while defaulting to Utf8ViewArray" do
       with_checked_pool do |pool|
         store = Querious::IOStore::MemoryObjectStore.new
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
         ])
         cfg = Querious::Tiered::TieredConfig.new(
           table_name: "dict_cold_logs",
@@ -371,12 +371,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             svcs = Array(String).new(n) { |i| "svc-#{i % 4}" }
             sevs = Array(String).new(n) { |i| (i % 3 == 0) ? "ERROR" : "INFO" }
             lats = Array(Int64).new(n) { |i| ((i % 50) + 1).to_i64 }
-            b = Querious::Columnar::RecordBatch.new(schema, [
-              Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
-              Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(sevs, pool: pool),
-              Querious::Columnar::Int64Array.from_values(lats, pool: pool),
-            ] of Querious::Columnar::ColumnArray)
+            b = Arrow::RecordBatch.new(schema, [
+              Arrow::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+              Arrow::Utf8ViewArray.from_values(svcs, pool: pool),
+              Arrow::Utf8ViewArray.from_values(sevs, pool: pool),
+              Arrow::Int64Array.from_values(lats, pool: pool),
+            ] of Arrow::ColumnArray)
             tbl.append(b)
             b.release
             tbl.flush_to_cold(pool).should eq(n.to_i64)
@@ -391,8 +391,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           begin
             base_batches.sum(&.row_count).should eq(2048)
             base_batches.each do |b|
-              b["service"].should be_a(Querious::Columnar::Utf8ViewArray)
-              b["severity"].should be_a(Querious::Columnar::Utf8ViewArray)
+              b["service"].should be_a(Arrow::Utf8ViewArray)
+              b["severity"].should be_a(Arrow::Utf8ViewArray)
             end
           ensure
             base_batches.each(&.release)
@@ -411,8 +411,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           dict_batches = dict_plan.execute(0, ctx).collect_batches
           begin
             dict_batches.sum(&.row_count).should eq(2048)
-            dict_batches.any? { |b| b["service"].is_a?(Querious::Columnar::DictionaryArray) }.should be_true
-            dict_batches.any? { |b| b["severity"].is_a?(Querious::Columnar::DictionaryArray) }.should be_true
+            dict_batches.any? { |b| b["service"].is_a?(Arrow::DictionaryArray) }.should be_true
+            dict_batches.any? { |b| b["severity"].is_a?(Arrow::DictionaryArray) }.should be_true
           ensure
             dict_batches.each(&.release)
           end
@@ -424,7 +424,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             pbatches = sharded_dict.execute(pi, ctx).collect_batches
             begin
               total_sharded_rows += pbatches.sum(&.row_count)
-              saw_dict_sharded = true if pbatches.any? { |b| b["service"].is_a?(Querious::Columnar::DictionaryArray) }
+              saw_dict_sharded = true if pbatches.any? { |b| b["service"].is_a?(Arrow::DictionaryArray) }
             ensure
               pbatches.each(&.release)
             end
@@ -438,7 +438,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           del_batches = del_plan.execute(0, ctx).collect_batches
           begin
             del_batches.sum(&.row_count).should eq(2047)
-            del_batches.any? { |b| b["service"].is_a?(Querious::Columnar::DictionaryArray) }.should be_true
+            del_batches.any? { |b| b["service"].is_a?(Arrow::DictionaryArray) }.should be_true
           ensure
             del_batches.each(&.release)
           end
@@ -451,11 +451,11 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
     it "produces identical single-key and 2-key GROUP BY results across mixed hot + cold batches with zero MemoryPool leaks" do
       with_checked_pool do |pool|
         store = Querious::IOStore::MemoryObjectStore.new
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
         ])
         cfg = Querious::Tiered::TieredConfig.new(
           table_name: "mixed_group_logs",
@@ -474,12 +474,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             svcs = Array(String).new(n) { |i| "svc-#{i % 5}" }
             sevs = Array(String).new(n) { |i| (i % 3 == 0) ? "ERROR" : ((i % 3 == 1) ? "WARN" : "INFO") }
             lats = Array(Int64).new(n) { |i| ((i % 20) + 1).to_i64 }
-            b = Querious::Columnar::RecordBatch.new(schema, [
-              Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
-              Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(sevs, pool: pool),
-              Querious::Columnar::Int64Array.from_values(lats, pool: pool),
-            ] of Querious::Columnar::ColumnArray)
+            b = Arrow::RecordBatch.new(schema, [
+              Arrow::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+              Arrow::Utf8ViewArray.from_values(svcs, pool: pool),
+              Arrow::Utf8ViewArray.from_values(sevs, pool: pool),
+              Arrow::Int64Array.from_values(lats, pool: pool),
+            ] of Arrow::ColumnArray)
             tbl.append(b)
             b.release
             tbl.flush_to_cold(pool).should eq(n.to_i64)
@@ -491,12 +491,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           hot_svcs = Array(String).new(n_hot) { |i| (i % 6 == 5) ? "svc-hot-only" : "svc-#{i % 5}" }
           hot_sevs = Array(String).new(n_hot) { |i| (i % 2 == 0) ? "ERROR" : "INFO" }
           hot_lats = Array(Int64).new(n_hot) { |i| ((i % 10) + 5).to_i64 }
-          bh = Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Int64Array.from_values(hot_ts, pool: pool, data_type: schema[0].data_type),
-            Querious::Columnar::Utf8ViewArray.from_values(hot_svcs, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(hot_sevs, pool: pool),
-            Querious::Columnar::Int64Array.from_values(hot_lats, pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          bh = Arrow::RecordBatch.new(schema, [
+            Arrow::Int64Array.from_values(hot_ts, pool: pool, data_type: schema[0].data_type),
+            Arrow::Utf8ViewArray.from_values(hot_svcs, pool: pool),
+            Arrow::Utf8ViewArray.from_values(hot_sevs, pool: pool),
+            Arrow::Int64Array.from_values(hot_lats, pool: pool),
+          ] of Arrow::ColumnArray)
           tbl.append(bh)
           bh.release
 
@@ -507,20 +507,20 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           raw_batches = raw_mixed.execute(0, ctx).collect_batches
           begin
             raw_batches.sum(&.row_count).should eq(1500)
-            raw_batches.any? { |b| b["service"].is_a?(Querious::Columnar::Utf8ViewArray) }.should be_true
-            raw_batches.any? { |b| b["service"].is_a?(Querious::Columnar::DictionaryArray) }.should be_true
+            raw_batches.any? { |b| b["service"].is_a?(Arrow::Utf8ViewArray) }.should be_true
+            raw_batches.any? { |b| b["service"].is_a?(Arrow::DictionaryArray) }.should be_true
           ensure
             raw_batches.each(&.release)
           end
 
           # Helper to read string from either Utf8ViewArray or DictionaryArray
-          read_str = ->(col : Querious::Columnar::ColumnArray, row : Int32) : String {
+          read_str = ->(col : Arrow::ColumnArray, row : Int32) : String {
             case col
-            when Querious::Columnar::Utf8ViewArray
+            when Arrow::Utf8ViewArray
               String.new(col.raw_bytes(row))
-            when Querious::Columnar::DictionaryArray
+            when Arrow::DictionaryArray
               code = col.keys.raw_value(row)
-              String.new(col.values.as(Querious::Columnar::Utf8ViewArray).raw_bytes(code))
+              String.new(col.values.as(Arrow::Utf8ViewArray).raw_bytes(code))
             else
               raise "Unexpected string column type: #{col.class}"
             end
@@ -529,19 +529,19 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           # 1-key GROUP BY service: COUNT(*), SUM(latency_ms)
           run_1key = ->(preserve : Bool) : Hash(String, {Int64, Int64}) {
             scan = tbl.scan([1, 3], [] of Querious::LogicalExpr, nil).with_preserve_dictionary(preserve)
-            agg_schema = Querious::Columnar::Schema.new([
-              Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-              Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
-              Querious::Columnar::Field.new("sum_lat", Querious::Columnar::DataType.int64, nullable: true),
+            agg_schema = Arrow::Schema.new([
+              Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
+              Arrow::Field.new("sum_lat", Arrow::DataType.int64, nullable: true),
             ])
             group_exprs = [
-              Querious::PhysicalColumn.new("service", 0, Querious::Columnar::DataType.utf8_view, false).as(Querious::PhysicalExpr),
+              Querious::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, false).as(Querious::PhysicalExpr),
             ]
             aggr_specs = [
               Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Count, nil, "cnt"),
               Querious::Physical::PhysicalAggregateSpec.new(
                 Querious::AggregateFunc::Sum,
-                Querious::PhysicalColumn.new("latency_ms", 1, Querious::Columnar::DataType.int64, false),
+                Querious::PhysicalColumn.new("latency_ms", 1, Arrow::DataType.int64, false),
                 "sum_lat",
               ),
             ]
@@ -551,8 +551,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             begin
               batches.each do |b|
                 svc_col = b[0]
-                cnt_col = b[1].as(Querious::Columnar::Int64Array)
-                sum_col = b[2].as(Querious::Columnar::Int64Array)
+                cnt_col = b[1].as(Arrow::Int64Array)
+                sum_col = b[2].as(Arrow::Int64Array)
                 b.row_count.times do |r|
                   res[read_str.call(svc_col, r)] = {cnt_col.raw_value(r), sum_col.raw_value(r)}
                 end
@@ -572,21 +572,21 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           # 2-key GROUP BY service, severity: COUNT(*), SUM(latency_ms)
           run_2key = ->(preserve : Bool) : Hash({String, String}, {Int64, Int64}) {
             scan = tbl.scan([1, 2, 3], [] of Querious::LogicalExpr, nil).with_preserve_dictionary(preserve)
-            agg_schema = Querious::Columnar::Schema.new([
-              Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-              Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
-              Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
-              Querious::Columnar::Field.new("sum_lat", Querious::Columnar::DataType.int64, nullable: true),
+            agg_schema = Arrow::Schema.new([
+              Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
+              Arrow::Field.new("sum_lat", Arrow::DataType.int64, nullable: true),
             ])
             group_exprs = [
-              Querious::PhysicalColumn.new("service", 0, Querious::Columnar::DataType.utf8_view, false).as(Querious::PhysicalExpr),
-              Querious::PhysicalColumn.new("severity", 1, Querious::Columnar::DataType.utf8_view, false).as(Querious::PhysicalExpr),
+              Querious::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, false).as(Querious::PhysicalExpr),
+              Querious::PhysicalColumn.new("severity", 1, Arrow::DataType.utf8_view, false).as(Querious::PhysicalExpr),
             ]
             aggr_specs = [
               Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Count, nil, "cnt"),
               Querious::Physical::PhysicalAggregateSpec.new(
                 Querious::AggregateFunc::Sum,
-                Querious::PhysicalColumn.new("latency_ms", 2, Querious::Columnar::DataType.int64, false),
+                Querious::PhysicalColumn.new("latency_ms", 2, Arrow::DataType.int64, false),
                 "sum_lat",
               ),
             ]
@@ -597,8 +597,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
               batches.each do |b|
                 svc_col = b[0]
                 sev_col = b[1]
-                cnt_col = b[2].as(Querious::Columnar::Int64Array)
-                sum_col = b[3].as(Querious::Columnar::Int64Array)
+                cnt_col = b[2].as(Arrow::Int64Array)
+                sum_col = b[3].as(Arrow::Int64Array)
                 b.row_count.times do |r|
                   res[{read_str.call(svc_col, r), read_str.call(sev_col, r)}] = {cnt_col.raw_value(r), sum_col.raw_value(r)}
                 end
@@ -623,8 +623,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           begin
             sql_1key_batches.each do |b|
               svc_col = b[0]
-              cnt_col = b[1].as(Querious::Columnar::Int64Array)
-              sum_col = b[2].as(Querious::Columnar::Int64Array)
+              cnt_col = b[1].as(Arrow::Int64Array)
+              sum_col = b[2].as(Arrow::Int64Array)
               b.row_count.times do |r|
                 sql_1key[read_str.call(svc_col, r)] = {cnt_col.raw_value(r), sum_col.raw_value(r)}
               end
@@ -640,8 +640,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             sql_2key_batches.each do |b|
               svc_col = b[0]
               sev_col = b[1]
-              cnt_col = b[2].as(Querious::Columnar::Int64Array)
-              sum_col = b[3].as(Querious::Columnar::Int64Array)
+              cnt_col = b[2].as(Arrow::Int64Array)
+              sum_col = b[3].as(Arrow::Int64Array)
               b.row_count.times do |r|
                 sql_2key[{read_str.call(svc_col, r), read_str.call(sev_col, r)}] = {cnt_col.raw_value(r), sum_col.raw_value(r)}
               end
@@ -659,17 +659,17 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
     it "preserves DictionaryArray columns untouched during schema evolution with missing columns added as nulls" do
       with_checked_pool do |pool|
         store = Querious::IOStore::MemoryObjectStore.new
-        v1_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("status", Querious::Columnar::DataType.int32, nullable: false),
+        v1_schema = Arrow::Schema.new([
+          Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("status", Arrow::DataType.int32, nullable: false),
         ])
-        v2_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-          Querious::Columnar::Field.new("status", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: true),
-          Querious::Columnar::Field.new("retries", Querious::Columnar::DataType.int64, nullable: true),
+        v2_schema = Arrow::Schema.new([
+          Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Arrow::Field.new("status", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
+          Arrow::Field.new("retries", Arrow::DataType.int64, nullable: true),
         ])
         cfg = Querious::Tiered::TieredConfig.new(
           table_name: "evolved_dict_logs",
@@ -682,11 +682,11 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
         tbl_v1 = Querious::Tiered::TieredTable.new(v1_schema, store, cfg)
         begin
           n = 512
-          b1 = Querious::Columnar::RecordBatch.new(v1_schema, [
-            Querious::Columnar::Int64Array.from_values(Array(Int64).new(n) { |i| 1_000_i64 + i.to_i64 }, pool: pool, data_type: v1_schema[0].data_type),
-            Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n) { |i| "svc-#{i % 4}" }, pool: pool),
-            Querious::Columnar::Int32Array.from_values(Array(Int32).new(n) { |i| (i % 2 == 0) ? 200 : 500 }, pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          b1 = Arrow::RecordBatch.new(v1_schema, [
+            Arrow::Int64Array.from_values(Array(Int64).new(n) { |i| 1_000_i64 + i.to_i64 }, pool: pool, data_type: v1_schema[0].data_type),
+            Arrow::Utf8ViewArray.from_values(Array(String).new(n) { |i| "svc-#{i % 4}" }, pool: pool),
+            Arrow::Int32Array.from_values(Array(Int32).new(n) { |i| (i % 2 == 0) ? 200 : 500 }, pool: pool),
+          ] of Arrow::ColumnArray)
           tbl_v1.append(b1)
           b1.release
           tbl_v1.flush_to_cold(pool).should eq(n.to_i64)
@@ -705,23 +705,23 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             saw_dict = false
             svc_counts = Hash(String, Int32).new(0)
             batches.each do |b|
-              b["status"].should be_a(Querious::Columnar::Int64Array)
+              b["status"].should be_a(Arrow::Int64Array)
               svc_col = b["service"]
-              if svc_col.is_a?(Querious::Columnar::DictionaryArray)
+              if svc_col.is_a?(Arrow::DictionaryArray)
                 saw_dict = true
-                vals = svc_col.values.as(Querious::Columnar::Utf8ViewArray)
+                vals = svc_col.values.as(Arrow::Utf8ViewArray)
                 b.row_count.times do |r|
                   svc_counts[String.new(vals.raw_bytes(svc_col.keys.raw_value(r)))] += 1
                 end
               else
-                uv = svc_col.as(Querious::Columnar::Utf8ViewArray)
+                uv = svc_col.as(Arrow::Utf8ViewArray)
                 b.row_count.times do |r|
                   svc_counts[String.new(uv.raw_bytes(r))] += 1
                 end
               end
               # Missing columns filled with all-null arrays
-              reg_col = b["region"].as(Querious::Columnar::Utf8ViewArray)
-              ret_col = b["retries"].as(Querious::Columnar::Int64Array)
+              reg_col = b["region"].as(Arrow::Utf8ViewArray)
+              ret_col = b["retries"].as(Arrow::Int64Array)
               reg_col.null_count.should eq(b.row_count)
               ret_col.null_count.should eq(b.row_count)
             end
@@ -741,12 +741,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
     it "prunes hot ChainNodes via SBBF Bloom filters and zone maps with exact correctness across nulls, IN, ranges, BETWEEN, SelectionVector, and OR" do
       with_checked_pool do |pool|
         store = Querious::IOStore::MemoryObjectStore.new
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-          Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("span_num", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("note", Querious::Columnar::DataType.utf8_view, nullable: true),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("span_num", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("note", Arrow::DataType.utf8_view, nullable: true),
         ])
         cfg = Querious::Tiered::TieredConfig.new(
           table_name: "hot_pruned_spans",
@@ -770,7 +770,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             snums = Array(Int64).new(n) { |i| (bi * 1000 + i).to_i64 }
             svcs = Array(String).new(n) { |i| "svc-#{(bi + i) % 4}" }
 
-            note_builder = Querious::Columnar::Utf8ViewArrayBuilder.new(n, pool: pool)
+            note_builder = Arrow::Utf8ViewArrayBuilder.new(n, pool: pool)
             n.times do |i|
               if bi == 0
                 note_builder.append_null
@@ -781,13 +781,13 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
               end
             end
 
-            batch = Querious::Columnar::RecordBatch.new(schema, [
-              Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
-              Querious::Columnar::Utf8ViewArray.from_values(tids, pool: pool),
-              Querious::Columnar::Int64Array.from_values(snums, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
+            batch = Arrow::RecordBatch.new(schema, [
+              Arrow::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+              Arrow::Utf8ViewArray.from_values(tids, pool: pool),
+              Arrow::Int64Array.from_values(snums, pool: pool),
+              Arrow::Utf8ViewArray.from_values(svcs, pool: pool),
               note_builder.finish,
-            ] of Querious::Columnar::ColumnArray)
+            ] of Arrow::ColumnArray)
             tbl.append(batch)
             batch.release
           end
@@ -800,19 +800,19 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           snums9 = Array(Int64).new(n9) { |i| i == 0 ? 999_999_i64 : (9_000 + i).to_i64 }
           svcs9 = Array(String).new(n9) { "svc-9" }
           notes9 = Array(String).new(n9) { |i| "note-b9-#{i}" }
-          sel_buf = Querious::Columnar::AlignedBuffer.allocate((n9 - 1).to_i64 * sizeof(UInt32), pool: pool, zero: false)
+          sel_buf = Arrow::AlignedBuffer.allocate((n9 - 1).to_i64 * sizeof(UInt32), pool: pool, zero: false)
           sel_ptr = sel_buf.as_ptr(UInt32)
           (1...n9).each_with_index { |phys, idx| sel_ptr[idx] = phys.to_u32 }
-          sel = Querious::Columnar::SelectionVector.new(sel_buf, n9 - 1)
-          b9 = Querious::Columnar::RecordBatch.new(
+          sel = Arrow::SelectionVector.new(sel_buf, n9 - 1)
+          b9 = Arrow::RecordBatch.new(
             schema,
             [
-              Querious::Columnar::Int64Array.from_values(ts9, pool: pool, data_type: schema[0].data_type),
-              Querious::Columnar::Utf8ViewArray.from_values(tids9, pool: pool),
-              Querious::Columnar::Int64Array.from_values(snums9, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(svcs9, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(notes9, pool: pool),
-            ] of Querious::Columnar::ColumnArray,
+              Arrow::Int64Array.from_values(ts9, pool: pool, data_type: schema[0].data_type),
+              Arrow::Utf8ViewArray.from_values(tids9, pool: pool),
+              Arrow::Int64Array.from_values(snums9, pool: pool),
+              Arrow::Utf8ViewArray.from_values(svcs9, pool: pool),
+              Arrow::Utf8ViewArray.from_values(notes9, pool: pool),
+            ] of Arrow::ColumnArray,
             n9,
             sel,
           )
@@ -832,7 +832,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             pruned_ids = [] of Int64
             begin
               pruned_batches.each do |b|
-                col = b["span_num"].as(Querious::Columnar::Int64Array)
+                col = b["span_num"].as(Arrow::Int64Array)
                 bsel = b.selection
                 b.row_count.times { |i| pruned_ids << col.raw_value(bsel ? bsel[i].to_i32 : i) }
               end
@@ -848,7 +848,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             expected_ids = [] of Int64
             begin
               full_batches.each do |b|
-                col = b["span_num"].as(Querious::Columnar::Int64Array)
+                col = b["span_num"].as(Arrow::Int64Array)
                 bsel = b.selection
                 b.row_count.times { |i| expected_ids << col.raw_value(bsel ? bsel[i].to_i32 : i) }
               end
@@ -948,12 +948,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
     it "caches low-cardinality DictionaryArray shadow columns on compacted and large hot ChainNodes with zero MemoryPool leaks" do
       with_checked_pool do |pool|
         store = Querious::IOStore::MemoryObjectStore.new
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-          Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: true),
-          Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+          Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: true),
+          Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
         ])
         cfg = Querious::Tiered::TieredConfig.new(
           table_name: "hot_dict_spans",
@@ -970,7 +970,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           n_cold = 2_000
           cold_ts = Array(Int64).new(n_cold) { |i| 1_700_000_000_000_000_000_i64 + i.to_i64 * 1_000_i64 }
           cold_tids = Array(String).new(n_cold) { |i| "cold-trace-#{i}" }
-          cold_svc_b = Querious::Columnar::Utf8ViewArrayBuilder.new(n_cold, pool: pool)
+          cold_svc_b = Arrow::Utf8ViewArrayBuilder.new(n_cold, pool: pool)
           n_cold.times do |i|
             if i % 10 == 0
               cold_svc_b.append_null
@@ -980,13 +980,13 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           end
           cold_sevs = Array(String).new(n_cold) { |i| (i % 3 == 0) ? "ERROR" : ((i % 3 == 1) ? "WARN" : "INFO") }
           cold_lats = Array(Int64).new(n_cold) { |i| ((i % 25) + 1).to_i64 }
-          cold_batch = Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Int64Array.from_values(cold_ts, pool: pool, data_type: schema[0].data_type),
-            Querious::Columnar::Utf8ViewArray.from_values(cold_tids, pool: pool),
+          cold_batch = Arrow::RecordBatch.new(schema, [
+            Arrow::Int64Array.from_values(cold_ts, pool: pool, data_type: schema[0].data_type),
+            Arrow::Utf8ViewArray.from_values(cold_tids, pool: pool),
             cold_svc_b.finish,
-            Querious::Columnar::Utf8ViewArray.from_values(cold_sevs, pool: pool),
-            Querious::Columnar::Int64Array.from_values(cold_lats, pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+            Arrow::Utf8ViewArray.from_values(cold_sevs, pool: pool),
+            Arrow::Int64Array.from_values(cold_lats, pool: pool),
+          ] of Arrow::ColumnArray)
           tbl.append(cold_batch)
           cold_batch.release
           tbl.flush_to_cold(pool).should eq(n_cold.to_i64)
@@ -996,7 +996,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             n = 500
             ts = Array(Int64).new(n) { |i| 1_700_000_010_000_000_000_i64 + (bi * n + i).to_i64 * 1_000_i64 }
             tids = Array(String).new(n) { |i| "hot-comp-trace-#{bi}-#{i}" }
-            svc_b = Querious::Columnar::Utf8ViewArrayBuilder.new(n, pool: pool)
+            svc_b = Arrow::Utf8ViewArrayBuilder.new(n, pool: pool)
             n.times do |i|
               if (bi * n + i) % 17 == 0
                 svc_b.append_null
@@ -1006,13 +1006,13 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             end
             sevs = Array(String).new(n) { |i| (i % 3 == 0) ? "ERROR" : ((i % 3 == 1) ? "WARN" : "INFO") }
             lats = Array(Int64).new(n) { |i| ((i % 15) + 2).to_i64 }
-            hb = Querious::Columnar::RecordBatch.new(schema, [
-              Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
-              Querious::Columnar::Utf8ViewArray.from_values(tids, pool: pool),
+            hb = Arrow::RecordBatch.new(schema, [
+              Arrow::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+              Arrow::Utf8ViewArray.from_values(tids, pool: pool),
               svc_b.finish,
-              Querious::Columnar::Utf8ViewArray.from_values(sevs, pool: pool),
-              Querious::Columnar::Int64Array.from_values(lats, pool: pool),
-            ] of Querious::Columnar::ColumnArray)
+              Arrow::Utf8ViewArray.from_values(sevs, pool: pool),
+              Arrow::Int64Array.from_values(lats, pool: pool),
+            ] of Arrow::ColumnArray)
             tbl.append(hb)
             hb.release
           end
@@ -1028,13 +1028,13 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           lazy_svcs = Array(String).new(n_lazy) { |i| "svc-lazy-#{i % 4}" }
           lazy_sevs = Array(String).new(n_lazy) { |i| (i % 2 == 0) ? "ERROR" : "INFO" }
           lazy_lats = Array(Int64).new(n_lazy) { |i| ((i % 10) + 1).to_i64 }
-          lazy_batch = Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Int64Array.from_values(lazy_ts, pool: pool, data_type: schema[0].data_type),
-            Querious::Columnar::Utf8ViewArray.from_values(lazy_tids, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(lazy_svcs, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(lazy_sevs, pool: pool),
-            Querious::Columnar::Int64Array.from_values(lazy_lats, pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          lazy_batch = Arrow::RecordBatch.new(schema, [
+            Arrow::Int64Array.from_values(lazy_ts, pool: pool, data_type: schema[0].data_type),
+            Arrow::Utf8ViewArray.from_values(lazy_tids, pool: pool),
+            Arrow::Utf8ViewArray.from_values(lazy_svcs, pool: pool),
+            Arrow::Utf8ViewArray.from_values(lazy_sevs, pool: pool),
+            Arrow::Int64Array.from_values(lazy_lats, pool: pool),
+          ] of Arrow::ColumnArray)
           tbl.append(lazy_batch)
           lazy_batch.release
 
@@ -1048,12 +1048,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           begin
             raw_batches.size.should eq(2)
             raw_batches.each do |b|
-              b["trace_id"].should be_a(Querious::Columnar::Utf8ViewArray)
-              b["service"].should be_a(Querious::Columnar::Utf8ViewArray)
-              b["severity"].should be_a(Querious::Columnar::Utf8ViewArray)
-              c_tid = b["trace_id"].as(Querious::Columnar::Utf8ViewArray)
-              c_svc = b["service"].as(Querious::Columnar::Utf8ViewArray)
-              c_sev = b["severity"].as(Querious::Columnar::Utf8ViewArray)
+              b["trace_id"].should be_a(Arrow::Utf8ViewArray)
+              b["service"].should be_a(Arrow::Utf8ViewArray)
+              b["severity"].should be_a(Arrow::Utf8ViewArray)
+              c_tid = b["trace_id"].as(Arrow::Utf8ViewArray)
+              c_svc = b["service"].as(Arrow::Utf8ViewArray)
+              c_sev = b["severity"].as(Arrow::Utf8ViewArray)
               b.row_count.times do |r|
                 raw_rows << {
                   String.new(c_tid.raw_bytes(r)),
@@ -1077,16 +1077,16 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             begin
               dict_batches.size.should eq(2)
               dict_batches.each do |b|
-                b["trace_id"].should be_a(Querious::Columnar::Utf8ViewArray)
-                b["service"].should be_a(Querious::Columnar::DictionaryArray)
-                b["severity"].should be_a(Querious::Columnar::DictionaryArray)
+                b["trace_id"].should be_a(Arrow::Utf8ViewArray)
+                b["service"].should be_a(Arrow::DictionaryArray)
+                b["severity"].should be_a(Arrow::DictionaryArray)
                 b.schema[1].data_type.dictionary?.should be_true
                 b.schema[2].data_type.dictionary?.should be_true
                 b.schema[0].data_type.kind.utf8_view?.should be_true
 
-                c_tid = b["trace_id"].as(Querious::Columnar::Utf8ViewArray)
-                c_svc = b["service"].as(Querious::Columnar::DictionaryArray)
-                c_sev = b["severity"].as(Querious::Columnar::DictionaryArray)
+                c_tid = b["trace_id"].as(Arrow::Utf8ViewArray)
+                c_svc = b["service"].as(Arrow::DictionaryArray)
+                c_sev = b["severity"].as(Arrow::DictionaryArray)
                 b.row_count.times do |r|
                   dict_rows << {
                     String.new(c_tid.raw_bytes(r)),
@@ -1103,12 +1103,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
           # Verify mixed hot (DictionaryArray) + cold Vortex (DictionaryArray) 2-key GROUP BY
           # produces 100% identical results with preserve_dictionary true vs false!
-          read_str_opt = ->(col : Querious::Columnar::ColumnArray, row : Int32) : String? {
+          read_str_opt = ->(col : Arrow::ColumnArray, row : Int32) : String? {
             return nil if col.null?(row)
             case col
-            when Querious::Columnar::Utf8ViewArray
+            when Arrow::Utf8ViewArray
               String.new(col.raw_bytes(row))
-            when Querious::Columnar::DictionaryArray
+            when Arrow::DictionaryArray
               col.value_string_at(row)
             else
               raise "Unexpected column type: #{col.class}"
@@ -1117,21 +1117,21 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
           run_2key = ->(preserve : Bool) : Hash({String?, String?}, {Int64, Int64}) {
             scan = tbl.scan([2, 3, 4], [] of Querious::LogicalExpr, nil).with_preserve_dictionary(preserve)
-            agg_schema = Querious::Columnar::Schema.new([
-              Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: true),
-              Querious::Columnar::Field.new("severity", Querious::Columnar::DataType.utf8_view, nullable: false),
-              Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
-              Querious::Columnar::Field.new("sum_lat", Querious::Columnar::DataType.int64, nullable: true),
+            agg_schema = Arrow::Schema.new([
+              Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: true),
+              Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
+              Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
+              Arrow::Field.new("sum_lat", Arrow::DataType.int64, nullable: true),
             ])
             group_exprs = [
-              Querious::PhysicalColumn.new("service", 0, Querious::Columnar::DataType.utf8_view, true).as(Querious::PhysicalExpr),
-              Querious::PhysicalColumn.new("severity", 1, Querious::Columnar::DataType.utf8_view, false).as(Querious::PhysicalExpr),
+              Querious::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, true).as(Querious::PhysicalExpr),
+              Querious::PhysicalColumn.new("severity", 1, Arrow::DataType.utf8_view, false).as(Querious::PhysicalExpr),
             ]
             aggr_specs = [
               Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Count, nil, "cnt"),
               Querious::Physical::PhysicalAggregateSpec.new(
                 Querious::AggregateFunc::Sum,
-                Querious::PhysicalColumn.new("latency_ms", 2, Querious::Columnar::DataType.int64, false),
+                Querious::PhysicalColumn.new("latency_ms", 2, Arrow::DataType.int64, false),
                 "sum_lat",
               ),
             ]
@@ -1142,8 +1142,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
               batches.each do |b|
                 c0 = b[0]
                 c1 = b[1]
-                cnt_c = b[2].as(Querious::Columnar::Int64Array)
-                sum_c = b[3].as(Querious::Columnar::Int64Array)
+                cnt_c = b[2].as(Arrow::Int64Array)
+                sum_c = b[3].as(Arrow::Int64Array)
                 b.row_count.times do |r|
                   res[{read_str_opt.call(c0, r), read_str_opt.call(c1, r)}] = {cnt_c.raw_value(r), sum_c.raw_value(r)}
                 end
@@ -1167,11 +1167,11 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
     it "handles concurrent hot filtered + dictionary-preserving scans alongside hot compaction without races or MemoryPool leaks" do
       with_checked_pool do |pool|
         store = Querious::IOStore::MemoryObjectStore.new
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
         ])
         cfg = Querious::Tiered::TieredConfig.new(
           table_name: "conc_hot_opt",
@@ -1190,12 +1190,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             tids = Array(String).new(n) { |i| "conc-trace-#{bi}-#{i}" }
             svcs = Array(String).new(n) { |i| "svc-#{(bi + i) % 8}" }
             lats = Array(Int64).new(n) { |i| (i % 50).to_i64 }
-            b = Querious::Columnar::RecordBatch.new(schema, [
-              Querious::Columnar::Int64Array.from_values(ts, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(tids, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
-              Querious::Columnar::Int64Array.from_values(lats, pool: pool),
-            ] of Querious::Columnar::ColumnArray)
+            b = Arrow::RecordBatch.new(schema, [
+              Arrow::Int64Array.from_values(ts, pool: pool),
+              Arrow::Utf8ViewArray.from_values(tids, pool: pool),
+              Arrow::Utf8ViewArray.from_values(svcs, pool: pool),
+              Arrow::Int64Array.from_values(lats, pool: pool),
+            ] of Arrow::ColumnArray)
             tbl.append(b)
             b.release
           end
@@ -1380,12 +1380,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
       begin
         with_checked_pool do |pool|
           store = Querious::IOStore::LocalObjectStore.new(tmp_dir, durable: false)
-          schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-            Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-            Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-            Querious::Columnar::Field.new("latency_ms", Querious::Columnar::DataType.int64, nullable: false),
-            Querious::Columnar::Field.new("chunk_tag", Querious::Columnar::DataType.int32, nullable: false),
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+            Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
+            Arrow::Field.new("chunk_tag", Arrow::DataType.int32, nullable: false),
           ])
           cfg = Querious::Tiered::TieredConfig.new(
             table_name: "cold_v4_spans",
@@ -1406,20 +1406,20 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           begin
             # Build 200,000 rows in 2 intentionally out-of-order batches to verify sort + Vortex 65_536 chunk alignment!
             n_total = 200_000
-            build_range = ->(start_idx : Int32, count : Int32) : Querious::Columnar::RecordBatch {
+            build_range = ->(start_idx : Int32, count : Int32) : Arrow::RecordBatch {
               ts = Array(Int64).new(count) { |i| 1_700_000_000_000_000_000_i64 + (start_idx + i).to_i64 * 1_000_000_i64 }
               tids = Array(String).new(count) { |i| sprintf("tr-%08d-%08x", start_idx + i, (start_idx + i).to_u32 &* 0x9e3779b1_u32) }
               svcs = Array(String).new(count) { |i| "svc-#{(start_idx + i) % 8}" }
               lats = Array(Int64).new(count) { |i| ((start_idx + i) % 1000).to_i64 }
               # chunk_tag matches the exact post-sort 65,536-row chunk index (0, 1, 2, 3)
               tags = Array(Int32).new(count) { |i| (start_idx + i) // 65_536 }
-              Querious::Columnar::RecordBatch.new(schema, [
-                Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
-                Querious::Columnar::Utf8ViewArray.from_values(tids, pool: pool),
-                Querious::Columnar::Utf8ViewArray.from_values(svcs, pool: pool),
-                Querious::Columnar::Int64Array.from_values(lats, pool: pool),
-                Querious::Columnar::Int32Array.from_values(tags, pool: pool),
-              ] of Querious::Columnar::ColumnArray)
+              Arrow::RecordBatch.new(schema, [
+                Arrow::Int64Array.from_values(ts, pool: pool, data_type: schema[0].data_type),
+                Arrow::Utf8ViewArray.from_values(tids, pool: pool),
+                Arrow::Utf8ViewArray.from_values(svcs, pool: pool),
+                Arrow::Int64Array.from_values(lats, pool: pool),
+                Arrow::Int32Array.from_values(tags, pool: pool),
+              ] of Arrow::ColumnArray)
             }
 
             # Append second half first so sort_batch_for_cold must reorder rows before Vortex + .cidx v4 build
@@ -1458,7 +1458,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             res_pt = session.collect(session.sql("SELECT trace_id, chunk_tag FROM cold_v4_spans WHERE trace_id = '#{target_tid}'"))
             begin
               res_pt.sum(&.row_count).should eq(1)
-              res_pt[0]["chunk_tag"].as(Querious::Columnar::Int32Array).raw_value(0).should eq(2)
+              res_pt[0]["chunk_tag"].as(Arrow::Int32Array).raw_value(0).should eq(2)
             ensure
               res_pt.each(&.release)
             end
@@ -1516,7 +1516,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
               res_b = session.collect(session.sql("SELECT trace_id, chunk_tag FROM cold_v4_spans WHERE trace_id = '#{btid}'"))
               begin
                 res_b.sum(&.row_count).should eq(1)
-                res_b[0]["chunk_tag"].as(Querious::Columnar::Int32Array).raw_value(0).should eq(expected_chunk)
+                res_b[0]["chunk_tag"].as(Arrow::Int32Array).raw_value(0).should eq(expected_chunk)
               ensure
                 res_b.each(&.release)
               end

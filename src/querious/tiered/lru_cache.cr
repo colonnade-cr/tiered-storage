@@ -1,3 +1,5 @@
+require "sync"
+
 module Querious
   module Tiered
     # Thread-safe bounded LRU cache backed by an insertion-ordered `Hash(K, V)`.
@@ -7,7 +9,7 @@ module Querious
     class LruCache(K, V)
       getter max_entries : Int32
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @map : Hash(K, V)
       @hits : Int64 = 0_i64
       @misses : Int64 = 0_i64
