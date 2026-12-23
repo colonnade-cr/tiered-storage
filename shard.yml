@@ -21,3 +21,6 @@ dependencies:
   querious-search:
     github: querious-cr/search
     branch: main
+  lru-cache:
+    github: algo-cr/lru-cache
+    branch: main
