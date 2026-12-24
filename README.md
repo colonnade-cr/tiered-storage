@@ -1,14 +1,14 @@
 # querious-tiered-storage
 
-Generalized hot/cold tiered columnar storage engine for Querious—combining an in-memory streaming hot tier (`BatchChain`), durable object-store WAL (`ObjectWal`), and immutable cold Parquet/Vortex files with co-located companion skip indexes. Plays a role similar to Apache DataFusion's tiered lakehouse / InfluxDB IOx / Quickwit split storage engines.
+Generalized hot/cold tiered columnar storage engine for Querious—combining an in-memory streaming hot tier (`BatchChain`), durable object-store WAL (`ObjectWal`), and immutable cold Apache Parquet ([`arrow-cr/arrow-parquet`](https://github.com/arrow-cr/arrow-parquet)) or Vortex ([`arrow-cr/arrow-vortex`](https://github.com/arrow-cr/arrow-vortex)) files with co-located companion skip indexes. Plays a role similar to Apache DataFusion's tiered lakehouse / InfluxDB IOx / Quickwit split storage engines.
 
 ## Features
 
-- **Hot/cold unified `TieredTable`:** Ingests live `RecordBatch`es into an append-only `BatchChain` hot tier and seamlessly flushes write-then-evict segments to cold Parquet or Vortex files on any `ObjectStore` without double-counting rows.
-- **Durable WAL & manifest tracking:** `ObjectWal` guarantees crash recovery for hot-tier batches, while `Manifest` snapshots track cold file inventories, time bounds, and multi-tenant isolation.
-- **Co-located companion skip indexes:** Automatically writes Bloom filter and trigram `CompanionIndex` sidecars plus `TraceIndex` lookup indexes alongside cold files for high-selectivity point and substring pruning.
-- **Smart query routing (`QueryScope`):** Supports `QueryScope::All`, `HotOnly`, and `ColdOnly` scans, metadata LRU caching (`LruCache`), parallel cold-file prefetching, and `TieredSchemaEvolution`.
-- **Compaction, rollups & retention:** Built-in `RollupManager` for pre-aggregated downsampling tiers, cold-segment compaction, and time-based retention eviction.
+- **Hot/cold unified `TieredTable`:** Ingests live `Arrow::RecordBatch`es into an append-only `BatchChain` hot tier and seamlessly flushes write-then-evict segments to cold Parquet (`arrow-parquet`) or Vortex (`arrow-vortex`) files on any `ObjectStore` without double-counting rows.
+- **Durable WAL & manifest tracking:** `ObjectWal` guarantees crash recovery for hot-tier batches via immutable micro-segments, while `ManifestStore` / `TableManifest` snapshots track cold file inventories, column statistics, time bounds, point-in-time recovery, and multi-tenant isolation.
+- **Co-located companion skip indexes:** Automatically writes Split-Block Bloom Filter (`querious-bloom`) and trigram `CompanionIndex` (`.cidx`) sidecars, BM25 full-text segments (`querious-search`, `.fts`), and `TraceIndexManager` lookup indexes alongside cold files for high-selectivity point and substring pruning.
+- **Smart query routing & caching (`QueryScope`):** Supports `QueryScope::All`, `HotOnly`, and `ColdOnly` scans, bounded thread-safe metadata LRU caching (`LruCache`, backed by [`algo-cr/lru-cache`](https://github.com/algo-cr/lru-cache)), local `mmap` cold reads (`MmapLocalReadStore`), parallel cold-file prefetching, and `TieredSchemaEvolution`.
+- **Compaction, rollups & retention:** Built-in `RollupManager` for pre-aggregated downsampling tiers, time-bucketed cold-segment compaction, GDPR row/predicate/tenant deletion, and time-based retention eviction.
 
 ## Installation
 
@@ -21,18 +21,18 @@ dependencies:
     branch: main
 ```
 
-**Native prerequisites:** `libzstd-dev`, `pkg-config`, and the Rust toolchain (`cargo` / `rustc`) for transitive `querious-parquet` and `querious-vortex` (`pco_shim`) support.
+**Native prerequisites:** `libzstd-dev`, `pkg-config`, `libssl-dev`, and the Rust toolchain (`cargo` / `rustc`) for [`arrow-cr/arrow-parquet`](https://github.com/arrow-cr/arrow-parquet) and [`arrow-cr/arrow-vortex`](https://github.com/arrow-cr/arrow-vortex) (`pco_shim`) support.
 
 ## Quick Example
 
 ```crystal
 require "querious-tiered-storage"
 
-pool = Querious::Columnar::MemoryPool.new
-store = Querious::IOStore::MemoryObjectStore.new
-schema = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-  Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
+pool = Arrow::MemoryPool.new
+store = ObjectStore::MemoryObjectStore.new
+schema = Arrow::Schema.new([
+  Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
 ])
 
 config = Querious::Tiered::TieredConfig.new(
@@ -43,12 +43,14 @@ config = Querious::Tiered::TieredConfig.new(
 )
 table = Querious::Tiered::TieredTable.new(schema, store, config)
 
-batch = Querious::Columnar::RecordBatch.new(schema, [
-  Querious::Columnar::Int64Array.from_values([1_700_000_000_000_000_000_i64], pool: pool),
-  Querious::Columnar::Utf8ViewArray.from_values(["api"], pool: pool),
-] of Querious::Columnar::ColumnArray)
+batch = Arrow::RecordBatch.new(schema, [
+  Arrow::Int64Array.from_values([1_700_000_000_000_000_000_i64], pool: pool),
+  Arrow::Utf8ViewArray.from_values(["api"], pool: pool),
+] of Arrow::ColumnArray)
 table.append(batch)
-table.flush_to_cold(pool)
+flushed_rows = table.flush_to_cold(pool)
+puts "Flushed #{flushed_rows} row(s) to cold storage"
+table.release
 ```
 
 ## Testing & Benchmarking
@@ -58,3 +60,7 @@ crystal spec
 crystal spec -Dexecution_context
 crystal run --release -Dexecution_context bench/benchmark.cr
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

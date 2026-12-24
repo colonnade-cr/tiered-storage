@@ -1,11 +1,37 @@
 require "arrow-parquet"
 
 module Querious
+  # Generalized hot/cold tiered columnar storage engine combining an in-memory
+  # `BatchChain` hot tier, durable `ObjectWal`, transactional `TableManifest`,
+  # and immutable cold Parquet/Vortex files with co-located Bloom/Trigram
+  # (`CompanionIndex`) and BM25 full-text skip indexes.
+  #
+  # ```
+  # require "querious-tiered-storage"
+  #
+  # pool = Arrow::MemoryPool.new
+  # store = ObjectStore::MemoryObjectStore.new
+  # schema = Arrow::Schema.new([
+  #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+  #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+  # ])
+  # config = Querious::Tiered::TieredConfig.new(
+  #   table_name: "logs",
+  #   cold_root: "logs",
+  #   time_column: "ts",
+  #   bloom_columns: ["service"],
+  # )
+  # table = Querious::Tiered::TieredTable.new(schema, store, config)
+  # table.release
+  # ```
   module Tiered
     # Controls which storage tiers a query scans.
     enum QueryScope : UInt8
+      # Scan both the in-memory hot `BatchChain` and immutable cold files.
       All
+      # Scan only the in-memory hot `BatchChain` tier.
       HotOnly
+      # Scan only immutable cold Parquet/Vortex files.
       ColdOnly
     end
 

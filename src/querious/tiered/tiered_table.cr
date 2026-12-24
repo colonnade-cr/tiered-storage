@@ -331,6 +331,25 @@ module Querious
     # - **Time-bucketed streaming compaction**, **fencing tokens**, **grace-period
     #   deletion**, **multi-tenancy**, **GDPR row/predicate/tenant deletes**, and
     #   **bounded thread-safe LRU caches**.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # store = ObjectStore::MemoryObjectStore.new
+    # schema = Arrow::Schema.new([
+    #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+    #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    # ])
+    # config = Querious::Tiered::TieredConfig.new(table_name: "logs", cold_root: "logs", time_column: "ts")
+    # table = Querious::Tiered::TieredTable.new(schema, store, config)
+    #
+    # batch = Arrow::RecordBatch.new(schema, [
+    #   Arrow::Int64Array.from_values([1_700_000_000_000_000_000_i64], pool: pool),
+    #   Arrow::Utf8ViewArray.from_values(["api"], pool: pool),
+    # ] of Arrow::ColumnArray)
+    # table.append(batch)
+    # table.flush_to_cold(pool)
+    # table.release
+    # ```
     class TieredTable
       include TableProvider
 
@@ -2297,6 +2316,8 @@ module Querious
         )
       end
 
+      # Returns a `TableProvider` view restricted to `scope` (`All`, `HotOnly`, or
+      # `ColdOnly`), optional `tenant_id`, and optional `assigned_files` partition set.
       def scoped(
         scope : QueryScope,
         tenant_id : String? = nil,
@@ -2305,6 +2326,7 @@ module Querious
         ScopedTieredTable.new(self, scope, tenant_id: tenant_id, assigned_files: assigned_files)
       end
 
+      # Returns a tenant-isolated `TableProvider` view for `tenant_id`.
       def for_tenant(
         tenant_id : String,
         scope : QueryScope = QueryScope::All,
@@ -2323,6 +2345,8 @@ module Querious
         end
       end
 
+      # Plans a unified hot + cold scan (`QueryScope::All`) with projection,
+      # predicate, and limit pushdown.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -2332,6 +2356,8 @@ module Querious
         scan_with_scope(QueryScope::All, projection, filters, fetch, assigned_files: assigned_files)
       end
 
+      # Plans a scan constrained to `scope` (`All`, `HotOnly`, or `ColdOnly`)
+      # and optional `tenant_id` / `assigned_files`.
       def scan_with_scope(
         scope : QueryScope,
         projection : Array(Int32)?,
@@ -2758,6 +2784,8 @@ module Querious
         {min_ns, max_ns}
       end
 
+      # Returns a point-in-time `StorageStats` snapshot of hot batches/rows,
+      # cold files/bytes, WAL segments, and durable watermark.
       def stats(tenant_id : String? = nil, include_wal : Bool = true) : StorageStats
         cold_files_count = 0
         cold_bytes = 0_i64
@@ -2807,6 +2835,7 @@ module Querious
         )
       end
 
+      # Releases all hot-tier batches, in-flight compaction resources, and caches.
       def release : Nil
         @released.set(true)
         if @hot_compact_inflight.get > 0
