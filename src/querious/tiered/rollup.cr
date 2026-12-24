@@ -7,12 +7,29 @@ require "./manifest"
 module Querious
   module Tiered
     # Definition of a single downsampling/rollup resolution tier (e.g. 1m, 5m, 1h).
+    #
+    # ```
+    # tier = Querious::Tiered::RollupTier.new(
+    #   name: "5m",
+    #   interval_ns: Querious::Tiered::RollupConfig::FIVE_MIN_NS,
+    #   min_range_ns: 3_i64 * Querious::Tiered::RollupConfig::ONE_DAY_NS,
+    # )
+    # ```
     struct RollupTier
+      # Human-readable tier identifier (e.g. `"1m"`, `"5m"`, `"1h"`).
       getter name : String
+
+      # Bucket alignment interval in nanoseconds.
       getter interval_ns : Int64
+
+      # Minimum query time span in nanoseconds required before selecting this tier.
       getter min_range_ns : Int64
+
+      # Optional retention window in nanoseconds for rollup files in this tier.
       getter retention_ns : Int64?
 
+      # Creates a validated `RollupTier`. Raises `ArgumentError` if `@name` is empty,
+      # `@interval_ns <= 0`, or `@min_range_ns < 0`.
       def initialize(
         @name : String,
         @interval_ns : Int64,
@@ -26,23 +43,60 @@ module Querious
     end
 
     # Configuration for automatic metric downsampling / pre-aggregated rollups.
+    #
+    # ```
+    # config = Querious::Tiered::RollupConfig.new(
+    #   table_name: "metrics",
+    #   cold_root: "observability",
+    #   use_vortex: true,
+    # )
+    # config.tiers.map(&.name) # => ["1m", "5m", "1h"]
+    # ```
     struct RollupConfig
-      ONE_MINUTE_NS =     60_000_000_000_i64
-      FIVE_MIN_NS   =    300_000_000_000_i64
-      ONE_HOUR_NS   =  3_600_000_000_000_i64
-      ONE_DAY_NS    = 86_400_000_000_000_i64
+      # One minute in nanoseconds (`60_000_000_000`).
+      ONE_MINUTE_NS = 60_000_000_000_i64
 
+      # Five minutes in nanoseconds (`300_000_000_000`).
+      FIVE_MIN_NS = 300_000_000_000_i64
+
+      # One hour in nanoseconds (`3_600_000_000_000`).
+      ONE_HOUR_NS = 3_600_000_000_000_i64
+
+      # One day in nanoseconds (`86_400_000_000_000`).
+      ONE_DAY_NS = 86_400_000_000_000_i64
+
+      # Logical table name used in rollup storage paths.
       getter table_name : String
+
+      # Root object-store prefix under which `_rollups/` data is persisted.
       getter cold_root : String
+
+      # Timestamp column name in raw metric batches.
       getter time_column : String
+
+      # Series identifier column name in raw metric batches.
       getter series_column : String
+
+      # Numeric measurement value column name in raw metric batches.
       getter value_column : String
+
+      # Optional tenant identifier column name in raw metric batches.
       getter tenant_column : String?
+
+      # Configured rollup tiers sorted ascending by `RollupTier#interval_ns`.
       getter tiers : Array(RollupTier)
+
+      # Whether rollup cold files are written in Vortex format (`true`) or Parquet (`false`).
       getter use_vortex : Bool
+
+      # Writer options used when persisting Parquet rollup files.
       getter parquet_options : IOFormat::Parquet::WriterOptions
+
+      # Writer options used when persisting Vortex rollup files.
       getter vortex_options : Vortex::WriterOptions
 
+      # Creates a `RollupConfig`, sorting `tiers` (or `default_tiers`) ascending by interval.
+      # Raises `ArgumentError` if the resulting tier list is empty.
       def initialize(
         @table_name : String = "metrics",
         @cold_root : String = "",
@@ -59,6 +113,7 @@ module Querious
         raise ArgumentError.new("RollupConfig requires at least one tier") if @tiers.empty?
       end
 
+      # Returns the default 3-tier downsampling ladder: `1m` (>= 6h), `5m` (>= 3d), and `1h` (>= 14d).
       def self.default_tiers : Array(RollupTier)
         [
           RollupTier.new("1m", ONE_MINUTE_NS, min_range_ns: 6_i64 * ONE_HOUR_NS),
@@ -73,6 +128,30 @@ module Querious
     # count_val, last_val)` from raw metric batches, persists them as immutable
     # cold files under `_rollups/{interval}/`, and answers 30d/90d/1y range queries
     # directly from the appropriate rollup tier.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # store = IOStore::MemoryObjectStore.new
+    # config = Querious::Tiered::RollupConfig.new(table_name: "cpu_metrics")
+    # manager = Querious::Tiered::RollupManager.new(store, config)
+    #
+    # raw_schema = Arrow::Schema.new([
+    #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+    #   Arrow::Field.new("series_id", Arrow::DataType.utf8_view, nullable: false),
+    #   Arrow::Field.new("value", Arrow::DataType.float64, nullable: false),
+    # ])
+    # raw = Arrow::RecordBatch.new(raw_schema, [
+    #   Arrow::Int64Array.from_values([60_000_000_000_i64, 65_000_000_000_i64], pool: pool),
+    #   Arrow::Utf8ViewArray.from_values(["host-1", "host-1"], pool: pool),
+    #   Arrow::Float64Array.from_values([0.4, 0.8], pool: pool),
+    # ] of Arrow::ColumnArray)
+    #
+    # manager.ingest_batch(raw, pool)
+    # res = manager.query_rollup(0_i64, 120_000_000_000_i64, pool)
+    # res.row_count # => 1
+    # res.release
+    # raw.release
+    # ```
     class RollupManager
       private record BucketKey, tenant_id : String, series_id : String, bucket_start_ns : Int64
 
@@ -153,15 +232,23 @@ module Querious
         end
       end
 
+      # Backing object store for rollup data files and manifests.
       getter store : IOStore::ObjectStore
+
+      # Rollup tier and column configuration.
       getter config : RollupConfig
+
+      # Writer node identifier embedded in generated rollup file names.
       getter node_id : String
+
+      # Canonical Arrow schema for all persisted and queried rollup batches.
       getter rollup_schema : Arrow::Schema
 
       @seq = Atomic(UInt64).new(0_u64)
       @manifest_mutex = Sync::RWLock.new
       @manifests = {} of String => ManifestStore
 
+      # Creates a new `RollupManager` backed by `@store` using `@config`.
       def initialize(
         @store : IOStore::ObjectStore,
         @config : RollupConfig,
@@ -170,6 +257,8 @@ module Querious
         @rollup_schema = RollupManager.build_rollup_schema
       end
 
+      # Builds the canonical 8-column Arrow schema for pre-aggregated rollup batches:
+      # `(tenant_id, series_id, bucket_start_ns, min_val, max_val, sum_val, count_val, last_val)`.
       def self.build_rollup_schema : Arrow::Schema
         Arrow::Schema.new([
           Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
@@ -183,10 +272,12 @@ module Querious
         ])
       end
 
+      # Returns the object-store directory prefix for `tier_name`'s rollup files.
       def rollup_dir(tier_name : String) : String
         StorePaths.join(@config.cold_root, @config.table_name, "_rollups", tier_name)
       end
 
+      # Returns (lazily creating) the transactional `ManifestStore` for `tier_name`.
       def manifest_store_for(tier_name : String) : ManifestStore
         if existing = @manifest_mutex.read { @manifests[tier_name]? }
           return existing

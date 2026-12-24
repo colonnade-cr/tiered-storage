@@ -14,13 +14,33 @@ module Querious
     end
 
     # A single verified write-ahead log entry returned by `ObjectWal#replay`.
+    #
+    # ```
+    # entry = Querious::Tiered::WalEntry.new(
+    #   seq: 1_u64,
+    #   tag: "logs",
+    #   timestamp_ns: 1_700_000_000_000_000_000_i64,
+    #   payload: "hello".to_slice,
+    #   tenant_id: "acme",
+    # )
+    # ```
     struct WalEntry
+      # Monotonically increasing WAL sequence number assigned by `ObjectWal`.
       getter seq : UInt64
+
+      # Logical stream or signal tag (e.g. `"logs"`, `"traces"`, `"metrics"`).
       getter tag : String
+
+      # Event or ingestion timestamp in UTC epoch nanoseconds.
       getter timestamp_ns : Int64
+
+      # Raw entry payload bytes.
       getter payload : Bytes
+
+      # Tenant identifier associated with this WAL entry (defaults to `"default"`).
       getter tenant_id : String
 
+      # Creates a new `WalEntry`.
       def initialize(
         @seq : UInt64,
         @tag : String,
@@ -44,30 +64,87 @@ module Querious
     # (native `QWAL`/`QWA2` and checksummed v2/v3 `SequinsBincode`), remains
     # backward-compatible reading legacy v1/v2 entries, and surfaces corrupt-entry
     # counters instead of silently swallowing errors.
+    #
+    # ```
+    # store = IOStore::MemoryObjectStore.new
+    # wal = Querious::Tiered::ObjectWal.new(store, node_id: "node-1", root: "logs")
+    #
+    # seq = wal.append("logs", "event-1".to_slice, tenant_id: "acme")
+    # wal.sync
+    #
+    # replayed = [] of Querious::Tiered::WalEntry
+    # wal.replay(after_seq: 0_u64) { |entry| replayed << entry }
+    # replayed.first.seq # => seq
+    #
+    # wal.persist_watermark(seq)
+    # wal.truncate_before(seq)
+    # wal.close
+    # ```
     class ObjectWal
-      ENTRY_MAGIC           = 0x5157414C_u32 # "QWAL" (v1, tenant_id = "default")
-      ENTRY_MAGIC_V2        = 0x51574132_u32 # "QWA2" (v2, carries tenant_id)
-      HEADER_SIZE           =             28 # 4 magic + 8 seq + 8 ts + 4 tag_len + 4 payload_len
-      HEADER_SIZE_V2        =             32 # 4 magic + 8 seq + 8 ts + 4 tag_len + 4 tenant_len + 4 payload_len
-      CRC_SIZE              =              4
-      BINCODE_FIXED_HEADER  =             25 # 8 seq + 8 ts + 1 tag + 8 proto_len
-      BINCODE_TENANT_MAGIC  = 0x54454E33_u32 # "TEN3" (v3 SequinsBincode tenant extension)
-      SEGMENT_PREFIX        = "segment_"
-      SEGMENT_SUFFIX        = ".wal"
-      WATERMARK_TEXT_FILE   = "watermark.txt"
+      # Little-endian frame magic for v1 QWAL entries (`"QWAL"`, implicit `"default"` tenant).
+      ENTRY_MAGIC = 0x5157414C_u32
+
+      # Little-endian frame magic for v2 QWAL entries (`"QWA2"`, explicit `tenant_id`).
+      ENTRY_MAGIC_V2 = 0x51574132_u32
+
+      # Fixed header byte size for v1 QWAL frames (`magic + seq + ts + tag_len + payload_len`).
+      HEADER_SIZE = 28
+
+      # Fixed header byte size for v2 QWAL frames (`magic + seq + ts + tag_len + tenant_len + payload_len`).
+      HEADER_SIZE_V2 = 32
+
+      # Byte length of the trailing IEEE CRC32 checksum.
+      CRC_SIZE = 4
+
+      # Fixed header byte size for Sequins bincode entries (`seq + ts + tag + proto_len`).
+      BINCODE_FIXED_HEADER = 25
+
+      # Little-endian extension magic (`"TEN3"`) for v3 multi-tenant `SequinsBincode` entries.
+      BINCODE_TENANT_MAGIC = 0x54454E33_u32
+
+      # Filename prefix for WAL segment objects (`"segment_"`).
+      SEGMENT_PREFIX = "segment_"
+
+      # Filename suffix for WAL segment objects (`".wal"`).
+      SEGMENT_SUFFIX = ".wal"
+
+      # Watermark filename used by `WalFormat::Qwal` (`"watermark.txt"`).
+      WATERMARK_TEXT_FILE = "watermark.txt"
+
+      # Watermark filename used by `WalFormat::SequinsBincode` (`"watermark"`).
       WATERMARK_BINARY_FILE = "watermark"
 
-      DEFAULT_GROUP_COMMIT_BYTES    = 1_048_576_i64 # 1 MiB micro-segment batching
+      # Default buffered byte threshold before flushing an immutable micro-segment (1 MiB).
+      DEFAULT_GROUP_COMMIT_BYTES = 1_048_576_i64
+
+      # Default timer interval for background group-commit flushes (50 ms).
       DEFAULT_GROUP_COMMIT_INTERVAL = 50.milliseconds
 
+      # Backing object store for WAL segments and watermark files.
       getter store : IOStore::ObjectStore
+
+      # Node identifier scoping this node's WAL directory.
       getter node_id : String
+
+      # Root prefix under which `{node_id}/wal/` lives.
       getter root : String
+
+      # Maximum byte size of a single flushed WAL micro-segment.
       getter max_segment_bytes : Int64
+
+      # Wire format used to encode WAL segments and watermark files.
       getter format : WalFormat
+
+      # Whether recovery also checks legacy `{root}/wal/` when `{root}/{node_id}/wal/` is empty.
       getter? include_legacy_root_wal : Bool
+
+      # Byte threshold at which `#append` automatically triggers a micro-segment flush.
       getter group_commit_bytes : Int64
+
+      # Optional periodic flush interval for buffered WAL entries.
       getter group_commit_interval : Time::Span?
+
+      # Whether IEEE CRC32 trailers are appended to `WalFormat::SequinsBincode` entries.
       getter? bincode_checksum : Bool
 
       private struct PendingSnapshot
@@ -108,6 +185,9 @@ module Querious
       @bg_stop : Channel(Nil)? = nil
       @bg_done : Channel(Nil)? = nil
 
+      # Opens or initializes an `ObjectWal`, recovering the next sequence number
+      # from existing segments and watermark files and optionally starting a
+      # background group-commit flush fiber.
       def initialize(
         @store : IOStore::ObjectStore,
         @node_id : String = "local",
@@ -146,47 +226,58 @@ module Querious
         sync
       end
 
+      # Returns the cumulative number of corrupt or truncated entries encountered during replay.
       def corrupt_entries_count : Int64
         @corrupt_entries_count.get
       end
 
+      # Resets `#corrupt_entries_count` to zero.
       def reset_corrupt_entries_count : Nil
         @corrupt_entries_count.set(0_i64)
       end
 
+      # Returns the cumulative number of object-store errors encountered while flushing segments.
       def flush_errors_count : Int64
         @flush_errors_count.get
       end
 
+      # Resets `#flush_errors_count` to zero.
       def reset_flush_errors_count : Nil
         @flush_errors_count.set(0_i64)
       end
 
+      # Returns the cumulative number of immutable WAL micro-segments successfully written.
       def segment_writes_count : Int64
         @segment_writes_count.get
       end
 
+      # Returns the cumulative number of WAL segment bytes written to object storage.
       def bytes_written_total : Int64
         @bytes_written_total.get
       end
 
+      # Returns the number of entries currently buffered in memory awaiting flush.
       def pending_entries_count : Int32
         @mutex.synchronize { @pending_count }
       end
 
+      # Returns the object-store directory prefix for this node's WAL files (`{root}/{node_id}/wal`).
       def wal_dir : String
         StorePaths.join(@root, @node_id, "wal")
       end
 
+      # Returns the legacy root WAL directory prefix (`{root}/wal`).
       def legacy_root_wal_dir : String
         StorePaths.join(@root, "wal")
       end
 
+      # Returns the object-store path of the persisted durable watermark file.
       def watermark_path : String
         fname = @format.sequins_bincode? ? WATERMARK_BINARY_FILE : WATERMARK_TEXT_FILE
         StorePaths.join(wal_dir, fname)
       end
 
+      # Returns the object-store path for WAL segment `seg_id`.
       def segment_path(seg_id : UInt64) : String
         width = @format.sequins_bincode? ? 8 : 20
         StorePaths.join(wal_dir, "#{SEGMENT_PREFIX}#{seg_id.to_s.rjust(width, '0')}#{SEGMENT_SUFFIX}")
@@ -223,6 +314,7 @@ module Querious
         found
       end
 
+      # Flushes pending entries and returns the current number of WAL segment objects in storage.
       def segment_count : Int32
         paths = segment_paths
         @cached_segment_count.set(paths.size)
@@ -396,6 +488,8 @@ module Querious
         end
       end
 
+      # Persists the durable flushed sequence `watermark` to object storage and updates
+      # `#cached_watermark`.
       def persist_watermark(watermark : UInt64) : Nil
         sync
         @io_mutex.synchronize do
@@ -410,6 +504,8 @@ module Querious
         end
       end
 
+      # Loads the highest persisted durable watermark from object storage and updates
+      # `#cached_watermark`. Returns `0` if no watermark file exists yet.
       def load_watermark : UInt64
         @io_mutex.synchronize do
           wm = load_watermark_unlocked
@@ -418,6 +514,8 @@ module Querious
         end
       end
 
+      # Maps a signal tag string (e.g. `"traces"`, `"logs"`, `"metrics"`, `"profiles"`)
+      # to its 1-byte `SequinsBincode` tag code.
       def self.tag_to_bincode_u8(tag : String) : UInt8
         case tag.downcase
         when "traces", "spans", "otlp.traces" then 0_u8
@@ -428,6 +526,7 @@ module Querious
         end
       end
 
+      # Maps a 1-byte `SequinsBincode` tag code back to its canonical signal tag string.
       def self.bincode_u8_to_tag(code : UInt8) : String
         case code
         when 0_u8 then "traces"

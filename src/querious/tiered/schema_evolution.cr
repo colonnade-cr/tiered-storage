@@ -16,6 +16,29 @@ module Querious
     #   same-width logical re-wrapping e.g. Timestamp timezone metadata)
     # - Safe filter pushdown sanitization when predicates reference columns
     #   absent from an older cold file
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # old_schema = Arrow::Schema.new([
+    #   Arrow::Field.new("id", Arrow::DataType.int32, nullable: false),
+    # ])
+    # new_schema = Arrow::Schema.new([
+    #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    #   Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
+    # ])
+    #
+    # file_proj, col_map = Querious::Tiered::TieredSchemaEvolution.plan_projection(old_schema, new_schema)
+    # file_proj # => [0]
+    # col_map   # => [0, nil]
+    #
+    # batch = Arrow::RecordBatch.new(old_schema, [
+    #   Arrow::Int32Array.from_values([1, 2], pool: pool),
+    # ] of Arrow::ColumnArray)
+    # aligned = Querious::Tiered::TieredSchemaEvolution.align_batch(batch, new_schema, pool, col_map)
+    # aligned.schema.names # => ["id", "region"]
+    # aligned.release
+    # batch.release
+    # ```
     module TieredSchemaEvolution
       extend self
 

@@ -9,8 +9,7 @@ module Querious
   # ```
   # require "querious-tiered-storage"
   #
-  # pool = Arrow::MemoryPool.new
-  # store = ObjectStore::MemoryObjectStore.new
+  # store = IOStore::MemoryObjectStore.new
   # schema = Arrow::Schema.new([
   #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
   #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
@@ -26,6 +25,11 @@ module Querious
   # ```
   module Tiered
     # Controls which storage tiers a query scans.
+    #
+    # ```
+    # hot_view = table.scoped(Querious::Tiered::QueryScope::HotOnly)
+    # cold_view = table.scoped(Querious::Tiered::QueryScope::ColdOnly)
+    # ```
     enum QueryScope : UInt8
       # Scan both the in-memory hot `BatchChain` and immutable cold files.
       All
@@ -36,14 +40,33 @@ module Querious
     end
 
     # Point-in-time snapshot of a `TieredTable`'s hot, cold, and WAL state.
+    #
+    # ```
+    # stats = table.stats
+    # stats.hot_rows          # => 1024
+    # stats.cold_files        # => 4
+    # stats.durable_watermark # => 12_u64
+    # ```
     struct StorageStats
+      # Number of unflushed batches currently held in the hot `BatchChain`.
       getter hot_batches : Int32
+
+      # Total logical rows across all unflushed hot batches.
       getter hot_rows : Int64
+
+      # Number of immutable cold Parquet/Vortex files tracked for the table.
       getter cold_files : Int32
+
+      # Total size in bytes of all tracked immutable cold files.
       getter cold_bytes : Int64
+
+      # Number of WAL segment objects currently persisted in object storage.
       getter wal_segments : Int32
+
+      # Highest WAL sequence number durably flushed to cold storage.
       getter durable_watermark : UInt64
 
+      # Creates a new `StorageStats` snapshot.
       def initialize(
         @hot_batches : Int32 = 0,
         @hot_rows : Int64 = 0_i64,
@@ -56,12 +79,27 @@ module Querious
     end
 
     # Summary of work performed during a tiered storage maintenance pass.
+    #
+    # ```
+    # stats = table.run_maintenance(pool)
+    # stats.flushed_rows          # => 50_000
+    # stats.compacted_files       # => 3
+    # stats.deleted_expired_files # => 1
+    # ```
     struct MaintenanceStats
+      # Number of hot batches flushed to cold storage during the maintenance pass.
       getter flushed_batches : Int32
+
+      # Total logical rows flushed from hot to cold storage.
       getter flushed_rows : Int64
+
+      # Number of cold files compacted into larger merged files.
       getter compacted_files : Int32
+
+      # Number of expired cold files deleted by retention enforcement.
       getter deleted_expired_files : Int32
 
+      # Creates a new `MaintenanceStats` summary.
       def initialize(
         @flushed_batches : Int32 = 0,
         @flushed_rows : Int64 = 0_i64,
@@ -74,9 +112,20 @@ module Querious
     # Cross-backend `ObjectStore` path listing helper supporting both
     # hierarchical (`LocalObjectStore`) and flat prefix (`MemoryObjectStore`,
     # `S3ObjectStore`) object stores uniformly.
+    #
+    # ```
+    # key = Querious::Tiered::StorePaths.join("logs", "node-1", "cold")
+    # key # => "logs/node-1/cold"
+    #
+    # store = IOStore::MemoryObjectStore.new
+    # store.put("logs/a.parquet", Bytes[1])
+    # Querious::Tiered::StorePaths.list_recursive(store, "logs/") # => ["logs/a.parquet"]
+    # ```
     module StorePaths
       extend self
 
+      # Joins non-empty path segments with `'/'`, stripping leading and trailing slashes
+      # from each segment.
       def join(*parts : String) : String
         cleaned = [] of String
         parts.each do |part|

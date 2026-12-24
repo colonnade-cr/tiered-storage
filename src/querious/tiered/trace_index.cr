@@ -11,18 +11,39 @@ module Querious
     # Persisted as `_trace_index/{tenant_id}/{day_bucket}.tidx` so point lookups
     # (`WHERE trace_id = '...'`) resolve exact candidate cold files in 1 object
     # store read instead of issuing O(N) serial `.cidx` GETs across 200k+ files.
+    #
+    # ```
+    # idx = Querious::Tiered::TraceLookupIndex.new
+    # idx.add_file("cold/part-0001.vortex", ["trace-aaa", "trace-bbb"])
+    # idx.lookup("trace-aaa") # => ["cold/part-0001.vortex"]
+    #
+    # reloaded = Querious::Tiered::TraceLookupIndex.from_bytes(idx.to_bytes)
+    # reloaded.file_count # => 1
+    # ```
     class TraceLookupIndex
-      MAGIC               = Bytes[84, 73, 68, 88] # "TIDX"
-      VERSION             = 1_u16
-      DEFAULT_BUCKET_BITS = 20_u8 # 1,048,576 hash buckets (negligible collision rate)
+      # Binary file magic header (`"TIDX"`).
+      MAGIC = Bytes[84, 73, 68, 88]
 
+      # Binary serialization format version (`1`).
+      VERSION = 1_u16
+
+      # Default hash bucket bit width (`20` bits = 1,048,576 hash buckets).
+      DEFAULT_BUCKET_BITS = 20_u8
+
+      # Bit width of the FNV-1a hash bucket space (`8..31`).
       getter bucket_bits : UInt8
+
+      # Interned cold file paths indexed by 0-based file ID.
       getter files : Array(String)
+
+      # Inverted map from hash bucket ID to interned file IDs.
       getter buckets : Hash(UInt32, Array(UInt32))
 
       @bucket_mask : UInt64
       @file_to_id : Hash(String, UInt32)
 
+      # Creates a new `TraceLookupIndex` with `@bucket_bits` hash precision and
+      # optional pre-populated `@files` and `@buckets`.
       def initialize(
         @bucket_bits : UInt8 = DEFAULT_BUCKET_BITS,
         @files : Array(String) = [] of String,
@@ -34,23 +55,28 @@ module Querious
         @files.each_with_index { |p, idx| @file_to_id[p] = idx.to_u32 }
       end
 
+      # Returns the number of cold files tracked in this index.
       def file_count : Int32
         @files.size
       end
 
+      # Returns the number of populated hash buckets in this index.
       def bucket_count : Int32
         @buckets.size
       end
 
+      # Returns `true` if `path` is already registered in this index.
       def includes_file?(path : String) : Bool
         @file_to_id.has_key?(path)
       end
 
+      # Computes the hash bucket ID for raw `trace_id` bytes.
       @[AlwaysInline]
       def bucket_for(trace_id : Bytes) : UInt32
         (IndexHash.fnv1a_64(trace_id) & @bucket_mask).to_u32
       end
 
+      # Computes the hash bucket ID for a `trace_id` string.
       @[AlwaysInline]
       def bucket_for(trace_id : String) : UInt32
         bucket_for(trace_id.to_slice)
@@ -151,6 +177,7 @@ module Querious
         fids.map { |fid| @files[fid.to_i32] }
       end
 
+      # Serializes this index into the binary `.tidx` format.
       def to_bytes : Bytes
         io = IO::Memory.new
         io.write(MAGIC)
@@ -171,6 +198,7 @@ module Querious
         io.to_slice
       end
 
+      # Deserializes a `TraceLookupIndex` from binary `.tidx` bytes.
       def self.from_bytes(bytes : Bytes) : TraceLookupIndex
         io = IO::Memory.new(bytes, writable: false)
         magic = Bytes.new(4)
@@ -220,10 +248,24 @@ module Querious
 
     # Manages time-partitioned per-day, per-tenant `.tidx` lookup indexes persisted
     # at `{root}/_trace_index/{tenant_id}/{day_bucket}.tidx` with a bounded LRU cache.
+    #
+    # ```
+    # store = IOStore::MemoryObjectStore.new
+    # mgr = Querious::Tiered::TraceIndexManager.new(store, "traces")
+    # day = Querious::Tiered::TraceIndexManager.day_bucket_for(1_700_000_000_000_000_000_i64)
+    #
+    # candidates, indexed = mgr.lookup_candidates("default", "trace-aaa", [day])
+    # candidates.empty? # => true
+    # indexed.empty?    # => true
+    # ```
     class TraceIndexManager
+      # Number of nanoseconds in one UTC day (`86_400_000_000_000`).
       DAY_NS = 86_400_000_000_000_i64
 
+      # Backing object store for `.tidx` files.
       getter store : IOStore::ObjectStore
+
+      # Root prefix under which `_trace_index/` objects are stored.
       getter root : String
 
       @mutex = Sync::Mutex.new
@@ -231,6 +273,8 @@ module Querious
       @reads_count = Atomic(Int64).new(0_i64)
       @cache_hits_count = Atomic(Int64).new(0_i64)
 
+      # Creates a new `TraceIndexManager` storing day indexes under `@root` with
+      # an LRU cache bounded to `max_cache_entries`.
       def initialize(
         @store : IOStore::ObjectStore,
         @root : String,
@@ -239,32 +283,41 @@ module Querious
         @cache = LruCache(String, TraceLookupIndex?).new(max_cache_entries)
       end
 
+      # Returns the cumulative number of object-store reads performed for `.tidx` files.
       def reads_count : Int64
         @reads_count.get
       end
 
+      # Returns the cumulative number of `.tidx` LRU cache hits.
       def cache_hits_count : Int64
         @cache_hits_count.get
       end
 
+      # Resets `#reads_count` and `#cache_hits_count` counters to zero.
       def reset_metrics : Nil
         @reads_count.set(0_i64)
         @cache_hits_count.set(0_i64)
       end
 
+      # Computes the integer UTC day bucket (`ts_ns // DAY_NS`) for a nanosecond
+      # timestamp, returning `0` when `ts_ns` is `nil`.
       def self.day_bucket_for(ts_ns : Int64?) : Int64
         return 0_i64 unless ts_ns
         ts_ns // DAY_NS
       end
 
+      # Returns the object-store key for `(tenant_id, day_bucket)`.
       def index_path(tenant_id : String, day_bucket : Int64) : String
         StorePaths.join(@root, "_trace_index", tenant_id, "#{day_bucket}.tidx")
       end
 
+      # Returns the object-store key prefix covering all `.tidx` files for `tenant_id`.
       def tenant_prefix(tenant_id : String) : String
         StorePaths.join(@root, "_trace_index", tenant_id) + "/"
       end
 
+      # Loads the `.tidx` index for `(tenant_id, day_bucket)` from cache or object
+      # storage, returning `nil` if no index exists for that day.
       def load_day_index(tenant_id : String, day_bucket : Int64, bypass_cache : Bool = false) : TraceLookupIndex?
         path = index_path(tenant_id, day_bucket)
         unless bypass_cache
@@ -382,6 +435,7 @@ module Querious
         {candidates, indexed}
       end
 
+      # Clears all cached `.tidx` entries from memory.
       def invalidate_cache : Nil
         @cache.clear
       end

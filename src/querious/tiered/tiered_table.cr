@@ -18,12 +18,29 @@ require "./schema_evolution"
 module Querious
   module Tiered
     # On-disk columnar file format for cold-tier files.
+    #
+    # ```
+    # config = Querious::Tiered::TieredConfig.new(
+    #   table_name: "traces",
+    #   cold_format: Querious::Tiered::ColdFormat::Vortex,
+    # )
+    # ```
     enum ColdFormat : UInt8
+      # Apache Parquet columnar format (`.parquet`).
       Parquet
+      # Vortex columnar format (`.vortex`).
       Vortex
     end
 
     # On-disk directory layout for cold-tier files.
+    #
+    # ```
+    # config = Querious::Tiered::TieredConfig.new(
+    #   table_name: "logs",
+    #   cold_layout: Querious::Tiered::ColdLayout::HivePartitioned,
+    #   hive_prefix: "otel/logs",
+    # )
+    # ```
     enum ColdLayout : UInt8
       # `{cold_root}/{node_id}/cold/{table_name}/part-{20-digit-seq}.{parquet|vortex}`
       NodePrefixed
@@ -35,44 +52,128 @@ module Querious
     # Configuration for a `TieredTable` (hot `BatchChain` + cold Parquet/Vortex +
     # transactional `TableManifest` + co-located Bloom/Trigram `.cidx` + persisted
     # `InvertedIndexSegment` `.fts` skip indexes + multi-tenancy).
+    #
+    # ```
+    # config = Querious::Tiered::TieredConfig.new(
+    #   table_name: "logs",
+    #   node_id: "node-1",
+    #   cold_root: "observability",
+    #   time_column: "ts",
+    #   bloom_columns: ["trace_id", "service"],
+    #   trigram_columns: ["body"],
+    #   cold_format: Querious::Tiered::ColdFormat::Vortex,
+    # )
+    # ```
     struct TieredConfig
+      # Logical table name used in cold paths, manifests, and EXPLAIN output.
       getter table_name : String
+
+      # Writer node identifier embedded in cold filenames and WAL watermarks.
       getter node_id : String
+
+      # Root object-store prefix for cold files, manifests, and trace indexes.
       getter cold_root : String
+
+      # Optional timestamp column name (nanoseconds) used for time bounds, Hive partitioning, and retention.
       getter time_column : String?
+
+      # Columns indexed with SBBF Bloom filters in hot nodes and cold `.cidx` sidecars.
       getter bloom_columns : Array(String)
+
+      # Text columns indexed with adaptive `TrigramIndex` skip bitsets in `.cidx` sidecars.
       getter trigram_columns : Array(String)
+
+      # Text columns indexed in persisted BM25 `.fts` `InvertedIndexSegment` sidecars.
       getter fts_columns : Array(String)
+
+      # Row threshold on the hot `BatchChain` that triggers flush eligibility.
       getter hot_max_rows : Int64
+
+      # Estimated memory byte threshold on the hot `BatchChain` that triggers flush eligibility.
       getter hot_max_bytes : Int64
+
+      # Optional maximum age in nanoseconds of the oldest unflushed hot batch before flush eligibility.
       getter hot_max_age_ns : Int64?
+
+      # Whether `#append` automatically spawns a non-blocking flush when hot thresholds are crossed.
       getter? auto_flush : Bool
+
+      # Optional data retention window in nanoseconds for `TieredTable#run_retention`.
       getter retention_ns : Int64?
+
+      # Writer options passed to `IOFormat::Parquet::Writer` when `cold_format` is `ColdFormat::Parquet`.
       getter parquet_options : IOFormat::Parquet::WriterOptions
+
+      # Writer options passed to `Vortex::Writer` when `cold_format` is `ColdFormat::Vortex`.
       getter vortex_options : Vortex::WriterOptions
+
+      # Columnar file format (`ColdFormat::Parquet` or `ColdFormat::Vortex`) for newly flushed cold files.
       getter cold_format : ColdFormat
+
+      # Directory layout (`ColdLayout::NodePrefixed` or `ColdLayout::HivePartitioned`) for cold files.
       getter cold_layout : ColdLayout
+
+      # Optional custom prefix override for `ColdLayout::HivePartitioned` (defaults to `table_name`).
       getter hive_prefix : String?
+
+      # Whether co-located `.cidx` `CompanionIndex` sidecars are written on flush and compaction.
       getter? write_companion_index : Bool
+
+      # Whether co-located `.fts` `InvertedIndexSegment` sidecars are written on flush and compaction.
       getter? write_fts_index : Bool
+
+      # Optional upper bound on distinct indexed FTS terms per `.fts` segment.
       getter fts_max_terms : Int64?
+
+      # Whether cold file tracking uses atomic CAS `TableManifest` snapshots (enabled by default).
       getter? use_manifest : Bool
+
+      # Default tenant identifier used when `tenant_id` is not explicitly supplied (`"default"`).
       getter tenant_id : String
+
+      # Enables per-tenant isolated hot chains, cold prefixes, and manifest namespaces.
       getter? multi_tenant : Bool
+
+      # Target byte size for compacted cold files (default 64 MiB).
       getter target_cold_file_bytes : Int64
+
+      # Time bucket width in nanoseconds used to group cold files during compaction (default 1 hour).
       getter compaction_bucket_ns : Int64
+
+      # Grace period before physically deleting superseded cold files after compaction (default 60s).
       getter compaction_grace_period : Time::Span
+
+      # Maximum number of entries in each bounded LRU metadata/index cache (default 1024).
       getter max_cache_entries : Int32
+
+      # Optional monotonic writer fencing token enforced on manifest CAS commits.
       getter fencing_token : UInt64?
+
+      # Optional column names to sort by before writing cold files (improves zone-map and compression locality).
       getter sort_columns : Array(String)
+
+      # Optional high-cardinality trace ID column indexed in per-day `.tidx` `TraceIndexManager` files.
       getter trace_id_column : String?
+
+      # Local cache TTL for `ManifestStore#load_latest`.
       getter manifest_cache_ttl : Time::Span
+
+      # Number of cold files prefetched ahead during streaming scans.
       getter scan_prefetch : Int32
+
+      # Whether successful flushes automatically persist and truncate the attached `ObjectWal`.
       getter? auto_advance_wal_watermark : Bool
+
+      # Optional point-in-time recovery retention window protecting recent manifest snapshots from GC.
       getter pitr_retention : Time::Span?
+
+      # Target logical row count when coalescing tiny hot batches via `BatchChain#compact_small_batches`.
       getter hot_compact_target_rows : Int32
+
+      # Whether local cold file reads are accelerated with zero-copy `MmapLocalReadStore`.
       getter? enable_mmap : Bool
 
+      # Creates a `TieredConfig` for `TieredTable`.
       def initialize(
         @table_name : String,
         @node_id : String = "local",
@@ -116,6 +217,7 @@ module Querious
         @fts_columns = fts_columns || @trigram_columns
       end
 
+      # Returns `@hive_prefix` (or `@table_name` if unset) stripped of leading/trailing `'/'`.
       def effective_hive_prefix : String
         (@hive_prefix || @table_name).strip('/')
       end
@@ -334,7 +436,7 @@ module Querious
     #
     # ```
     # pool = Arrow::MemoryPool.new
-    # store = ObjectStore::MemoryObjectStore.new
+    # store = IOStore::MemoryObjectStore.new
     # schema = Arrow::Schema.new([
     #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
     #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
@@ -347,26 +449,53 @@ module Querious
     #   Arrow::Utf8ViewArray.from_values(["api"], pool: pool),
     # ] of Arrow::ColumnArray)
     # table.append(batch)
+    # batch.release
     # table.flush_to_cold(pool)
     # table.release
     # ```
     class TieredTable
       include TableProvider
 
-      PART_PREFIX            = "part-"
-      PQ_SUFFIX              = ".parquet"
-      VTX_SUFFIX             = ".vortex"
-      CIDX_SUFFIX            = ".cidx"
-      FTS_SUFFIX             = ".fts"
-      TOMBSTONE_SUFFIX       = ".tombstone"
+      # Filename prefix for node-prefixed cold part files (`"part-"`).
+      PART_PREFIX = "part-"
+
+      # File extension for Apache Parquet cold files (`".parquet"`).
+      PQ_SUFFIX = ".parquet"
+
+      # File extension for Vortex cold files (`".vortex"`).
+      VTX_SUFFIX = ".vortex"
+
+      # File extension for co-located `CompanionIndex` sidecars (`".cidx"`).
+      CIDX_SUFFIX = ".cidx"
+
+      # File extension for co-located BM25 `InvertedIndexSegment` sidecars (`".fts"`).
+      FTS_SUFFIX = ".fts"
+
+      # File extension for external binary deletion-vector sidecars (`".tombstone"`).
+      TOMBSTONE_SUFFIX = ".tombstone"
+
+      # Maximum number of tombstoned row IDs stored inline in `ManifestFileEntry#deleted_row_ids`
+      # before spilling to an external `.tombstone` sidecar object (`10_000`).
       INLINE_TOMBSTONE_LIMIT = 10_000
 
       getter schema : Arrow::Schema
+
+      # Underlying object store persisting cold data files, sidecars, and manifests.
       getter store : IOStore::ObjectStore
+
+      # Table configuration controlling flush thresholds, cold format, indexes, and multi-tenancy.
       getter config : TieredConfig
+
+      # Default tenant's hot-tier `BatchChain`.
       getter hot : BatchChain
+
+      # Optional attached `ObjectWal` for crash-safe durability before flush.
       getter wal : ObjectWal?
+
+      # Default `ManifestStore` for single-tenant or default-tenant cold metadata.
       getter manifest_store : ManifestStore
+
+      # Optional per-day `TraceIndexManager` when `TieredConfig#trace_id_column` is set.
       getter trace_index : TraceIndexManager?
 
       {% if flag?(:execution_context) %}
@@ -418,6 +547,7 @@ module Querious
       @mmap_store : MmapLocalReadStore? = nil
       @hot_bloom_columns : Array(String)
 
+      # Creates a new `TieredTable` backed by `@store` and configured by `@config`.
       def initialize(
         @schema : Arrow::Schema,
         @store : IOStore::ObjectStore,
@@ -452,30 +582,38 @@ module Querious
         @part_seq = Atomic(UInt64).new(discover_max_part_seq)
       end
 
+      # Returns the object store used for cold file reads (`MmapLocalReadStore` when
+      # mmap acceleration is active on a `LocalObjectStore`, otherwise `#store`).
       def cold_read_store : IOStore::ObjectStore
         @mmap_store || @store
       end
 
+      # Returns `true` if zero-copy `mmap` cold file reads are enabled for this table.
       def mmap_enabled? : Bool
         !@mmap_store.nil?
       end
 
+      # Returns the number of currently cached `MmapRegion` entries (`0` if mmap is disabled).
       def mmap_cache_size : Int32
         @mmap_store.try(&.cache.size) || 0
       end
 
+      # Returns the cumulative number of `MmapFileCache` hits (`0` if mmap is disabled).
       def mmap_cache_hits : Int64
         @mmap_store.try(&.cache.hits) || 0_i64
       end
 
+      # Returns the cumulative number of `.cidx` sidecar object-store reads performed.
       def cidx_reads_count : Int64
         @cidx_reads_count.get
       end
 
+      # Resets `#cidx_reads_count` to zero.
       def reset_cidx_reads_count : Nil
         @cidx_reads_count.set(0_i64)
       end
 
+      # Returns the root object-store directory prefix for this table's metadata and indexes.
       def table_root_dir : String
         if @config.cold_layout.hive_partitioned?
           hive_cold_dir
@@ -484,10 +622,13 @@ module Querious
         end
       end
 
+      # Returns the base object-store directory prefix for `_manifest` snapshots.
       def manifest_dir : String
         StorePaths.join(table_root_dir, "_manifest")
       end
 
+      # Returns the manifest directory prefix for `tenant_id` (isolated under
+      # `_manifest/tenants/{tenant_id}` when `multi_tenant?` is enabled).
       def manifest_dir_for(tenant_id : String) : String
         if @config.multi_tenant?
           StorePaths.join(manifest_dir, "tenants", tenant_id)
@@ -496,6 +637,7 @@ module Querious
         end
       end
 
+      # Returns the `ManifestStore` for `tenant_id` (creating it lazily in multi-tenant mode).
       def manifest_store_for(tenant_id : String? = nil) : ManifestStore
         return @manifest_store unless @config.multi_tenant?
         tid = tenant_id || @config.tenant_id
@@ -507,6 +649,8 @@ module Querious
         end
       end
 
+      # Loads the latest `TableManifest` for `tenant_id`, or `nil` if manifests are
+      # disabled or no snapshot has been committed yet.
       def latest_manifest(tenant_id : String? = nil, bypass_cache : Bool = false) : TableManifest?
         return nil unless @config.use_manifest?
         manifest_store_for(tenant_id).load_latest(bypass_cache: bypass_cache)
@@ -543,12 +687,14 @@ module Querious
         end
       end
 
+      # Returns the cumulative number of hot `ChainNode`s pruned during scans for `tenant_id`.
       def hot_nodes_pruned_total(tenant_id : String? = nil) : Int64
         eff_tid = tenant_id || @config.tenant_id
         chain = @tenant_hot_mutex.read { @tenant_hot[eff_tid]? }
         chain ? chain.hot_nodes_pruned_total : 0_i64
       end
 
+      # Resets the hot-node pruning counter for `tenant_id` to zero.
       def reset_hot_nodes_pruned_total(tenant_id : String? = nil) : Nil
         eff_tid = tenant_id || @config.tenant_id
         chain = @tenant_hot_mutex.read { @tenant_hot[eff_tid]? }
@@ -677,6 +823,7 @@ module Querious
         end
       end
 
+      # Clears the cached cold file listing used when manifests are disabled.
       def invalidate_cold_cache : Nil
         @cache_mutex.write do
           @cold_files_cache.clear
@@ -702,6 +849,7 @@ module Querious
         hot_r > 0_i64 ? TableStatistics.new(row_count: hot_r) : nil
       end
 
+      # Returns the node-prefixed cold directory prefix for `tenant_id`.
       def node_cold_dir(tenant_id : String = @config.tenant_id) : String
         if @config.multi_tenant?
           StorePaths.join(@config.cold_root, "tenants", tenant_id, @config.node_id, "cold", @config.table_name)
@@ -710,6 +858,7 @@ module Querious
         end
       end
 
+      # Returns the Hive-partitioned cold directory prefix (optionally scoped to `tenant_id`).
       def hive_cold_dir(tenant_id : String? = nil) : String
         if @config.multi_tenant? && tenant_id
           StorePaths.join(@config.cold_root, "tenants", tenant_id, @config.effective_hive_prefix)
@@ -718,18 +867,22 @@ module Querious
         end
       end
 
+      # Returns `true` if `path` ends with `.parquet` or `.vortex`.
       def self.cold_data_file?(path : String) : Bool
         path.ends_with?(PQ_SUFFIX) || path.ends_with?(VTX_SUFFIX)
       end
 
+      # Derives the co-located `.cidx` `CompanionIndex` sidecar path for `cold_path`.
       def self.cidx_path_for(cold_path : String) : String
         strip_cold_suffix(cold_path) + CIDX_SUFFIX
       end
 
+      # Derives the co-located `.fts` `InvertedIndexSegment` sidecar path for `cold_path`.
       def self.fts_path_for(cold_path : String) : String
         strip_cold_suffix(cold_path) + FTS_SUFFIX
       end
 
+      # Derives the co-located `.tombstone` deletion-vector sidecar path for `cold_path`.
       def self.tombstone_path_for(cold_path : String) : String
         strip_cold_suffix(cold_path) + TOMBSTONE_SUFFIX
       end
@@ -945,6 +1098,10 @@ module Querious
       # When `tenant_id` is `nil`, flushes EACH tenant's hot chain into its own
       # tenant-tagged cold file and tenant manifest so multi-tenant data never leaks
       # across tenants or into `"default"`.
+      #
+      # ```
+      # flushed_rows = table.flush_to_cold(pool)
+      # ```
       def flush_to_cold(
         pool : Arrow::MemoryPool,
         tenant_id : String? = nil,
@@ -1285,18 +1442,22 @@ module Querious
         @parquet_meta_cache.put(cold_path, meta)
       end
 
+      # Returns the number of cached `Vortex::FileMetadata` entries.
       def vortex_meta_cache_size : Int32
         @vortex_meta_cache.size
       end
 
+      # Returns the number of cached `IOFormat::Parquet::FileMetaData` entries.
       def parquet_meta_cache_size : Int32
         @parquet_meta_cache.size
       end
 
+      # Returns the number of cached `.cidx` `CompanionIndex` entries (including negative hits).
       def cidx_cache_size : Int32
         @cidx_cache.size
       end
 
+      # Returns the number of cached `.fts` `InvertedIndexSegment` entries (including negative hits).
       def fts_cache_size : Int32
         @fts_cache.size
       end
@@ -1308,6 +1469,10 @@ module Querious
       #
       # Runs WITHOUT holding a global flush lock so hot flushes and disjoint-bucket
       # compactions proceed concurrently.
+      #
+      # ```
+      # compacted = table.compact_cold(pool, min_files: 2)
+      # ```
       def compact_cold(
         pool : Arrow::MemoryPool,
         min_files : Int32 = 2,
@@ -1389,6 +1554,12 @@ module Querious
       # Builds a point-in-time read `ExecutionPlan` over the exact cold files recorded
       # in historical manifest snapshot `v<version>.json` without reading hot memory or
       # newer manifest versions. Raises `ArgumentError` if `version` does not exist.
+      #
+      # ```
+      # plan = table.scan_at_version(version: 1_i64, pool: pool)
+      # stream = plan.execute(0, ctx)
+      # stream.each_batch { |b| b.release }
+      # ```
       def scan_at_version(
         version : Int64,
         tenant_id : String? = nil,
@@ -1439,6 +1610,11 @@ module Querious
       # Exports a self-contained portable backup of all live manifest files and
       # companion sidecars (`.cidx`, `.fts`, `.tombstone`) into `dest_store` under
       # `backup_prefix` and writes `{backup_prefix}/backup.json`.
+      #
+      # ```
+      # backup_store = IOStore::MemoryObjectStore.new
+      # bundle = table.export_backup(backup_store, "backups/logs-v1")
+      # ```
       def export_backup(
         dest_store : IOStore::ObjectStore,
         backup_prefix : String,
@@ -1945,6 +2121,13 @@ module Querious
       # removing matching rows from the tenant's hot `BatchChain` and recording deletion
       # vectors in the transactional `TableManifest` for every affected cold file.
       # Returns total rows deleted.
+      #
+      # ```
+      # deleted = table.delete_where_predicate(
+      #   pool,
+      #   Querious::Expr.col("service").eq(Querious::Expr.lit("deprecated")),
+      # )
+      # ```
       def delete_where_predicate(
         pool : Arrow::MemoryPool,
         predicate : LogicalExpr,
@@ -2288,6 +2471,11 @@ module Querious
       # Executes flush (if above `hot_max_rows`/`hot_max_bytes`/`hot_max_age_ns`),
       # compaction (if enough eligible cold files exist), pending-delete GC, and
       # retention (if `retention_ns` is configured).
+      #
+      # ```
+      # stats = table.run_maintenance(pool, min_compact_files: 4)
+      # stats.flushed_rows
+      # ```
       def run_maintenance(
         pool : Arrow::MemoryPool,
         now_ns : Int64 = Time.utc.to_unix_ns.to_i64,
@@ -3898,14 +4086,32 @@ module Querious
     # Lightweight `TableProvider` facade over a `TieredTable` pinned to a
     # specific `QueryScope` (`All`, `HotOnly`, or `ColdOnly`), optional `tenant_id`,
     # and optional coordinator-assigned cold file split (`assigned_files`).
+    #
+    # ```
+    # cold_view = Querious::Tiered::ScopedTieredTable.new(
+    #   table,
+    #   Querious::Tiered::QueryScope::ColdOnly,
+    #   tenant_id: "acme",
+    # )
+    # plan = cold_view.scan(projection: nil, filters: [] of Querious::LogicalExpr, fetch: 100_i64)
+    # ```
     class ScopedTieredTable
       include TableProvider
 
+      # Underlying `TieredTable` backing this scoped view.
       getter table : TieredTable
+
+      # Storage tier scope (`All`, `HotOnly`, or `ColdOnly`) enforced on scans.
       getter scope : QueryScope
+
+      # Optional tenant identifier isolating scans to a single tenant.
       getter tenant_id : String?
+
+      # Optional explicit set of cold file paths assigned to this worker/shard.
       getter assigned_files : Set(String)?
 
+      # Creates a `ScopedTieredTable` pinned to `@scope`, optional `@tenant_id`,
+      # and optional `@assigned_files`.
       def initialize(
         @table : TieredTable,
         @scope : QueryScope,
@@ -3942,6 +4148,8 @@ module Querious
         @table.supports_filter_pushdown(filters)
       end
 
+      # Builds a `TieredScanExec` physical plan respecting `#scope`, `#tenant_id`,
+      # and `#assigned_files`.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -3955,21 +4163,61 @@ module Querious
     # Parquet/Vortex streams according to `QueryScope`, optional `tenant_id`,
     # optional coordinator-assigned `assigned_files` split, and multi-partition
     # parallel execution (`with_target_partitions`).
+    #
+    # ```
+    # plan = Querious::Tiered::TieredScanExec.new(
+    #   table,
+    #   scope: Querious::Tiered::QueryScope::All,
+    #   filters: [Querious::Expr.col("service").eq(Querious::Expr.lit("api"))],
+    # )
+    # plan.matched_cold_files # => number of cold files surviving pruning
+    # stream = plan.execute(0, ctx)
+    # stream.each_batch { |b| b.release }
+    # ```
     class TieredScanExec < ExecutionPlan
+      # Source `TieredTable` scanned by this execution plan.
       getter table : TieredTable
+
+      # Storage tier scope (`All`, `HotOnly`, or `ColdOnly`) for this scan.
       getter scope : QueryScope
+
+      # Optional tenant identifier isolating hot and cold reads.
       getter tenant_id : String?
+
+      # Optional coordinator-assigned cold file split restricting scanned cold objects.
       getter assigned_files : Set(String)?
+
+      # Full unprojected table schema.
       getter full_schema : Arrow::Schema
+
+      # Projected output schema produced by this scan operator.
       getter schema : Arrow::Schema
+
+      # Optional column index projection applied across hot and cold reads.
       getter projection : Array(Int32)?
+
+      # Pushed-down filter predicates applied to manifest, trace, `.cidx`, `.fts`, and hot pruning.
       getter filters : Array(LogicalExpr)
+
+      # Optional exact row limit (`LIMIT`) enforced by the scan.
       getter fetch : Int64?
+
+      # Optional advisory row limit hint used for early-stop optimizations.
       getter soft_limit_hint : Int64?
+
+      # Total number of candidate cold files discovered before predicate pruning.
       getter total_cold_files : Int32
+
+      # Number of cold files remaining after manifest, trace-index, `.cidx`, and `.fts` pruning.
       getter matched_cold_files : Int32
+
+      # Number of cold files eliminated by predicate pruning.
       getter pruned_cold_files : Int32
+
+      # Number of parallel output partitions configured for this scan.
       getter partitions : Int32
+
+      # Whether compatible `DictionaryArray` columns are preserved without decoding.
       getter? preserve_dictionary : Bool
 
       @matched_cold_entries : Array(ManifestFileEntry)
@@ -3981,6 +4229,8 @@ module Querious
       @exec_hot_shards : Array(Array(Arrow::RecordBatch))? = nil
       @exec_cold_shards : Array(Array(ColdScanUnit))? = nil
 
+      # Creates a new `TieredScanExec`, discovering and pruning cold files up front
+      # (unless `precomputed_cold_entries` is supplied).
       def initialize(
         @table : TieredTable,
         @scope : QueryScope = QueryScope::All,
@@ -4032,10 +4282,12 @@ module Querious
         end
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns `Partitioning::Unknown` with `#partitions` output partitions.
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(@partitions)
       end
@@ -4154,10 +4406,13 @@ module Querious
         end
       end
 
+      # Returns an empty array (leaf scan operator).
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes `partition` (in `0...@partitions`) over a single shared point-in-time
+      # hot/cold snapshot, returning a `RecordBatchStream`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if partition < 0 || partition >= @partitions
           raise ArgumentError.new("TieredScanExec partition #{partition} out of range 0...#{@partitions}")
@@ -4370,6 +4625,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       def finalize : Nil
         if leftover_shards = @exec_hot_shards
           @exec_hot_shards = nil
@@ -4377,6 +4633,7 @@ module Querious
         end
       end
 
+      # Writes a single-line human-readable EXPLAIN summary of this scan to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["TieredScanExec: table=#{@table.config.table_name.inspect} scope=#{@scope}"]
         parts << "partitions=#{@partitions}" if @partitions > 1

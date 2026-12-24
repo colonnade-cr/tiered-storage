@@ -7,13 +7,28 @@ module Querious
     # (`.vortex` / `.parquet`). Closes the OS file descriptor immediately after
     # mapping so hundreds of cached cold files consume zero open FDs, and unmaps
     # deterministically when the final reader + cache reference is released.
+    #
+    # ```
+    # if region = Querious::Tiered::MmapRegion.open("/path/to/part-0001.vortex")
+    #   begin
+    #     bytes = region.to_slice
+    #     bytes.size # => region.size
+    #   ensure
+    #     region.release
+    #   end
+    # end
+    # ```
     class MmapRegion
+      # Size of the mapped file in bytes.
       getter size : Int64
 
       @ptr : Pointer(UInt8)
       @ref_count : Atomic(Int32)
       @unmapped : Atomic(Bool)
 
+      # Opens `full_path`, maps it read-only with `MAP_PRIVATE`, and immediately
+      # closes the file descriptor. Returns `nil` if the file is empty, exceeds
+      # `Int32::MAX` bytes, fails to map, or on non-Unix platforms.
       def self.open(full_path : String) : MmapRegion?
         {% if flag?(:unix) %}
           file = File.open(full_path, "rb")
@@ -38,26 +53,32 @@ module Querious
         {% end %}
       end
 
+      # Creates a region wrapping an already-mapped pointer `@ptr` of `@size` bytes
+      # with an initial reference count of `1`.
       def initialize(@ptr : Pointer(UInt8), @size : Int64)
         @ref_count = Atomic(Int32).new(1)
         @unmapped = Atomic(Bool).new(false)
       end
 
+      # Atomically increments the reference count and returns `self`.
       def retain : self
         @ref_count.add(1)
         self
       end
 
+      # Atomically decrements the reference count and calls `munmap` once it reaches zero.
       def release : Nil
         if @ref_count.sub(1) == 1
           unmap!
         end
       end
 
+      # Returns `true` if this region has already been unmapped.
       def unmapped? : Bool
         @unmapped.get
       end
 
+      # Returns a zero-copy `Bytes` slice over the mapped address range.
       def to_slice : Bytes
         Bytes.new(@ptr, @size.to_i32)
       end
@@ -71,6 +92,7 @@ module Querious
         {% end %}
       end
 
+      # :nodoc:
       def finalize : Nil
         unmap!
       end
@@ -80,16 +102,31 @@ module Querious
     # Because it subclasses `IO::Memory`, `Vortex::Reader` and `Parquet::Reader`
     # resolve file size in O(1) without syscalls and perform `seek`/`read_fully`
     # directly against OS page-cache memory.
+    #
+    # ```
+    # if region = Querious::Tiered::MmapRegion.open("/path/to/part-0001.vortex")
+    #   io = Querious::Tiered::MmapSliceIO.new(region)
+    #   begin
+    #     header = Bytes.new(4)
+    #     io.read_fully(header)
+    #   ensure
+    #     io.close
+    #   end
+    # end
+    # ```
     class MmapSliceIO < IO::Memory
       @region : MmapRegion?
       @released : Atomic(Bool)
 
+      # Creates a read-only `IO::Memory` taking ownership of one retained reference
+      # to `region`, releasing it when `#close` (or finalization) runs.
       def initialize(region : MmapRegion)
         @region = region
         @released = Atomic(Bool).new(false)
         super(region.to_slice, writable: false)
       end
 
+      # Closes the stream and releases the underlying `MmapRegion` reference.
       def close : Nil
         super
         release_region!
@@ -103,13 +140,27 @@ module Querious
         end
       end
 
+      # :nodoc:
       def finalize : Nil
         release_region!
       end
     end
 
     # Bounded thread-safe LRU cache of `MmapRegion` handles for immutable local cold files.
+    #
+    # ```
+    # cache = Querious::Tiered::MmapFileCache.new(max_entries: 128)
+    # if region = cache.acquire("part-0001.vortex", "/data/part-0001.vortex")
+    #   begin
+    #     region.size
+    #   ensure
+    #     region.release
+    #   end
+    # end
+    # cache.clear
+    # ```
     class MmapFileCache
+      # Maximum number of mapped regions retained simultaneously in the cache.
       getter max_entries : Int32
 
       @mutex = Sync::Mutex.new
@@ -117,22 +168,28 @@ module Querious
       @hits : Int64 = 0_i64
       @misses : Int64 = 0_i64
 
+      # Creates a new cache holding up to `@max_entries` active mappings
+      # (use `0` to disable caching while still opening uncached mappings).
       def initialize(@max_entries : Int32 = 256)
         raise ArgumentError.new("max_entries must be >= 0, got #{@max_entries}") if @max_entries < 0
       end
 
+      # Returns the number of currently cached `MmapRegion` entries.
       def size : Int32
         @mutex.synchronize { @map.size }
       end
 
+      # Returns the cumulative number of cache hits.
       def hits : Int64
         @mutex.synchronize { @hits }
       end
 
+      # Returns the cumulative number of cache misses.
       def misses : Int64
         @mutex.synchronize { @misses }
       end
 
+      # Returns the cached file size in bytes for `logical_path`, or `nil` if not cached.
       def size_of?(logical_path : String) : Int64?
         return nil if @max_entries == 0
         @mutex.synchronize do
@@ -185,11 +242,13 @@ module Querious
         result
       end
 
+      # Removes `logical_path` from the cache and releases the cache's reference.
       def evict(logical_path : String) : Nil
         removed = @mutex.synchronize { @map.delete(logical_path) }
         removed.try(&.release)
       end
 
+      # Evicts all cached mappings and releases their cache-held references.
       def clear : Nil
         removed = @mutex.synchronize do
           vals = @map.values
@@ -199,6 +258,7 @@ module Querious
         removed.each(&.release)
       end
 
+      # :nodoc:
       def finalize : Nil
         clear
       end
@@ -207,12 +267,24 @@ module Querious
     # Read-accelerated `IOStore::ObjectStore` adapter wrapping an
     # `IOStore::LocalObjectStore` with a bounded `MmapFileCache` for zero-copy
     # `mmap` cold file scans (`Vortex` / `Parquet`) without open-FD churn.
+    #
+    # ```
+    # local = IOStore::LocalObjectStore.new("/tmp/querious-cold")
+    # mmap_store = Querious::Tiered::MmapLocalReadStore.new(local, max_entries: 128)
+    # mmap_store.put("part-0001.bin", Bytes[1, 2, 3, 4])
+    # mmap_store.get_range("part-0001.bin", 1_i64, 2_i64) # => Bytes[2, 3]
+    # mmap_store.evict_all
+    # ```
     class MmapLocalReadStore
       include IOStore::ObjectStore
 
+      # Underlying local filesystem object store.
       getter local : IOStore::LocalObjectStore
+
+      # Bounded LRU cache of active `MmapRegion` mappings.
       getter cache : MmapFileCache
 
+      # Wraps `@local` with an `MmapFileCache` sized to `max_entries`.
       def initialize(@local : IOStore::LocalObjectStore, max_entries : Int32 = 256)
         @cache = MmapFileCache.new(max_entries)
       end
@@ -310,10 +382,12 @@ module Querious
         @local.delete_many(paths)
       end
 
+      # Evicts `path` from the mmap cache.
       def evict(path : String) : Nil
         @cache.evict(path)
       end
 
+      # Evicts all entries from the mmap cache.
       def evict_all : Nil
         @cache.clear
       end

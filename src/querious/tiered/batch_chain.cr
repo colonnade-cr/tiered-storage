@@ -18,11 +18,28 @@ module Querious
     # scans can build and probe metadata outside `BatchChain`'s lock while
     # compaction or flush eviction deterministically frees `@batch` and all cached
     # shadow `DictionaryArray`s as soon as the last reference drops.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
+    # batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)] of Arrow::ColumnArray)
+    #
+    # node = Querious::Tiered::ChainNode.new(batch, wal_seq: 1_u64)
+    # node.column_stat(0).try(&.max_i64) # => 2_i64
+    # node.release
+    # ```
     class ChainNode
-      MIN_DICT_ROWS            = 4_096
-      DICT_SAMPLE_ROWS         =    64
-      DICT_SAMPLE_MAX_DISTINCT =    32
-      DICT_MAX_UNIQUE          = 4_096
+      # Minimum row count required before a node is eligible for shadow dictionary encoding.
+      MIN_DICT_ROWS = 4_096
+
+      # Number of initial non-null rows sampled to detect low-cardinality string columns.
+      DICT_SAMPLE_ROWS = 64
+
+      # Maximum distinct values allowed in the 64-row sample before aborting dictionary encoding.
+      DICT_SAMPLE_MAX_DISTINCT = 32
+
+      # Maximum unique dictionary entries permitted in a cached shadow `DictionaryArray`.
+      DICT_MAX_UNIQUE = 4_096
 
       private DICT_STATE_UNCOMPUTED = 0_u8
       private DICT_STATE_CACHED     = 1_u8
@@ -37,11 +54,22 @@ module Querious
         end
       end
 
+      # Owned immutable `Arrow::RecordBatch` stored in this hot-tier node.
       getter batch : Arrow::RecordBatch
+
+      # WAL sequence number associated with this batch (`0` when ingested without a WAL).
       getter wal_seq : UInt64
+
+      # Ingestion timestamp in UTC epoch nanoseconds.
       getter ingested_at_ns : Int64
+
+      # Estimated off-GC memory footprint of `@batch` in bytes.
       getter estimated_bytes : Int64
+
+      # Whether this batch was explicitly routed to a specific tenant on append.
       getter? explicit_tenant : Bool
+
+      # Atomic flag flipped to `true` once this node's rows are durable in cold storage.
       getter flushed : Atomic(Bool)
 
       @refcount : Atomic(Int32)
@@ -55,6 +83,7 @@ module Querious
       @dict_cache : Array(Arrow::DictionaryArray?)? = nil
       @dict_state : Array(UInt8)? = nil
 
+      # Creates a new `ChainNode` taking ownership of `@batch` with an initial reference count of `1`.
       def initialize(
         @batch : Arrow::RecordBatch,
         @wal_seq : UInt64 = 0_u64,
@@ -66,10 +95,13 @@ module Querious
         @refcount = Atomic(Int32).new(1)
       end
 
+      # Returns `true` if this node has been marked flushed to cold storage.
       def flushed? : Bool
         @flushed.get
       end
 
+      # Atomically increments the node's reference count and returns `self`.
+      # Raises `Error` if called on an already-released node.
       @[AlwaysInline]
       def retain_node : ChainNode
         prev = @refcount.add(1)
@@ -534,13 +566,29 @@ module Querious
     # pre-resolved to integer column indices and SBBF XXH64 hashes pre-computed,
     # enabling O(1) zero-allocation pruning across hot `ChainNode`s with guaranteed
     # soundness (never false-negative prunes on nulls, `SelectionVector`s, or `OR`).
+    #
+    # ```
+    # filter = Querious::Tiered::HotNodeFilter.compile(
+    #   [Querious::Expr.col("service").eq(Querious::Expr.lit("api"))],
+    #   schema,
+    #   bloom_col_indices: [1],
+    # )
+    # filter.might_match?(node)
+    # ```
     class HotNodeFilter
+      # Comparison operator supported by compiled zone-map predicates.
       enum Op : UInt8
+        # Equality (`=`).
         Eq
+        # Strictly less than (`<`).
         Lt
+        # Less than or equal (`<=`).
         Lte
+        # Strictly greater than (`>`).
         Gt
+        # Greater than or equal (`>=`).
         Gte
+        # Set membership (`IN (...)`).
         In
       end
 
@@ -603,6 +651,8 @@ module Querious
       @null_preds : Array(NullPred)
       @bloom_preds : Array(BloomPred)
 
+      # Creates a `HotNodeFilter` from pre-compiled predicate lists.
+      # Prefer `.compile` to construct from `Array(LogicalExpr)`.
       def initialize(
         @int_preds : Array(IntPred),
         @float_preds : Array(FloatPred),
@@ -612,11 +662,14 @@ module Querious
       )
       end
 
+      # Returns `true` when no prunable predicates were compiled.
       def empty? : Bool
         @int_preds.empty? && @float_preds.empty? && @str_preds.empty? &&
           @null_preds.empty? && @bloom_preds.empty?
       end
 
+      # Compiles `filters` against `schema` and `bloom_col_indices` into a
+      # reusable `HotNodeFilter` for fast per-node pruning.
       def self.compile(
         filters : Array(LogicalExpr),
         schema : Arrow::Schema,
@@ -776,6 +829,8 @@ module Querious
         new(int_preds, float_preds, str_preds, null_preds, bloom_preds)
       end
 
+      # Evaluates compiled zone-map, SBBF Bloom, and null predicates against `node`.
+      # Returns `false` only when `node` is provably guaranteed to contain zero matching rows.
       def might_match?(node : ChainNode) : Bool
         rc = node.batch.row_count.to_i64
         return false if rc <= 0_i64
@@ -1106,10 +1161,31 @@ module Querious
     #
     # In-flight scans retain their own handles via `#snapshot_unflushed_batches`
     # so concurrent eviction can never free memory out from under active readers.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # schema = Arrow::Schema.new([
+    #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+    #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    # ])
+    # chain = Querious::Tiered::BatchChain.new(schema, bloom_columns: ["service"])
+    #
+    # batch = Arrow::RecordBatch.new(schema, [
+    #   Arrow::Int64Array.from_values([100_i64, 200_i64], pool: pool),
+    #   Arrow::Utf8ViewArray.from_values(["auth", "billing"], pool: pool),
+    # ] of Arrow::ColumnArray)
+    # chain.append(batch, wal_seq: 1_u64)
+    # batch.release
+    #
+    # chain.row_count # => 2
+    # chain.release_all
+    # ```
     class BatchChain
       include TableProvider
 
       getter schema : Arrow::Schema
+
+      # Resolved column indices eligible for lazy per-node SBBF Bloom pruning.
       getter bloom_col_indices : Array(Int32)
 
       @bloom_columns : Array(String)
@@ -1119,6 +1195,8 @@ module Querious
       @durable_watermark = Atomic(UInt64).new(0_u64)
       @hot_nodes_pruned_total = Atomic(Int64).new(0_i64)
 
+      # Creates an empty `BatchChain` for `@schema` with optional `bloom_columns`
+      # enabled for hot-tier SBBF pruning.
       def initialize(
         @schema : Arrow::Schema,
         bloom_columns : Array(String) = [] of String,
@@ -1168,10 +1246,12 @@ module Querious
         Boundedness::Bounded
       end
 
+      # Returns the cumulative number of hot `ChainNode`s pruned by `HotNodeFilter` during scans.
       def hot_nodes_pruned_total : Int64
         @hot_nodes_pruned_total.get
       end
 
+      # Resets `#hot_nodes_pruned_total` to zero.
       def reset_hot_nodes_pruned_total : Nil
         @hot_nodes_pruned_total.set(0_i64)
       end
@@ -1413,10 +1493,12 @@ module Querious
         evicted.size
       end
 
+      # Returns the highest WAL sequence number ingested into this chain.
       def max_ingested_seq : UInt64
         @max_ingested_seq.get
       end
 
+      # Returns the highest WAL sequence number marked flushed via `#mark_flushed`.
       def durable_watermark : UInt64
         @durable_watermark.get
       end
@@ -1622,6 +1704,7 @@ module Querious
         cleared_rows
       end
 
+      # Builds a `BatchChainScanExec` physical plan over this chain's unflushed batches.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -1685,15 +1768,37 @@ module Querious
     # Snapshots and retains handles only when `#execute` is called (so `EXPLAIN`
     # alone retains zero off-GC buffers) and deterministically releases any
     # unyielded handles in `BatchChainStream#close`.
+    #
+    # ```
+    # plan = Querious::Tiered::BatchChainScanExec.new(chain, projection: [0])
+    # stream = plan.execute(0, ctx)
+    # stream.each_batch do |batch|
+    #   batch.release
+    # end
+    # ```
     class BatchChainScanExec < ExecutionPlan
+      # Source `BatchChain` scanned by this operator.
       getter chain : BatchChain
+
+      # Full unprojected schema of `@chain`.
       getter full_schema : Arrow::Schema
+
+      # Projected output schema produced by this scan operator.
       getter schema : Arrow::Schema
+
+      # Optional column index projection applied to each scanned batch.
       getter projection : Array(Int32)?
+
+      # Pushed-down filter predicates used for hot-node zone-map and SBBF pruning.
       getter filters : Array(LogicalExpr)
+
+      # Optional maximum row count limit (`LIMIT`) pushed into the scan.
       getter fetch : Int64?
+
+      # Whether cached low-cardinality shadow `DictionaryArray` columns are preserved.
       getter? preserve_dictionary : Bool
 
+      # Creates a new `BatchChainScanExec` over `@chain`.
       def initialize(
         @chain : BatchChain,
         @projection : Array(Int32)? = nil,
@@ -1709,10 +1814,12 @@ module Querious
                   end
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array (leaf scan operator).
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
@@ -1722,6 +1829,8 @@ module Querious
         BatchChainScanExec.new(@chain, @projection, @filters, @fetch, preserve_dictionary: enabled)
       end
 
+      # Executes partition `0` by snapshotting and retaining unflushed hot batches
+      # and returning a `RecordBatchStream`. Raises `ArgumentError` if `partition != 0`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         unless partition == 0
           raise ArgumentError.new("BatchChainScanExec only has 1 partition, got #{partition}")
@@ -1736,6 +1845,7 @@ module Querious
         BatchChainStream.new(@schema, retained, nil, @fetch, context)
       end
 
+      # Writes a single-line human-readable EXPLAIN summary of this scan to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["BatchChainScanExec: hot_batches=#{@chain.batch_count} hot_rows=#{@chain.row_count}"]
         if proj = @projection

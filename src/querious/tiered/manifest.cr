@@ -7,25 +7,46 @@ module Querious
   module Tiered
     # Compact JSON-serializable per-column min/max/null summary stored in `ManifestFileEntry`
     # for zero-IO manifest-level file pruning and cost-based optimization (`TableStatistics`).
+    #
+    # ```
+    # stats = Querious::Tiered::ColumnStatSummary.compute_for_batch(batch)
+    # stats["ts"].min_i64
+    # stats["ts"].null_count # => 0
+    # ```
     struct ColumnStatSummary
       include JSON::Serializable
 
+      # Maximum UTF-8 byte length retained for truncated string min/max bounds (`64`).
       MAX_STAT_STRING_BYTES = 64
 
+      # Minimum signed integer value (used for integer, date32, timestamp, and duration columns).
       @[JSON::Field(emit_null: false)]
       property min_i64 : Int64? = nil
+
+      # Maximum signed integer value (used for integer, date32, timestamp, and duration columns).
       @[JSON::Field(emit_null: false)]
       property max_i64 : Int64? = nil
+
+      # Minimum finite floating-point value (ignoring `NaN`).
       @[JSON::Field(emit_null: false)]
       property min_f64 : Float64? = nil
+
+      # Maximum finite floating-point value (ignoring `NaN`).
       @[JSON::Field(emit_null: false)]
       property max_f64 : Float64? = nil
+
+      # Sound lower-bound UTF-8 string value (truncated to `MAX_STAT_STRING_BYTES`).
       @[JSON::Field(emit_null: false)]
       property min_str : String? = nil
+
+      # Sound upper-bound UTF-8 string value (truncated and incremented to preserve soundness).
       @[JSON::Field(emit_null: false)]
       property max_str : String? = nil
+
+      # Number of null rows observed in this column.
       property null_count : Int64 = 0_i64
 
+      # Creates a `ColumnStatSummary` with optional typed min/max bounds and null count.
       def initialize(
         @min_i64 : Int64? = nil,
         @max_i64 : Int64? = nil,
@@ -96,6 +117,7 @@ module Querious
         l1 <=> l2
       end
 
+      # Computes a `ColumnStatSummary` for every column in `batch`, keyed by column name.
       def self.compute_for_batch(batch : Arrow::RecordBatch) : Hash(String, ColumnStatSummary)
         schema = batch.schema
         sel = batch.selection
@@ -109,6 +131,8 @@ module Querious
         out
       end
 
+      # Computes min/max/null zone-map statistics for `rc` logical rows of `col`
+      # (honoring an optional `SelectionVector` `sel`).
       def self.compute_for_column(
         col : Arrow::ColumnArray,
         rc : Int32,
@@ -428,28 +452,66 @@ module Querious
     end
 
     # Metadata entry for a single immutable cold data file tracked by `TableManifest`.
+    #
+    # ```
+    # entry = Querious::Tiered::ManifestFileEntry.new(
+    #   path: "logs/node-1/cold/logs/part-0001.vortex",
+    #   format: "vortex",
+    #   row_count: 10_000_i64,
+    #   size_bytes: 262_144_i64,
+    #   cidx_path: "logs/node-1/cold/logs/part-0001.cidx",
+    # )
+    # entry.effective_row_count   # => 10_000_i64
+    # entry.all_object_paths.size # => 2
+    # ```
     class ManifestFileEntry
       include JSON::Serializable
 
+      # Relative object-store key of the `.parquet` or `.vortex` data file.
       property path : String
+
+      # Tenant identifier owning this cold file (defaults to `"default"`).
       property tenant_id : String = "default"
+
+      # Node identifier that wrote this cold file.
       property node_id : String = "local"
+
+      # File format identifier (`"parquet"` or `"vortex"`).
       property format : String = "parquet"
+
+      # Minimum timestamp in nanoseconds across rows in this file, if known.
       @[JSON::Field(emit_null: false)]
       property min_time_ns : Int64? = nil
+
+      # Maximum timestamp in nanoseconds across rows in this file, if known.
       @[JSON::Field(emit_null: false)]
       property max_time_ns : Int64? = nil
+
+      # Total physical row count stored in this file (before subtracting tombstones).
       property row_count : Int64 = 0_i64
+
+      # Size of the cold data file in bytes.
       property size_bytes : Int64 = 0_i64
+
+      # Optional object-store key of the co-located `.cidx` `CompanionIndex` sidecar.
       @[JSON::Field(emit_null: false)]
       property cidx_path : String? = nil
+
+      # Optional object-store key of the co-located `.fts` `InvertedIndexSegment` sidecar.
       @[JSON::Field(emit_null: false)]
       property fts_index_path : String? = nil
+
+      # Per-column min/max/null zone-map summaries keyed by column name.
       property column_stats : Hash(String, ColumnStatSummary) = {} of String => ColumnStatSummary
+
+      # Inline 0-based file-local row IDs masked out by GDPR/predicate deletions.
       property deleted_row_ids : Array(Int64) = [] of Int64
+
+      # Optional external `.tombstone` deletion-vector object path when deletions exceed inline limits.
       @[JSON::Field(emit_null: false)]
       property tombstone_path : String? = nil
 
+      # Creates a new `ManifestFileEntry`.
       def initialize(
         @path : String,
         @tenant_id : String = "default",
@@ -467,14 +529,18 @@ module Querious
       )
       end
 
+      # Returns the non-negative live row count (`row_count - deleted_row_ids.size`).
       def effective_row_count : Int64
         Math.max(0_i64, @row_count - @deleted_row_ids.size.to_i64)
       end
 
+      # Returns `true` if this file has inline or external tombstoned rows.
       def has_deletions? : Bool
         !@deleted_row_ids.empty? || !@tombstone_path.nil?
       end
 
+      # Returns the data file path together with any present `.cidx`, `.fts`, and
+      # `.tombstone` sidecar object paths.
       def all_object_paths : Array(String)
         paths = [@path]
         paths << @cidx_path.not_nil! if @cidx_path
@@ -483,6 +549,7 @@ module Querious
         paths
       end
 
+      # Returns a deep copy of this `ManifestFileEntry`.
       def clone : ManifestFileEntry
         ManifestFileEntry.new(
           path: @path,
@@ -504,26 +571,54 @@ module Querious
 
     # Superseded files scheduled for deferred physical deletion after a grace period
     # so concurrent in-flight readers never observe missing files during compaction.
+    #
+    # ```
+    # entry = Querious::Tiered::PendingDeleteEntry.new(
+    #   paths: ["cold/part-0001.vortex", "cold/part-0001.cidx"],
+    #   delete_after_ns: (Time.utc + 60.seconds).to_unix_ns.to_i64,
+    # )
+    # ```
     struct PendingDeleteEntry
       include JSON::Serializable
 
+      # Object-store keys queued for deferred physical deletion.
       property paths : Array(String)
+
+      # UTC epoch nanosecond timestamp after which `#paths` may be physically deleted.
       property delete_after_ns : Int64
 
+      # Creates a new `PendingDeleteEntry`.
       def initialize(@paths : Array(String), @delete_after_ns : Int64)
       end
     end
 
     # Immutable point-in-time snapshot of a `TieredTable`'s cold files, WAL watermarks,
     # fencing token, and deferred deletions.
+    #
+    # ```
+    # manifest = Querious::Tiered::TableManifest.new(snapshot_id: 1_u64)
+    # manifest.wal_watermarks["node-1"] = 42_u64
+    # manifest.max_wal_watermark("node-1") # => 42_u64
+    # ```
     class TableManifest
       include JSON::Serializable
 
+      # Monotonically increasing manifest snapshot version (`v<snapshot_id>.json`).
       property snapshot_id : UInt64 = 0_u64
+
+      # Highest fencing token observed by a writer committing to this manifest.
       property fencing_token : UInt64 = 0_u64
+
+      # Snapshot commit timestamp in UTC epoch nanoseconds.
       property updated_at_ns : Int64 = 0_i64
+
+      # Map from writer `node_id` to its highest durably flushed WAL sequence number.
       property wal_watermarks : Hash(String, UInt64) = {} of String => UInt64
+
+      # Active cold data file entries belonging to this snapshot.
       property files : Array(ManifestFileEntry) = [] of ManifestFileEntry
+
+      # Superseded object paths awaiting grace-period physical garbage collection.
       property pending_deletes : Array(PendingDeleteEntry) = [] of PendingDeleteEntry
 
       @[JSON::Field(ignore: true)]
@@ -533,6 +628,7 @@ module Querious
       @[JSON::Field(ignore: true)]
       @tenant_files_cache : Hash(String, {Int32, Array(ManifestFileEntry)})? = nil
 
+      # Creates a new `TableManifest` snapshot.
       def initialize(
         @snapshot_id : UInt64 = 0_u64,
         @fencing_token : UInt64 = 0_u64,
@@ -543,6 +639,7 @@ module Querious
       )
       end
 
+      # Returns a deep copy of this `TableManifest` suitable for CAS mutation.
       def clone : TableManifest
         TableManifest.new(
           snapshot_id: @snapshot_id,
@@ -554,6 +651,7 @@ module Querious
         )
       end
 
+      # Returns the recorded durable WAL watermark for `node_id`, or `0` if absent.
       def max_wal_watermark(node_id : String) : UInt64
         @wal_watermarks[node_id]? || 0_u64
       end
@@ -740,16 +838,35 @@ module Querious
     end
 
     # Summary metadata for a single immutable `TableManifest` snapshot (`v<N>.json`).
+    #
+    # ```
+    # snapshots = manifest_store.list_snapshots
+    # snapshots.each do |info|
+    #   puts "v#{info.version}: #{info.file_count} files, #{info.total_rows} rows"
+    # end
+    # ```
     struct ManifestSnapshotInfo
       include JSON::Serializable
 
+      # Monotonic snapshot version number.
       property version : Int64
+
+      # Snapshot commit timestamp in UTC epoch nanoseconds.
       property created_at_ns : Int64
+
+      # Number of active cold files in this snapshot.
       property file_count : Int32
+
+      # Total effective (non-deleted) rows across all files in this snapshot.
       property total_rows : Int64
+
+      # Total size in bytes across all cold files in this snapshot.
       property total_bytes : Int64
+
+      # Optional tenant identifier inferred from the manifest directory or file entries.
       property tenant_id : String? = nil
 
+      # Creates a new `ManifestSnapshotInfo` summary.
       def initialize(
         @version : Int64,
         @created_at_ns : Int64,
@@ -763,16 +880,34 @@ module Querious
 
     # Portable self-contained backup descriptor persisted as `{backup_prefix}/backup.json`
     # alongside copied immutable cold data files and companion sidecars.
+    #
+    # ```
+    # bundle = table.export_backup(backup_store, "backups/logs-2026-01-01")
+    # bundle.table_name        # => "logs"
+    # bundle.copied_files.size # => 4
+    # ```
     struct BackupBundle
       include JSON::Serializable
 
+      # Backup bundle schema version (`1`).
       property format_version : Int32 = 1
+
+      # Name of the backed-up `TieredTable`.
       property table_name : String
+
+      # Optional tenant scope when backing up a single tenant.
       property tenant_id : String? = nil
+
+      # Backup creation timestamp in UTC epoch nanoseconds.
       property created_at_ns : Int64
+
+      # Point-in-time `TableManifest` snapshot captured in this backup.
       property manifest : TableManifest
+
+      # List of object-store keys copied into the backup destination.
       property copied_files : Array(String) = [] of String
 
+      # Creates a new `BackupBundle`.
       def initialize(
         @table_name : String,
         @created_at_ns : Int64,
@@ -787,14 +922,38 @@ module Querious
     # Transactional CAS store for `TableManifest` persisted in any `ObjectStore`
     # under `{manifest_dir}/latest.json` and immutable `{manifest_dir}/v<N>.json`
     # snapshots committed atomically via `ObjectStore#put_if_absent`.
+    #
+    # ```
+    # store = IOStore::MemoryObjectStore.new
+    # ms = Querious::Tiered::ManifestStore.new(store, "logs/_manifest")
+    #
+    # snap = ms.commit do |cur|
+    #   cur.files << Querious::Tiered::ManifestFileEntry.new(path: "logs/part-0001.vortex", row_count: 100_i64)
+    #   cur
+    # end
+    # snap.snapshot_id                 # => 1_u64
+    # ms.load_latest.try(&.files.size) # => 1
+    # ```
     class ManifestStore
-      LATEST_FILE             = "latest.json"
-      DEFAULT_CACHE_TTL       = 1.second
-      DEFAULT_BASE_BACKOFF_MS =   2
-      DEFAULT_MAX_BACKOFF_MS  = 200
+      # Filename of the mutable latest-manifest pointer (`"latest.json"`).
+      LATEST_FILE = "latest.json"
 
+      # Default in-memory cache TTL for `#load_latest` (`1.second`).
+      DEFAULT_CACHE_TTL = 1.second
+
+      # Default initial exponential-backoff delay in milliseconds on CAS conflict (`2`).
+      DEFAULT_BASE_BACKOFF_MS = 2
+
+      # Default maximum exponential-backoff cap in milliseconds on CAS conflict (`200`).
+      DEFAULT_MAX_BACKOFF_MS = 200
+
+      # Backing object store for manifest snapshots.
       getter store : IOStore::ObjectStore
+
+      # Object-store directory prefix holding `latest.json` and `v<N>.json` snapshots.
       getter manifest_dir : String
+
+      # TTL for the local cached latest manifest snapshot.
       getter cache_ttl : Time::Span
 
       private class CachedSnapshot
@@ -811,6 +970,7 @@ module Querious
       @base_backoff_ms : Int32
       @max_backoff_ms : Int32
 
+      # Creates a `ManifestStore` managing manifests under `@manifest_dir` in `@store`.
       def initialize(
         @store : IOStore::ObjectStore,
         @manifest_dir : String,
@@ -820,10 +980,12 @@ module Querious
       )
       end
 
+      # Returns the cumulative number of CAS retry attempts triggered by concurrent commits.
       def cas_retries_total : Int64
         @cas_retries_total.get
       end
 
+      # Clears the local cached `TableManifest` snapshot so the next `#load_latest` reads from storage.
       def invalidate_cache : Nil
         @cached.set(nil)
       end
@@ -989,10 +1151,12 @@ module Querious
         to_delete.size
       end
 
+      # Returns the object-store key of `latest.json`.
       def latest_path : String
         StorePaths.join(@manifest_dir, LATEST_FILE)
       end
 
+      # Returns the object-store key of immutable snapshot `v<snapshot_id>.json`.
       def version_path(snapshot_id : UInt64) : String
         StorePaths.join(@manifest_dir, "v#{snapshot_id}.json")
       end
@@ -1124,10 +1288,10 @@ module Querious
         nil
       end
 
-      # Helper to serialize/deserialize external binary tombstone deletion vectors
-      # (`[u32 magic "QTMB"][u32 count][Int64 LE row_ids...]`).
-      TOMBSTONE_MAGIC = Bytes[81, 84, 77, 66] # "QTMB"
+      # Binary magic header (`"QTMB"`) for external tombstone deletion-vector files.
+      TOMBSTONE_MAGIC = Bytes[81, 84, 77, 66]
 
+      # Encodes `row_ids` into the binary tombstone format (`[u32 "QTMB"][u32 count][Int64 LE...]`).
       def self.encode_tombstone(row_ids : Array(Int64)) : Bytes
         io = IO::Memory.new(8 + row_ids.size * 8)
         io.write(TOMBSTONE_MAGIC)
@@ -1136,6 +1300,7 @@ module Querious
         io.to_slice
       end
 
+      # Decodes a binary tombstone deletion-vector payload created by `.encode_tombstone`.
       def self.decode_tombstone(bytes : Bytes) : Array(Int64)
         raise Error.new("Tombstone payload too short") if bytes.size < 8
         raise Error.new("Invalid tombstone magic") unless bytes[0, 4] == TOMBSTONE_MAGIC
@@ -1152,15 +1317,32 @@ module Querious
     # Compiled once per query from `Array(LogicalExpr)` so pruning 100,000+
     # `ManifestFileEntry` records executes in a single linear pass with zero
     # per-file allocations and guaranteed soundness (never false-negative prunes).
+    #
+    # ```
+    # filter = Querious::Tiered::ManifestZoneMapFilter.compile(
+    #   [Querious::Expr.col("ts").gte(Querious::Expr.lit(1_000_i64))],
+    #   time_column: "ts",
+    # )
+    # filter.might_match?(entry)
+    # ```
     class ManifestZoneMapFilter
+      # Comparison and nullability operators supported by compiled zone-map predicates.
       enum Op : UInt8
+        # Equality (`=`).
         Eq
+        # Strictly less than (`<`).
         Lt
+        # Less than or equal (`<=`).
         Lte
+        # Strictly greater than (`>`).
         Gt
+        # Greater than or equal (`>=`).
         Gte
+        # Set membership (`IN (...)`).
         In
+        # Null check (`IS NULL`).
         IsNull
+        # Non-null check (`IS NOT NULL`).
         IsNotNull
       end
 
@@ -1202,7 +1384,10 @@ module Querious
         end
       end
 
+      # Tightened inclusive lower time bound (nanoseconds) derived from `time_column` predicates.
       getter min_time_ns : Int64?
+
+      # Tightened inclusive upper time bound (nanoseconds) derived from `time_column` predicates.
       getter max_time_ns : Int64?
       @time_column : String?
       @int_preds : Array(IntPredicate)
@@ -1210,6 +1395,8 @@ module Querious
       @str_preds : Array(StringPredicate)
       @null_preds : Array(NullPredicate)
 
+      # Creates a `ManifestZoneMapFilter` from pre-compiled predicate lists.
+      # Prefer `.compile` to construct from `Array(LogicalExpr)`.
       def initialize(
         @min_time_ns : Int64?,
         @max_time_ns : Int64?,
@@ -1221,15 +1408,19 @@ module Querious
       )
       end
 
+      # Returns `true` when no prunable time or column zone-map predicates were compiled.
       def empty? : Bool
         @min_time_ns.nil? && @max_time_ns.nil? &&
           @int_preds.empty? && @float_preds.empty? && @str_preds.empty? && @null_preds.empty?
       end
 
+      # Returns `true` when at least one non-time column predicate was compiled.
       def has_column_predicates? : Bool
         !@int_preds.empty? || !@float_preds.empty? || !@str_preds.empty? || !@null_preds.empty?
       end
 
+      # Compiles `filters` into a reusable `ManifestZoneMapFilter` for zero-IO
+      # file-level pruning against `ManifestFileEntry` metadata.
       def self.compile(filters : Array(LogicalExpr), time_column : String? = nil) : ManifestZoneMapFilter
         min_time : Int64? = nil
         max_time : Int64? = nil
@@ -1357,6 +1548,8 @@ module Querious
         new(min_time, max_time, int_preds, float_preds, str_preds, null_preds, time_column)
       end
 
+      # Evaluates compiled time bounds and per-column zone-map predicates against `entry`.
+      # Returns `false` only when `entry` is provably guaranteed to contain zero matching rows.
       def might_match?(entry : ManifestFileEntry) : Bool
         # 1. Fast manifest-level time-range check
         checked_time = false

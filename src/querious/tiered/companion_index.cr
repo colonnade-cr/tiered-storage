@@ -6,12 +6,21 @@ module Querious
   module Tiered
     # Pure-Crystal FNV-1a 64-bit + SplitMix64 hashing primitives used by
     # `BloomFilter` and `TrigramIndex`.
+    #
+    # ```
+    # h = Querious::Tiered::IndexHash.fnv1a_64("trace-123".to_slice)
+    # mixed = Querious::Tiered::IndexHash.splitmix64(h)
+    # ```
     module IndexHash
       extend self
 
+      # 64-bit FNV-1a offset basis (`0xcbf29ce484222325`).
       FNV_OFFSET_BASIS = 0xcbf29ce484222325_u64
-      FNV_PRIME        = 0x00000100000001b3_u64
 
+      # 64-bit FNV-1a prime (`0x00000100000001b3`).
+      FNV_PRIME = 0x00000100000001b3_u64
+
+      # Computes the 64-bit FNV-1a hash of `len` bytes starting at `ptr`.
       @[AlwaysInline]
       def fnv1a_64_ptr(ptr : Pointer(UInt8), len : Int32) : UInt64
         h = FNV_OFFSET_BASIS
@@ -24,6 +33,7 @@ module Querious
         h
       end
 
+      # Computes the 64-bit FNV-1a hash of `bytes`.
       @[AlwaysInline]
       def fnv1a_64(bytes : Bytes) : UInt64
         fnv1a_64_ptr(bytes.to_unsafe, bytes.size)
@@ -51,6 +61,7 @@ module Querious
         h ^ (h >> 31)
       end
 
+      # Computes the 64-bit FNV-1a hash of a 3-byte trigram `(b0, b1, b2)`.
       @[AlwaysInline]
       def fnv1a_trigram(b0 : UInt8, b1 : UInt8, b2 : UInt8) : UInt64
         h = FNV_OFFSET_BASIS
@@ -63,6 +74,7 @@ module Querious
         h
       end
 
+      # Applies one SplitMix64 finalizer round to `x` to derive an independent hash.
       @[AlwaysInline]
       def splitmix64(x : UInt64) : UInt64
         z = x &+ 0x9e3779b97f4a7c15_u64
@@ -74,19 +86,37 @@ module Querious
 
     # Pure-Crystal FNV-1a + SplitMix64 double-hashing Bloom filter for fast
     # equality pruning on high-cardinality columns (e.g. `trace_id`, `span_id`, `user_id`).
+    #
+    # ```
+    # bf = Querious::Tiered::BloomFilter.for_items(100)
+    # bf.add("trace-aaa-111")
+    # bf.might_contain?("trace-aaa-111") # => true
+    # bf.might_contain?("trace-zzz-999") # => false
+    # ```
     class BloomFilter
-      DEFAULT_BITS_PER_ITEM =   10
-      DEFAULT_NUM_HASHES    = 7_u8
-      MIN_BITS              =   64
+      # Default bit budget per expected item (`10` bits, ~1% false-positive rate).
+      DEFAULT_BITS_PER_ITEM = 10
 
+      # Default number of double-hashing probe positions per item (`7`).
+      DEFAULT_NUM_HASHES = 7_u8
+
+      # Minimum bitset size in bits (`64`).
+      MIN_BITS = 64
+
+      # Total number of bits in the filter bitset.
       getter bit_count : Int32
+
+      # Number of hash probes performed per insert and lookup.
       getter num_hashes : UInt8
+
+      # Underlying bitset byte buffer.
       getter bits : Bytes
       @m : UInt64
       @recip : UInt128
       @is_pow2 : Bool
       @mask : UInt64
 
+      # Allocates an empty `BloomFilter` sized for `expected_items`.
       def self.for_items(
         expected_items : Int32,
         bits_per_item : Int32 = DEFAULT_BITS_PER_ITEM,
@@ -98,6 +128,7 @@ module Querious
         new(bit_count, num_hashes, Bytes.new(byte_len, 0_u8))
       end
 
+      # Creates a `BloomFilter` from an explicit `@bit_count`, `@num_hashes`, and `@bits` buffer.
       def initialize(@bit_count : Int32, @num_hashes : UInt8, @bits : Bytes)
         raise ArgumentError.new("bit_count must be > 0") if @bit_count <= 0
         raise ArgumentError.new("num_hashes must be > 0") if @num_hashes == 0_u8
@@ -123,6 +154,7 @@ module Querious
         end
       end
 
+      # Inserts `len` raw bytes starting at `ptr` into the Bloom filter.
       @[AlwaysInline]
       def add_ptr(ptr : Pointer(UInt8), len : Int32) : Nil
         h1 = IndexHash.fnv1a_64_ptr(ptr, len)
@@ -139,14 +171,17 @@ module Querious
         end
       end
 
+      # Inserts a raw byte slice into the Bloom filter.
       def add(value : Bytes) : Nil
         add_ptr(value.to_unsafe, value.size)
       end
 
+      # Inserts a string's UTF-8 bytes into the Bloom filter.
       def add(value : String) : Nil
         add_ptr(value.to_unsafe, value.bytesize)
       end
 
+      # Returns `false` if `value` is definitely absent; `true` if it might be present.
       def might_contain?(value : Bytes) : Bool
         h1 = IndexHash.fnv1a_64_ptr(value.to_unsafe, value.size)
         h2 = IndexHash.splitmix64(h1) | 1_u64
@@ -163,10 +198,12 @@ module Querious
         true
       end
 
+      # Returns `false` if `value` is definitely absent; `true` if it might be present.
       def might_contain?(value : String) : Bool
         might_contain?(value.to_slice)
       end
 
+      # Serializes this Bloom filter in little-endian binary format to `io`.
       def write_to(io : IO) : Nil
         io.write_bytes(@bit_count.to_u32, IO::ByteFormat::LittleEndian)
         io.write_byte(@num_hashes)
@@ -174,6 +211,7 @@ module Querious
         io.write(@bits)
       end
 
+      # Deserializes a `BloomFilter` written by `#write_to` from `io`.
       def self.read_from(io : IO) : BloomFilter
         bit_count = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
         num_hashes = io.read_byte || raise Error.new("Unexpected EOF reading BloomFilter num_hashes")
@@ -186,17 +224,37 @@ module Querious
 
     # Adaptive power-of-2 bitset (8 KiB .. 128 KiB) indexing lowercase 3-byte
     # trigrams for skipping cold Parquet/Vortex files on substring, LIKE, and FTS predicates.
+    #
+    # ```
+    # ti = Querious::Tiered::TrigramIndex.for_rows(1_000)
+    # ti.add_text("Connection timeout on upstream gateway")
+    # ti.might_contain?("TIMEOUT")  # => true
+    # ti.might_contain?("deadlock") # => false
+    # ```
     class TrigramIndex
-      BIT_COUNT      = 65_536 # default 8 KiB
-      BYTE_COUNT     = BIT_COUNT // 8
-      MIN_BYTE_COUNT =         64
-      MAX_BYTE_COUNT =    131_072 # 128 KiB (1 Mbit)
-      BIT_MASK       = 0xFFFF_u64
+      # Default bitset size in bits (`65_536` bits = 8 KiB).
+      BIT_COUNT = 65_536
 
+      # Default bitset size in bytes (`8_192` bytes = 8 KiB).
+      BYTE_COUNT = BIT_COUNT // 8
+
+      # Minimum supported bitset size in bytes (`64`).
+      MIN_BYTE_COUNT = 64
+
+      # Maximum adaptive bitset size in bytes (`131_072` bytes = 128 KiB / 1 Mbit).
+      MAX_BYTE_COUNT = 131_072
+
+      # Bitmask corresponding to `BIT_COUNT` (`0xFFFF`).
+      BIT_MASK = 0xFFFF_u64
+
+      # Underlying power-of-2 bitset byte buffer.
       getter bits : Bytes
+
+      # Total number of bits in `@bits`.
       getter bit_count : Int32
       @bit_mask : UInt64
 
+      # Allocates an empty `TrigramIndex` adaptively sized for `row_count` (8 KiB to 128 KiB).
       def self.for_rows(row_count : Int32) : TrigramIndex
         byte_len = if row_count <= 2_000
                      BYTE_COUNT # 8 KiB (64 Kbit)
@@ -210,6 +268,7 @@ module Querious
         new(Bytes.new(byte_len, 0_u8))
       end
 
+      # Creates a `TrigramIndex` backed by `@bits` (must be a power-of-2 byte size >= `MIN_BYTE_COUNT`).
       def initialize(@bits : Bytes = Bytes.new(BYTE_COUNT, 0_u8))
         sz = @bits.size
         if sz < MIN_BYTE_COUNT || (sz & (sz - 1)) != 0
@@ -219,10 +278,12 @@ module Querious
         @bit_mask = (@bit_count - 1).to_u64
       end
 
+      # Indexes all lowercase 3-byte trigrams from `text`.
       def add_text(text : String) : Nil
         add_utf8_ptr(text.to_unsafe, text.bytesize)
       end
 
+      # Indexes all ASCII-lowercased 3-byte trigrams from raw `bytes`.
       def add_bytes(bytes : Bytes) : Nil
         add_bytes_ptr(bytes.to_unsafe, bytes.size)
       end
@@ -249,6 +310,7 @@ module Querious
         end
       end
 
+      # Indexes all ASCII-lowercased 3-byte trigrams in `size` bytes starting at `ptr`.
       def add_bytes_ptr(ptr : Pointer(UInt8), size : Int32) : Nil
         return if size < 3
         bits_ptr = @bits.to_unsafe
@@ -270,6 +332,8 @@ module Querious
         end
       end
 
+      # Pre-computes `{h1, h2}` trigram hash pairs for `substring` so repeated probes
+      # across many cold files avoid redundant downcasing and hashing.
       def self.precompute_hashes(substring : String) : Array({UInt64, UInt64})
         bytes = substring.downcase.to_slice
         return [] of {UInt64, UInt64} if bytes.size < 3
@@ -291,6 +355,8 @@ module Querious
         out
       end
 
+      # Probes pre-computed trigram hash pairs (from `.precompute_hashes`), returning
+      # `false` if any trigram bit is unset.
       @[AlwaysInline]
       def might_contain_hashes?(hashes : Array({UInt64, UInt64})) : Bool
         return true if hashes.empty?
@@ -309,6 +375,8 @@ module Querious
         true
       end
 
+      # Returns `false` if `substring` (case-insensitive) is provably absent from all
+      # indexed text, or `true` if it might appear (always `true` when `< 3` bytes).
       def might_contain?(substring : String) : Bool
         bytes = substring.downcase.to_slice
         return true if bytes.size < 3
@@ -327,11 +395,13 @@ module Querious
         true
       end
 
+      # Serializes this trigram bitset in little-endian binary format to `io`.
       def write_to(io : IO) : Nil
         io.write_bytes(@bits.size.to_u32, IO::ByteFormat::LittleEndian)
         io.write(@bits)
       end
 
+      # Deserializes a `TrigramIndex` written by `#write_to` from `io`.
       def self.read_from(io : IO) : TrigramIndex
         byte_len = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
         bits = Bytes.new(byte_len)
@@ -365,19 +435,49 @@ module Querious
     # - v4 (`FORMAT_VERSION_V4`): File-level SBBF + per-chunk SBBFs aligned 1-to-1 with
     #   Vortex `chunk_rows` boundaries (`chunk_size`, `num_chunks`, `chunk_sbbfs`) when
     #   `num_chunks > 1`, plus optional legacy `BloomFilter` and adaptive `TrigramIndex`.
+    #
+    # ```
+    # cidx = Querious::Tiered::CompanionIndex.build(
+    #   batch,
+    #   bloom_cols: ["trace_id"],
+    #   trigram_cols: ["body"],
+    #   time_col: "ts",
+    # )
+    # cidx.bloom_might_contain?("trace_id", "trace-aaa-111") # => true
+    # cidx.trigram_might_contain?("body", "timeout")         # => true
+    #
+    # restored = Querious::Tiered::CompanionIndex.from_bytes(cidx.to_bytes)
+    # restored.row_count # => batch.row_count
+    # ```
     class CompanionIndex
+      # Alias for `Querious::Tiered::BloomFilter` retained for backwards compatibility.
       alias BloomFilter = Querious::Tiered::BloomFilter
 
-      MAGIC              = Bytes[67, 73, 68, 88] # "CIDX"
-      FORMAT_VERSION_V1  = 1_u16
-      FORMAT_VERSION_V2  = 2_u16
-      FORMAT_VERSION_V3  = 3_u16
-      FORMAT_VERSION_V4  = 4_u16
-      VERSION            = FORMAT_VERSION_V4
-      DEFAULT_SBBF_FPP   =   0.01
+      # Binary file magic header (`"CIDX"`).
+      MAGIC = Bytes[67, 73, 68, 88]
+
+      # Legacy `.cidx` format version 1 (FNV-1a `BloomFilter` + 8 KiB `TrigramIndex`).
+      FORMAT_VERSION_V1 = 1_u16
+
+      # Legacy `.cidx` format version 2 (FNV-1a `BloomFilter` + adaptive `TrigramIndex`).
+      FORMAT_VERSION_V2 = 2_u16
+
+      # `.cidx` format version 3 (file-level XXH64 `SplitBlockBloomFilter` + adaptive `TrigramIndex`).
+      FORMAT_VERSION_V3 = 3_u16
+
+      # `.cidx` format version 4 (file-level + per-chunk XXH64 `SplitBlockBloomFilter`s).
+      FORMAT_VERSION_V4 = 4_u16
+
+      # Default `.cidx` wire format version (`FORMAT_VERSION_V4`).
+      VERSION = FORMAT_VERSION_V4
+
+      # Default target false-positive probability for `SplitBlockBloomFilter`s (`0.01`).
+      DEFAULT_SBBF_FPP = 0.01
+
+      # Default Vortex chunk alignment row count for v4 per-chunk SBBFs (`65_536`).
       DEFAULT_CHUNK_SIZE = 65_536
 
-      # Column value hashing kind recorded per SBBF column in `.cidx` v3 so numeric
+      # Column value hashing kind recorded per SBBF column in `.cidx` v3/v4 so numeric
       # query literals (e.g. Int64 literal against Int32 column) hash with exact width
       # compatibility and zero false negatives.
       enum SbbfValueKind : UInt8
@@ -391,6 +491,7 @@ module Querious
         Bool    =   7_u8
         Unknown = 255_u8
 
+        # Infers the canonical SBBF value hashing kind for an `Arrow::ColumnArray`.
         def self.for_column(col : Arrow::ColumnArray) : SbbfValueKind
           case col
           when Arrow::Utf8ViewArray, Arrow::BinaryViewArray
@@ -419,19 +520,44 @@ module Querious
         end
       end
 
+      # Name of the timestamp column summarized by `#min_time_ns` and `#max_time_ns`.
       getter time_column : String?
+
+      # Minimum timestamp in nanoseconds across all non-null rows in the cold file.
       property min_time_ns : Int64?
+
+      # Maximum timestamp in nanoseconds across all non-null rows in the cold file.
       property max_time_ns : Int64?
+
+      # Total logical row count in the associated cold data file.
       getter row_count : Int64
+
+      # Size of the associated cold data file in bytes.
       property file_size_bytes : Int64
+
+      # File-level cache-line-aligned XXH64 `SplitBlockBloomFilter`s keyed by column name.
       getter sbbf_filters : Hash(String, Querious::Bloom::SplitBlockBloomFilter)
+
+      # Recorded `SbbfValueKind` for each column in `#sbbf_filters`.
       getter sbbf_kinds : Hash(String, SbbfValueKind)
+
+      # Legacy FNV-1a double-hashing `BloomFilter`s keyed by column name (v1/v2 sidecars).
       getter bloom_filters : Hash(String, BloomFilter)
+
+      # Adaptive `TrigramIndex` skip bitsets keyed by column name.
       getter trigram_indexes : Hash(String, TrigramIndex)
+
+      # Row count per chunk used to partition `#chunk_sbbfs` (`0` when not chunked).
       getter chunk_size : Int32
+
+      # Number of chunks covered by `#chunk_sbbfs` (`0` when not chunked).
       getter num_chunks : Int32
+
+      # Per-chunk `SplitBlockBloomFilter` arrays keyed by column name (v4 sidecars).
       getter chunk_sbbfs : Hash(String, Array(Querious::Bloom::SplitBlockBloomFilter))
 
+      # Creates a `CompanionIndex` directly from pre-built filter maps and metadata.
+      # Prefer `.build` to construct from an `Arrow::RecordBatch`.
       def initialize(
         @time_column : String? = nil,
         @min_time_ns : Int64? = nil,
@@ -448,6 +574,7 @@ module Querious
       )
       end
 
+      # Returns `true` when this `.cidx` carries per-chunk v4 SBBF filters across multiple chunks.
       def has_chunk_sbbfs? : Bool
         @num_chunks > 1 && !@chunk_sbbfs.empty?
       end
@@ -952,11 +1079,12 @@ module Querious
         end
       end
 
+      # Returns `true` if `col` has either an SBBF or legacy Bloom filter in this index.
       def has_bloom_filter?(col : String) : Bool
         @sbbf_filters.has_key?(col) || @bloom_filters.has_key?(col)
       end
 
-      # Returns `false` if the Bloom filter (v3 SBBF or legacy v1/v2 FNV-1a) for `col`
+      # Returns `false` if the Bloom filter (v3/v4 SBBF or legacy v1/v2 FNV-1a) for `col`
       # proves `value` is absent; returns `true` if `value` might be present or no
       # Bloom filter exists for `col`.
       def bloom_might_contain?(col : String, value : String) : Bool
@@ -990,6 +1118,7 @@ module Querious
         true
       end
 
+      # Returns `false` if the Bloom filter for `col` proves raw byte slice `value` is absent.
       def bloom_might_contain?(col : String, value : Bytes) : Bool
         if sbbf = @sbbf_filters[col]?
           kind = @sbbf_kinds[col]? || SbbfValueKind::Bytes
@@ -1001,6 +1130,8 @@ module Querious
         true
       end
 
+      # Returns `false` if the Bloom filter for `col` proves typed primitive `value` is absent,
+      # coercing across compatible numeric widths via `#sbbf_kinds`.
       def bloom_might_contain?(col : String, value : Int64 | Int32 | Int16 | Int8 | UInt64 | UInt32 | UInt16 | UInt8 | Float64 | Float32 | Bool) : Bool
         if sbbf = @sbbf_filters[col]?
           kind = @sbbf_kinds[col]? || SbbfValueKind::Unknown
@@ -1013,6 +1144,7 @@ module Querious
         true
       end
 
+      # Returns `false` if the Bloom filter for `col` proves `ScalarValue` literal `lit` is absent.
       def bloom_might_contain_scalar?(col : String, lit : ScalarValue) : Bool
         return true if lit.null?
         if sbbf = @sbbf_filters[col]?
@@ -1038,14 +1170,17 @@ module Querious
         true
       end
 
+      # Alias for `#bloom_might_contain?(col, value : String)`.
       def might_contain?(col : String, value : String) : Bool
         bloom_might_contain?(col, value)
       end
 
+      # Alias for `#bloom_might_contain?(col, value : Bytes)`.
       def might_contain?(col : String, value : Bytes) : Bool
         bloom_might_contain?(col, value)
       end
 
+      # Alias for `#bloom_might_contain?(col, value)` for numeric and boolean values.
       def might_contain?(col : String, value : Int64 | Int32 | Int16 | Int8 | UInt64 | UInt32 | UInt16 | UInt8 | Float64 | Float32 | Bool) : Bool
         bloom_might_contain?(col, value)
       end
@@ -1072,10 +1207,13 @@ module Querious
         !matches_filters?(filters)
       end
 
+      # Evaluates a pre-compiled `CompanionIndexFilter` against this index.
       def matches_filter?(compiled : CompanionIndexFilter, check_time : Bool = true) : Bool
         compiled.might_match?(self, check_time: check_time)
       end
 
+      # Serializes this `.cidx` sidecar to `io` in the specified format `version`
+      # (defaults to `FORMAT_VERSION_V4`).
       def write_to(io : IO, version : UInt16 = FORMAT_VERSION_V4) : Nil
         unless version == FORMAT_VERSION_V1 || version == FORMAT_VERSION_V2 || version == FORMAT_VERSION_V3 || version == FORMAT_VERSION_V4
           raise ArgumentError.new("Unsupported CompanionIndex write version #{version}")
@@ -1155,12 +1293,14 @@ module Querious
         end
       end
 
+      # Serializes this `.cidx` sidecar into a newly allocated `Bytes` slice.
       def to_bytes(version : UInt16 = FORMAT_VERSION_V4) : Bytes
         io = IO::Memory.new
         write_to(io, version: version)
         io.to_slice
       end
 
+      # Deserializes a `.cidx` (v1, v2, v3, or v4) sidecar from `io`.
       def self.read_from(io : IO) : CompanionIndex
         magic = uninitialized UInt8[4]
         io.read_fully(magic.to_slice)
@@ -1252,6 +1392,7 @@ module Querious
         )
       end
 
+      # Deserializes a `.cidx` sidecar from an in-memory `Bytes` buffer.
       def self.from_bytes(bytes : Bytes) : CompanionIndex
         read_from(IO::Memory.new(bytes, writable: false))
       end
@@ -1368,6 +1509,15 @@ module Querious
     # and trigram hash tables are computed once instead of per-file — reducing per-file
     # `.cidx` probing on point lookups (`WHERE trace_id = '...'`) to a single branchless
     # cache-line SBBF check with zero allocations.
+    #
+    # ```
+    # filter = Querious::Tiered::CompanionIndexFilter.compile(
+    #   [Querious::Expr.col("trace_id").eq(Querious::Expr.lit("trace-aaa-111"))],
+    #   time_column: "ts",
+    # )
+    # filter.might_match?(cidx)    # => true
+    # filter.matching_chunks(cidx) # => Array(Int32)?
+    # ```
     class CompanionIndexFilter
       private struct TimePred
         getter col : String
@@ -1471,6 +1621,8 @@ module Querious
       @or_bloom_preds : Array(OrBloomPred)
       @trigram_preds : Array(TrigramPred)
 
+      # Creates a `CompanionIndexFilter` from pre-compiled predicate arrays.
+      # Prefer `.compile` to construct from `Array(LogicalExpr)`.
       def initialize(
         @time_preds : Array(TimePred),
         @eq_preds : Array(EqPred),
@@ -1480,28 +1632,36 @@ module Querious
       )
       end
 
+      # Returns `true` when no time, Bloom, or trigram predicates were compiled.
       def empty? : Bool
         @time_preds.empty? && !has_bloom_or_trigram_predicates?
       end
 
+      # Returns `true` when at least one equality, `IN`, or `OR` Bloom predicate was compiled.
       def has_bloom_predicates? : Bool
         !@eq_preds.empty? || !@in_preds.empty? || !@or_bloom_preds.empty?
       end
 
+      # Returns `true` when at least one Bloom or trigram predicate was compiled.
       def has_bloom_or_trigram_predicates? : Bool
         has_bloom_predicates? || !@trigram_preds.empty?
       end
 
+      # Returns `true` when at least one timestamp range predicate was compiled.
       def has_time_predicates? : Bool
         !@time_preds.empty?
       end
 
+      # Returns `true` if loading a cold file's `.cidx` sidecar could prune it,
+      # given whether the manifest entry already carries min/max time bounds.
       def needs_cidx_for?(entry_has_time_bounds : Bool) : Bool
         return true if has_bloom_or_trigram_predicates?
         return true if !entry_has_time_bounds && has_time_predicates?
         false
       end
 
+      # Compiles `filters` into a reusable `CompanionIndexFilter` with pre-computed
+      # XXH64 SBBF hashes and trigram hash tables.
       def self.compile(filters : Array(LogicalExpr), time_column : String? = nil) : CompanionIndexFilter
         time_preds = [] of TimePred
         eq_preds = [] of EqPred
@@ -1589,6 +1749,9 @@ module Querious
         new(time_preds, eq_preds, trigram_preds, in_preds: in_preds, or_bloom_preds: or_bloom_preds)
       end
 
+      # Evaluates compiled time, Bloom, and trigram predicates against `cidx`.
+      # Returns `false` only when the associated cold file is provably guaranteed
+      # to contain zero matching rows.
       def might_match?(cidx : CompanionIndex, check_time : Bool = true) : Bool
         # 1. Time range pruning
         if check_time && !@time_preds.empty?
