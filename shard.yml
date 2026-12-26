@@ -14,13 +14,13 @@ dependencies:
     branch: main
   arrow-parquet:
     github: arrow-cr/arrow-parquet
-    branch: main
+    version: ~> 1.0.0
   arrow-vortex:
     github: arrow-cr/arrow-vortex
-    branch: main
+    version: ~> 1.0.0
   querious-search:
     github: querious-cr/search
     branch: main
   lru-cache:
     github: algo-cr/lru-cache
-    branch: main
+    version: ~> 1.0.0
