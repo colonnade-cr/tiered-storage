@@ -3,7 +3,7 @@ require "./query_scope"
 require "./lru_cache"
 require "./companion_index"
 
-module Querious
+module Colonnade
   module Tiered
     # Compact per-day, per-tenant inverted bucket index mapping `trace_id` hash
     # buckets to cold file paths.
@@ -13,11 +13,11 @@ module Querious
     # store read instead of issuing O(N) serial `.cidx` GETs across 200k+ files.
     #
     # ```
-    # idx = Querious::Tiered::TraceLookupIndex.new
+    # idx = Colonnade::Tiered::TraceLookupIndex.new
     # idx.add_file("cold/part-0001.vortex", ["trace-aaa", "trace-bbb"])
     # idx.lookup("trace-aaa") # => ["cold/part-0001.vortex"]
     #
-    # reloaded = Querious::Tiered::TraceLookupIndex.from_bytes(idx.to_bytes)
+    # reloaded = Colonnade::Tiered::TraceLookupIndex.from_bytes(idx.to_bytes)
     # reloaded.file_count # => 1
     # ```
     class TraceLookupIndex
@@ -251,8 +251,8 @@ module Querious
     #
     # ```
     # store = IOStore::MemoryObjectStore.new
-    # mgr = Querious::Tiered::TraceIndexManager.new(store, "traces")
-    # day = Querious::Tiered::TraceIndexManager.day_bucket_for(1_700_000_000_000_000_000_i64)
+    # mgr = Colonnade::Tiered::TraceIndexManager.new(store, "traces")
+    # day = Colonnade::Tiered::TraceIndexManager.day_bucket_for(1_700_000_000_000_000_000_i64)
     #
     # candidates, indexed = mgr.lookup_candidates("default", "trace-aaa", [day])
     # candidates.empty? # => true

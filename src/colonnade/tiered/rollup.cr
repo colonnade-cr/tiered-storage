@@ -4,15 +4,15 @@ require "arrow-vortex"
 require "./query_scope"
 require "./manifest"
 
-module Querious
+module Colonnade
   module Tiered
     # Definition of a single downsampling/rollup resolution tier (e.g. 1m, 5m, 1h).
     #
     # ```
-    # tier = Querious::Tiered::RollupTier.new(
+    # tier = Colonnade::Tiered::RollupTier.new(
     #   name: "5m",
-    #   interval_ns: Querious::Tiered::RollupConfig::FIVE_MIN_NS,
-    #   min_range_ns: 3_i64 * Querious::Tiered::RollupConfig::ONE_DAY_NS,
+    #   interval_ns: Colonnade::Tiered::RollupConfig::FIVE_MIN_NS,
+    #   min_range_ns: 3_i64 * Colonnade::Tiered::RollupConfig::ONE_DAY_NS,
     # )
     # ```
     struct RollupTier
@@ -45,7 +45,7 @@ module Querious
     # Configuration for automatic metric downsampling / pre-aggregated rollups.
     #
     # ```
-    # config = Querious::Tiered::RollupConfig.new(
+    # config = Colonnade::Tiered::RollupConfig.new(
     #   table_name: "metrics",
     #   cold_root: "observability",
     #   use_vortex: true,
@@ -132,8 +132,8 @@ module Querious
     # ```
     # pool = Arrow::MemoryPool.new
     # store = IOStore::MemoryObjectStore.new
-    # config = Querious::Tiered::RollupConfig.new(table_name: "cpu_metrics")
-    # manager = Querious::Tiered::RollupManager.new(store, config)
+    # config = Colonnade::Tiered::RollupConfig.new(table_name: "cpu_metrics")
+    # manager = Colonnade::Tiered::RollupManager.new(store, config)
     #
     # raw_schema = Arrow::Schema.new([
     #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),

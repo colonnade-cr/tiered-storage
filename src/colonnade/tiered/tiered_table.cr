@@ -1,9 +1,9 @@
 require "sync"
 require "wait_group"
-require "querious-bloom"
+require "colonnade-bloom"
 require "arrow-parquet"
 require "arrow-vortex"
-require "querious-search"
+require "colonnade-search"
 require "./query_scope"
 require "./lru_cache"
 require "./mmap_reader"
@@ -15,14 +15,14 @@ require "./object_wal"
 require "./batch_chain"
 require "./schema_evolution"
 
-module Querious
+module Colonnade
   module Tiered
     # On-disk columnar file format for cold-tier files.
     #
     # ```
-    # config = Querious::Tiered::TieredConfig.new(
+    # config = Colonnade::Tiered::TieredConfig.new(
     #   table_name: "traces",
-    #   cold_format: Querious::Tiered::ColdFormat::Vortex,
+    #   cold_format: Colonnade::Tiered::ColdFormat::Vortex,
     # )
     # ```
     enum ColdFormat : UInt8
@@ -35,9 +35,9 @@ module Querious
     # On-disk directory layout for cold-tier files.
     #
     # ```
-    # config = Querious::Tiered::TieredConfig.new(
+    # config = Colonnade::Tiered::TieredConfig.new(
     #   table_name: "logs",
-    #   cold_layout: Querious::Tiered::ColdLayout::HivePartitioned,
+    #   cold_layout: Colonnade::Tiered::ColdLayout::HivePartitioned,
     #   hive_prefix: "otel/logs",
     # )
     # ```
@@ -54,14 +54,14 @@ module Querious
     # `InvertedIndexSegment` `.fts` skip indexes + multi-tenancy).
     #
     # ```
-    # config = Querious::Tiered::TieredConfig.new(
+    # config = Colonnade::Tiered::TieredConfig.new(
     #   table_name: "logs",
     #   node_id: "node-1",
     #   cold_root: "observability",
     #   time_column: "ts",
     #   bloom_columns: ["trace_id", "service"],
     #   trigram_columns: ["body"],
-    #   cold_format: Querious::Tiered::ColdFormat::Vortex,
+    #   cold_format: Colonnade::Tiered::ColdFormat::Vortex,
     # )
     # ```
     struct TieredConfig
@@ -441,8 +441,8 @@ module Querious
     #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
     #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
     # ])
-    # config = Querious::Tiered::TieredConfig.new(table_name: "logs", cold_root: "logs", time_column: "ts")
-    # table = Querious::Tiered::TieredTable.new(schema, store, config)
+    # config = Colonnade::Tiered::TieredConfig.new(table_name: "logs", cold_root: "logs", time_column: "ts")
+    # table = Colonnade::Tiered::TieredTable.new(schema, store, config)
     #
     # batch = Arrow::RecordBatch.new(schema, [
     #   Arrow::Int64Array.from_values([1_700_000_000_000_000_000_i64], pool: pool),
@@ -511,7 +511,7 @@ module Querious
               return ctx
             end
             workers = Math.min(8, Math.max(2, System.cpu_count.to_i32))
-            ctx = Fiber::ExecutionContext::Parallel.new("querious-cold-flush", maximum: workers).tap(&.scale_up)
+            ctx = Fiber::ExecutionContext::Parallel.new("colonnade-cold-flush", maximum: workers).tap(&.scale_up)
             @@flush_exec_ctx.set(ctx)
             ctx
           end
@@ -2125,7 +2125,7 @@ module Querious
       # ```
       # deleted = table.delete_where_predicate(
       #   pool,
-      #   Querious::Expr.col("service").eq(Querious::Expr.lit("deprecated")),
+      #   Colonnade::Expr.col("service").eq(Colonnade::Expr.lit("deprecated")),
       # )
       # ```
       def delete_where_predicate(
@@ -4088,12 +4088,12 @@ module Querious
     # and optional coordinator-assigned cold file split (`assigned_files`).
     #
     # ```
-    # cold_view = Querious::Tiered::ScopedTieredTable.new(
+    # cold_view = Colonnade::Tiered::ScopedTieredTable.new(
     #   table,
-    #   Querious::Tiered::QueryScope::ColdOnly,
+    #   Colonnade::Tiered::QueryScope::ColdOnly,
     #   tenant_id: "acme",
     # )
-    # plan = cold_view.scan(projection: nil, filters: [] of Querious::LogicalExpr, fetch: 100_i64)
+    # plan = cold_view.scan(projection: nil, filters: [] of Colonnade::LogicalExpr, fetch: 100_i64)
     # ```
     class ScopedTieredTable
       include TableProvider
@@ -4165,10 +4165,10 @@ module Querious
     # parallel execution (`with_target_partitions`).
     #
     # ```
-    # plan = Querious::Tiered::TieredScanExec.new(
+    # plan = Colonnade::Tiered::TieredScanExec.new(
     #   table,
-    #   scope: Querious::Tiered::QueryScope::All,
-    #   filters: [Querious::Expr.col("service").eq(Querious::Expr.lit("api"))],
+    #   scope: Colonnade::Tiered::QueryScope::All,
+    #   filters: [Colonnade::Expr.col("service").eq(Colonnade::Expr.lit("api"))],
     # )
     # plan.matched_cold_files # => number of cold files surviving pruning
     # stream = plan.execute(0, ctx)
