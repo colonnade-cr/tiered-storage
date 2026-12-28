@@ -4,7 +4,7 @@ require "./spec_helper"
 # `put` paths (for deterministic race testing), or inject a CAS conflict on the
 # first `put_if_absent` call.
 private class FaultInjectingObjectStore
-  include Querious::IOStore::ObjectStore
+  include Colonnade::IOStore::ObjectStore
 
   property fail_puts_remaining : Int32 = 0
   property fail_put_if_absent_once : Bool = false
@@ -13,7 +13,7 @@ private class FaultInjectingObjectStore
 
   @mutex = Mutex.new
 
-  def initialize(@inner : Querious::IOStore::MemoryObjectStore)
+  def initialize(@inner : Colonnade::IOStore::MemoryObjectStore)
   end
 
   def get(path : String) : Bytes
@@ -41,7 +41,7 @@ private class FaultInjectingObjectStore
         false
       end
     end
-    raise Querious::Error.new("Simulated transient S3 PUT failure for #{path}") if should_fail
+    raise Colonnade::Error.new("Simulated transient S3 PUT failure for #{path}") if should_fail
     @inner.put(path, data)
     @on_put.try(&.call(path, data))
   end
@@ -122,18 +122,18 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
   describe "CRITICAL FIX #1: Shared-WAL auto_advance_wal_watermark" do
     it "does not prematurely advance a shared ObjectWal watermark when auto_advance_wal_watermark is false" do
       with_checked_pool do |pool|
-        store = Querious::IOStore::MemoryObjectStore.new
-        wal = Querious::Tiered::ObjectWal.new(store, node_id: "node-1", root: "shared")
+        store = Colonnade::IOStore::MemoryObjectStore.new
+        wal = Colonnade::Tiered::ObjectWal.new(store, node_id: "node-1", root: "shared")
         schema = make_rg2_schema
 
-        cfg_shared = Querious::Tiered::TieredConfig.new(
+        cfg_shared = Colonnade::Tiered::TieredConfig.new(
           table_name: "spans",
           node_id: "node-1",
           cold_root: "shared",
           time_column: "ts",
           auto_advance_wal_watermark: false,
         )
-        cfg_standalone = Querious::Tiered::TieredConfig.new(
+        cfg_standalone = Colonnade::Tiered::TieredConfig.new(
           table_name: "logs",
           node_id: "node-1",
           cold_root: "shared",
@@ -142,8 +142,8 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
         cfg_shared.auto_advance_wal_watermark?.should be_false
         cfg_standalone.auto_advance_wal_watermark?.should be_true
 
-        t_shared = Querious::Tiered::TieredTable.new(schema, store, cfg_shared, wal: wal)
-        t_standalone = Querious::Tiered::TieredTable.new(schema, store, cfg_standalone, wal: wal)
+        t_shared = Colonnade::Tiered::TieredTable.new(schema, store, cfg_shared, wal: wal)
+        t_standalone = Colonnade::Tiered::TieredTable.new(schema, store, cfg_standalone, wal: wal)
         begin
           seq1 = wal.append("spans", "s1".to_slice)
           seq2 = wal.append("logs", "l1".to_slice)
@@ -173,11 +173,11 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
 
   describe "CRITICAL FIX #2: ObjectWal flush retry, background fiber survival, bincode bounds & tail recovery" do
     it "re-queues pending WAL bytes on transient put failure without dropping entries or killing the background flusher" do
-      inner = Querious::IOStore::MemoryObjectStore.new
+      inner = Colonnade::IOStore::MemoryObjectStore.new
       store = FaultInjectingObjectStore.new(inner)
 
       # 1. Synchronous flush failure preserves pending bytes & increments flush_errors_count
-      wal = Querious::Tiered::ObjectWal.new(
+      wal = Colonnade::Tiered::ObjectWal.new(
         store,
         node_id: "n-retry",
         root: "wal_test",
@@ -188,7 +188,7 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
       wal.pending_entries_count.should eq(2)
 
       store.fail_puts_remaining = 1
-      expect_raises(Querious::Error, /Simulated transient S3 PUT failure/) do
+      expect_raises(Colonnade::Error, /Simulated transient S3 PUT failure/) do
         wal.sync
       end
       wal.flush_errors_count.should eq(1_i64)
@@ -205,7 +205,7 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
 
       # 2. Background flusher survives transient put failures and retries automatically
       store.fail_puts_remaining = 2
-      bg_wal = Querious::Tiered::ObjectWal.new(
+      bg_wal = Colonnade::Tiered::ObjectWal.new(
         store,
         node_id: "n-bg-retry",
         root: "wal_test",
@@ -245,12 +245,12 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
     end
 
     it "bounds-checks corrupt SequinsBincode proto_len/entry_len without OverflowError and scans backwards on corrupt tail in recover_next_seq" do
-      store = Querious::IOStore::MemoryObjectStore.new
-      wal = Querious::Tiered::ObjectWal.new(
+      store = Colonnade::IOStore::MemoryObjectStore.new
+      wal = Colonnade::Tiered::ObjectWal.new(
         store,
         node_id: "n-bincode",
         root: "bc",
-        format: Querious::Tiered::WalFormat::SequinsBincode,
+        format: Colonnade::Tiered::WalFormat::SequinsBincode,
         group_commit_bytes: 0_i64,
       )
       wal.append("traces", "ok-1".to_slice, timestamp_ns: 10_i64).should eq(1_u64)
@@ -277,11 +277,11 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
       store.put(wal.segment_path(5_u64), Bytes.empty)
 
       # Reopening WAL must NOT crash and MUST scan backwards past segments 5, 4, 3 to find seq=2 -> next_seq=3!
-      wal2 = Querious::Tiered::ObjectWal.new(
+      wal2 = Colonnade::Tiered::ObjectWal.new(
         store,
         node_id: "n-bincode",
         root: "bc",
-        format: Querious::Tiered::WalFormat::SequinsBincode,
+        format: Colonnade::Tiered::WalFormat::SequinsBincode,
         group_commit_bytes: 0_i64,
       )
       wal2.corrupt_entries_count.should be >= 2_i64
@@ -296,10 +296,10 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
   describe "CRITICAL FIX #3: GDPR resurrection race, pending_deletes purge, manifest version GC & isolation" do
     it "aborts compact_cold commit and cleans up newly uploaded file when delete_tenant races concurrently (zero GDPR resurrection)" do
       with_checked_pool do |pool|
-        inner = Querious::IOStore::MemoryObjectStore.new
+        inner = Colonnade::IOStore::MemoryObjectStore.new
         store = FaultInjectingObjectStore.new(inner)
         schema = make_rg2_schema
-        cfg = Querious::Tiered::TieredConfig.new(
+        cfg = Colonnade::Tiered::TieredConfig.new(
           table_name: "gdpr_race",
           node_id: "n1",
           cold_root: "cloud",
@@ -308,7 +308,7 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
           tenant_id: "default",
           compaction_grace_period: 60.seconds,
         )
-        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
         begin
           2.times do |i|
             b = make_rg2_batch(schema, pool, [1000_i64 + i.to_i64], ["v-#{i}"], ["svc"], ["secret-#{i}"], [1_i64])
@@ -349,9 +349,9 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
 
     it "purges pending_deletes (even when cur.files is empty) and removes all manifest versions on delete_tenant" do
       with_checked_pool do |pool|
-        store = Querious::IOStore::MemoryObjectStore.new
+        store = Colonnade::IOStore::MemoryObjectStore.new
         schema = make_rg2_schema
-        cfg = Querious::Tiered::TieredConfig.new(
+        cfg = Colonnade::Tiered::TieredConfig.new(
           table_name: "purge_tbl",
           node_id: "n1",
           cold_root: "cloud",
@@ -359,7 +359,7 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
           multi_tenant: true,
           compaction_grace_period: 3600.seconds,
         )
-        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
         begin
           2.times do |i|
             b = make_rg2_batch(schema, pool, [100_i64 + i.to_i64], ["t-#{i}"], ["svc"], ["body-#{i}"], [5_i64])
@@ -393,11 +393,11 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
     end
 
     it "garbage collects old manifest version files via ManifestStore#gc_old_versions and maintenance" do
-      store = Querious::IOStore::MemoryObjectStore.new
-      mstore = Querious::Tiered::ManifestStore.new(store, "tbl/_manifest")
+      store = Colonnade::IOStore::MemoryObjectStore.new
+      mstore = Colonnade::Tiered::ManifestStore.new(store, "tbl/_manifest")
       25.times do |i|
         mstore.commit do |m|
-          m.files << Querious::Tiered::ManifestFileEntry.new(path: "part-#{i}.parquet")
+          m.files << Colonnade::Tiered::ManifestFileEntry.new(path: "part-#{i}.parquet")
           m
         end
       end
@@ -416,9 +416,9 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
 
     it "returns 0 in compact_cold when use_manifest is true and tenant manifest is nil without falling back to legacy cross-tenant listing" do
       with_checked_pool do |pool|
-        store = Querious::IOStore::MemoryObjectStore.new
+        store = Colonnade::IOStore::MemoryObjectStore.new
         schema = make_rg2_schema
-        cfg = Querious::Tiered::TieredConfig.new(
+        cfg = Colonnade::Tiered::TieredConfig.new(
           table_name: "empty_compact",
           node_id: "n1",
           cold_root: "cloud",
@@ -426,7 +426,7 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
           multi_tenant: true,
           use_manifest: true,
         )
-        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
         begin
           2.times do |i|
             b = make_rg2_batch(schema, pool, [100_i64 + i.to_i64], ["a-#{i}"], ["svc"], ["m"], [1_i64])
@@ -447,9 +447,9 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
 
     it "enforces cold tenant isolation when use_manifest is false and prevents legacy untagged hot-node hijack" do
       with_checked_pool do |pool|
-        store = Querious::IOStore::MemoryObjectStore.new
+        store = Colonnade::IOStore::MemoryObjectStore.new
         schema = make_rg2_schema
-        cfg = Querious::Tiered::TieredConfig.new(
+        cfg = Colonnade::Tiered::TieredConfig.new(
           table_name: "legacy_mt",
           node_id: "n1",
           cold_root: "cloud",
@@ -457,8 +457,8 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
           multi_tenant: true,
           use_manifest: false,
         )
-        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         session.register_table("ta", tbl.for_tenant("tenant-a"))
         session.register_table("tb", tbl.for_tenant("tenant-b"))
         begin
@@ -497,17 +497,17 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
 
     it "resets deleted count on CAS retry in delete_where_predicate, avoids cross-partition snapshot skew in TieredScanExec, and sorts cold batches with hoisted comparators" do
       with_checked_pool do |pool|
-        inner = Querious::IOStore::MemoryObjectStore.new
+        inner = Colonnade::IOStore::MemoryObjectStore.new
         store = FaultInjectingObjectStore.new(inner)
         schema = make_rg2_schema
-        cfg = Querious::Tiered::TieredConfig.new(
+        cfg = Colonnade::Tiered::TieredConfig.new(
           table_name: "cas_scan_sort",
           node_id: "n1",
           cold_root: "cloud",
           time_column: "ts",
           sort_columns: ["service", "ts"],
         )
-        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
         begin
           # 1. Multi-column hoisted sort verification (out-of-order rows + NULLS)
           b_unsorted = make_rg2_batch(
@@ -524,14 +524,14 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
           tbl.flush_to_cold(pool).should eq(4_i64)
 
           # Verify cold file is sorted by (service, ts)
-          ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
-          sorted_batches = tbl.scan(nil, [] of Querious::LogicalExpr, nil).execute(0, ctx).collect_batches
+          ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          sorted_batches = tbl.scan(nil, [] of Colonnade::LogicalExpr, nil).execute(0, ctx).collect_batches
           rg2_collect_str(sorted_batches, "trace_id").should eq(["t-a1", "t-a2", "t-z1", "t-z3"])
           sorted_batches.each(&.release)
 
           # 2. CAS retry during delete_where_predicate must NOT double-count deleted rows!
           store.fail_put_if_absent_once = true
-          deleted = tbl.delete_where_predicate(pool, Querious.col("body").eq("pii"))
+          deleted = tbl.delete_where_predicate(pool, Colonnade.col("body").eq("pii"))
           deleted.should eq(2_i64)
 
           # 3. Cross-partition snapshot consistency in TieredScanExec#execute
@@ -546,7 +546,7 @@ describe "Release-Gate RG2 Tiered Storage Regression Specs" do
           tbl.append(bh)
           bh.release
 
-          plan = tbl.scan(nil, [] of Querious::LogicalExpr, nil).with_target_partitions(4)
+          plan = tbl.scan(nil, [] of Colonnade::LogicalExpr, nil).with_target_partitions(4)
           plan.output_partitioning.partition_count.should eq(4)
 
           # Execute partition 0 FIRST, then mutate table (flush hot -> cold + compact) BEFORE partitions 1..3 execute!

@@ -85,8 +85,8 @@ private def collect_float64s(batches : Array(Arrow::RecordBatch), col : String) 
   out
 end
 
-private def exec_plan_collect(plan : Querious::ExecutionPlan, pool : Arrow::MemoryPool) : Array(Arrow::RecordBatch)
-  ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+private def exec_plan_collect(plan : Colonnade::ExecutionPlan, pool : Arrow::MemoryPool) : Array(Arrow::RecordBatch)
+  ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
   plan.execute(0, ctx).collect_batches
 end
 
@@ -94,19 +94,19 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
   describe "Point-in-Time Recovery (PITR) & Manifest Snapshots" do
     it "tracks v1/v2/v3 snapshots, supports scan_at_version, scan_at_time, monotonic restore_to_version, and pitr_retention GC protection" do
       with_checked_pool do |pool|
-        store = Querious::IOStore::MemoryObjectStore.new
+        store = Colonnade::IOStore::MemoryObjectStore.new
         schema = make_pitr_schema
-        cfg = Querious::Tiered::TieredConfig.new(
+        cfg = Colonnade::Tiered::TieredConfig.new(
           table_name: "pitr_events",
           cold_root: "data",
           time_column: "ts",
           bloom_columns: ["service"],
           trigram_columns: ["body"],
-          cold_format: Querious::Tiered::ColdFormat::Parquet,
+          cold_format: Colonnade::Tiered::ColdFormat::Parquet,
           pitr_retention: 1.hour,
         )
-        tbl = Querious::Tiered::TieredTable.new(schema, store, cfg)
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         session.register_table("pitr_events", tbl)
 
         begin
@@ -154,7 +154,7 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
           (snaps[1].created_at_ns <= snaps[2].created_at_ns).should be_true
 
           # JSON round-trip check for ManifestSnapshotInfo
-          roundtripped_info = Querious::Tiered::ManifestSnapshotInfo.from_json(snaps[0].to_json)
+          roundtripped_info = Colonnade::Tiered::ManifestSnapshotInfo.from_json(snaps[0].to_json)
           roundtripped_info.version.should eq(1_i64)
           roundtripped_info.total_rows.should eq(2_i64)
 
@@ -170,7 +170,7 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
 
           # scan_at_version with projection + filter works cleanly
           v2_filt = exec_plan_collect(
-            tbl.scan_at_version(2_i64, projection: [0, 3], filters: [Querious.col("service").eq("auth")] of Querious::LogicalExpr, pool: pool),
+            tbl.scan_at_version(2_i64, projection: [0, 3], filters: [Colonnade.col("service").eq("auth")] of Colonnade::LogicalExpr, pool: pool),
             pool,
           )
           collect_nullable_int64s(v2_filt, "ts").compact.sort.should eq([100_i64, 400_i64])
@@ -207,7 +207,7 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
           v1_file_path = tbl.manifest_store.load_version(1_i64).not_nil!.files[0].path
           # Inject a pending_delete targeting v1's file to verify restore protects it!
           tbl.manifest_store.commit do |cur|
-            cur.pending_deletes << Querious::Tiered::PendingDeleteEntry.new(
+            cur.pending_deletes << Colonnade::Tiered::PendingDeleteEntry.new(
               paths: [v1_file_path, "dummy/orphan.parquet"],
               delete_after_ns: 0_i64,
             )
@@ -245,23 +245,23 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
   describe "Portable Cross-Store Backup & Restore" do
     it "exports live files + sidecars to a second ObjectStore and restores 100% identical SQL results" do
       with_checked_pool do |pool|
-        src_store = Querious::IOStore::MemoryObjectStore.new
-        backup_store = Querious::IOStore::MemoryObjectStore.new
-        dst_store = Querious::IOStore::MemoryObjectStore.new
+        src_store = Colonnade::IOStore::MemoryObjectStore.new
+        backup_store = Colonnade::IOStore::MemoryObjectStore.new
+        dst_store = Colonnade::IOStore::MemoryObjectStore.new
 
         schema = make_pitr_schema
-        cfg = Querious::Tiered::TieredConfig.new(
+        cfg = Colonnade::Tiered::TieredConfig.new(
           table_name: "prod_logs",
           cold_root: "warehouse",
           time_column: "ts",
           bloom_columns: ["service"],
           trigram_columns: ["body"],
           fts_columns: ["body"],
-          cold_format: Querious::Tiered::ColdFormat::Vortex,
+          cold_format: Colonnade::Tiered::ColdFormat::Vortex,
         )
 
-        src_tbl = Querious::Tiered::TieredTable.new(schema, src_store, cfg)
-        dst_tbl = Querious::Tiered::TieredTable.new(schema, dst_store, cfg)
+        src_tbl = Colonnade::Tiered::TieredTable.new(schema, src_store, cfg)
+        dst_tbl = Colonnade::Tiered::TieredTable.new(schema, dst_store, cfg)
 
         begin
           b1 = make_pitr_batch(schema, pool, [10_i64, 20_i64, 30_i64], ["api", "db", "api"], ["request ok", "timeout error", "cache hit"], [200_i64, 504_i64, 200_i64])
@@ -275,7 +275,7 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
           src_tbl.flush_to_cold(pool).should eq(2_i64)
 
           # Delete one row via GDPR predicate so deletion vector is preserved in backup
-          src_tbl.delete_where_predicate(pool, Querious.col("ts").eq(20_i64)).should eq(1_i64)
+          src_tbl.delete_where_predicate(pool, Colonnade.col("ts").eq(20_i64)).should eq(1_i64)
 
           # Export backup to backup_store
           bundle = src_tbl.export_backup(backup_store, "backups/2026-12-17")
@@ -294,9 +294,9 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
           restored_manifest.files.size.should eq(2)
 
           # Compare full SQL query across original and restored tables
-          src_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          src_session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
           src_session.register_table("prod_logs", src_tbl)
-          dst_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          dst_session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
           dst_session.register_table("prod_logs", dst_tbl)
 
           orig_res = src_session.collect(src_session.sql("SELECT ts, service, body, status FROM prod_logs ORDER BY ts"))
@@ -330,16 +330,16 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
 
   describe "Transparent Cold Schema Evolution (Parquet & Vortex)" do
     [
-      {"Parquet", Querious::Tiered::ColdFormat::Parquet},
-      {"Vortex", Querious::Tiered::ColdFormat::Vortex},
+      {"Parquet", Colonnade::Tiered::ColdFormat::Parquet},
+      {"Vortex", Colonnade::Tiered::ColdFormat::Vortex},
     ].each do |fmt_name, cold_fmt|
       it "reads evolved V2 schema over V1+V2 #{fmt_name} cold files (added, reordered, dropped, widened columns + filters + compaction) with zero leaks" do
         with_checked_pool do |pool|
-          store = Querious::IOStore::MemoryObjectStore.new
+          store = Colonnade::IOStore::MemoryObjectStore.new
           v1_schema = make_v1_evo_schema
           v2_schema = make_v2_evo_schema
 
-          cfg = Querious::Tiered::TieredConfig.new(
+          cfg = Colonnade::Tiered::TieredConfig.new(
             table_name: "otel_spans",
             cold_root: "telemetry",
             time_column: "ts",
@@ -348,7 +348,7 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
           )
 
           # 1. Write & flush V1 cold file with schema (ts, service, status: Int32, legacy_col, score: Float32)
-          tbl_v1 = Querious::Tiered::TieredTable.new(v1_schema, store, cfg)
+          tbl_v1 = Colonnade::Tiered::TieredTable.new(v1_schema, store, cfg)
           begin
             v1_batch = Arrow::RecordBatch.new(v1_schema, [
               Arrow::Int64Array.from_values([1_000_i64, 2_000_i64], pool: pool, data_type: v1_schema[0].data_type),
@@ -367,8 +367,8 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
           # 2. Reopen TieredTable with evolved V2 schema:
           #    (ts, status: Int64 [reordered+widened], service [reordered], new_str_col [added], new_int_col [added], score: Float64 [widened])
           #    with legacy_col dropped!
-          tbl_v2 = Querious::Tiered::TieredTable.new(v2_schema, store, cfg)
-          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+          tbl_v2 = Colonnade::Tiered::TieredTable.new(v2_schema, store, cfg)
+          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
           session.register_table("otel_spans", tbl_v2)
 
           begin
@@ -434,7 +434,7 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
             by_or.each(&.release)
 
             # 10. Direct TableProvider scan with projection + filter on missing column (no crash!)
-            direct_plan = tbl_v2.scan([0, 3], [Querious.col("new_str_col").eq("beta")] of Querious::LogicalExpr, nil)
+            direct_plan = tbl_v2.scan([0, 3], [Colonnade.col("new_str_col").eq("beta")] of Colonnade::LogicalExpr, nil)
             direct_batches = exec_plan_collect(direct_plan, pool)
             # V1 file is skipped with zero I/O; V2 file returns rows matching/unpruned cleanly
             direct_batches.sum(&.row_count).should be >= 1
@@ -461,12 +461,12 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
         dir = File.tempname("tiered-live-evolve")
         Dir.mkdir_p(dir)
         begin
-          store = Querious::IOStore::LocalObjectStore.new(dir)
-          cfg = Querious::Tiered::TieredConfig.new(
+          store = Colonnade::IOStore::LocalObjectStore.new(dir)
+          cfg = Colonnade::Tiered::TieredConfig.new(
             table_name: "live_spans",
             cold_root: "cold",
             time_column: "ts",
-            cold_format: Querious::Tiered::ColdFormat::Vortex,
+            cold_format: Colonnade::Tiered::ColdFormat::Vortex,
             use_manifest: true,
           )
           ts_dt = Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC")
@@ -480,7 +480,7 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
             Arrow::Field.new("tenant.id", Arrow::DataType.utf8_view, nullable: true),
           ])
 
-          tbl = Querious::Tiered::TieredTable.new(schema_v1, store, cfg, auto_flush_pool: pool)
+          tbl = Colonnade::Tiered::TieredTable.new(schema_v1, store, cfg, auto_flush_pool: pool)
           begin
             # Batch 1 flushed to cold under V1
             b1 = Arrow::RecordBatch.new(schema_v1, [
@@ -509,7 +509,7 @@ describe "Group 3: PITR, Portable Backup/Restore, and Cold Schema Evolution" do
             tbl.append(b3, wal_seq: 3_u64)
             b3.release
 
-            session = Querious::Session.new(runtime_env: Querious::RuntimeEnv.new(memory_pool: pool))
+            session = Colonnade::Session.new(runtime_env: Colonnade::RuntimeEnv.new(memory_pool: pool))
             session.register_table("live_spans", tbl)
 
             all_res = session.collect(session.sql(%(SELECT ts, "tenant.id" AS tid FROM live_spans ORDER BY ts)))

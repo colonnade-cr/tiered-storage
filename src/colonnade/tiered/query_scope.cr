@@ -1,34 +1,34 @@
 require "arrow-parquet"
 
-module Querious
+module Colonnade
   # Generalized hot/cold tiered columnar storage engine combining an in-memory
   # `BatchChain` hot tier, durable `ObjectWal`, transactional `TableManifest`,
   # and immutable cold Parquet/Vortex files with co-located Bloom/Trigram
   # (`CompanionIndex`) and BM25 full-text skip indexes.
   #
   # ```
-  # require "querious-tiered-storage"
+  # require "colonnade-tiered-storage"
   #
   # store = IOStore::MemoryObjectStore.new
   # schema = Arrow::Schema.new([
   #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
   #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
   # ])
-  # config = Querious::Tiered::TieredConfig.new(
+  # config = Colonnade::Tiered::TieredConfig.new(
   #   table_name: "logs",
   #   cold_root: "logs",
   #   time_column: "ts",
   #   bloom_columns: ["service"],
   # )
-  # table = Querious::Tiered::TieredTable.new(schema, store, config)
+  # table = Colonnade::Tiered::TieredTable.new(schema, store, config)
   # table.release
   # ```
   module Tiered
     # Controls which storage tiers a query scans.
     #
     # ```
-    # hot_view = table.scoped(Querious::Tiered::QueryScope::HotOnly)
-    # cold_view = table.scoped(Querious::Tiered::QueryScope::ColdOnly)
+    # hot_view = table.scoped(Colonnade::Tiered::QueryScope::HotOnly)
+    # cold_view = table.scoped(Colonnade::Tiered::QueryScope::ColdOnly)
     # ```
     enum QueryScope : UInt8
       # Scan both the in-memory hot `BatchChain` and immutable cold files.
@@ -114,12 +114,12 @@ module Querious
     # `S3ObjectStore`) object stores uniformly.
     #
     # ```
-    # key = Querious::Tiered::StorePaths.join("logs", "node-1", "cold")
+    # key = Colonnade::Tiered::StorePaths.join("logs", "node-1", "cold")
     # key # => "logs/node-1/cold"
     #
     # store = IOStore::MemoryObjectStore.new
     # store.put("logs/a.parquet", Bytes[1])
-    # Querious::Tiered::StorePaths.list_recursive(store, "logs/") # => ["logs/a.parquet"]
+    # Colonnade::Tiered::StorePaths.list_recursive(store, "logs/") # => ["logs/a.parquet"]
     # ```
     module StorePaths
       extend self

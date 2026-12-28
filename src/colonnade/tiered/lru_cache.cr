@@ -1,6 +1,6 @@
 require "lru-cache"
 
-module Querious
+module Colonnade
   module Tiered
     # Thread-safe bounded LRU cache delegated to `::LruCache::Cache`.
     #
@@ -8,7 +8,7 @@ module Querious
     # caching of absent `.cidx`/`.fts` sidecars) via `#fetch_if_present`.
     #
     # ```
-    # cache = Querious::Tiered::LruCache(String, String?).new(max_entries: 128)
+    # cache = Colonnade::Tiered::LruCache(String, String?).new(max_entries: 128)
     # cache.put("part-0001.cidx", nil)
     #
     # found, value = cache.fetch_if_present("part-0001.cidx")

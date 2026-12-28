@@ -1,10 +1,10 @@
 require "sync"
-require "querious-bloom"
+require "colonnade-bloom"
 require "arrow-parquet"
 require "./manifest"
 require "./companion_index"
 
-module Querious
+module Colonnade
   module Tiered
     # A single immutable hot-tier batch entry inside `BatchChain`.
     #
@@ -24,7 +24,7 @@ module Querious
     # schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
     # batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)] of Arrow::ColumnArray)
     #
-    # node = Querious::Tiered::ChainNode.new(batch, wal_seq: 1_u64)
+    # node = Colonnade::Tiered::ChainNode.new(batch, wal_seq: 1_u64)
     # node.column_stat(0).try(&.max_i64) # => 2_i64
     # node.release
     # ```
@@ -77,7 +77,7 @@ module Querious
       @stats_mask = Atomic(UInt64).new(0_u64)
       @col_stats : Array(ColumnStatSummary?)? = nil
       @sbbf_mask = Atomic(UInt64).new(0_u64)
-      @sbbf_filters : Array(Querious::Bloom::SplitBlockBloomFilter?)? = nil
+      @sbbf_filters : Array(Colonnade::Bloom::SplitBlockBloomFilter?)? = nil
       @sbbf_built : Array(Bool)? = nil
       @dict_mask = Atomic(UInt64).new(0_u64)
       @dict_cache : Array(Arrow::DictionaryArray?)? = nil
@@ -157,7 +157,7 @@ module Querious
       # Returns (building and caching lazily if needed) the cache-line-aligned
       # `SplitBlockBloomFilter` for column `col_idx`. Lock-free O(1) fast path
       # for columns 0..63 once built.
-      def ensure_sbbf(col_idx : Int32) : Querious::Bloom::SplitBlockBloomFilter?
+      def ensure_sbbf(col_idx : Int32) : Colonnade::Bloom::SplitBlockBloomFilter?
         ncols = @batch.column_count
         return nil if col_idx < 0 || col_idx >= ncols
 
@@ -169,15 +169,15 @@ module Querious
 
         @meta_mutex.synchronize do
           built = (@sbbf_built ||= Array(Bool).new(ncols, false))
-          arr = (@sbbf_filters ||= Array(Querious::Bloom::SplitBlockBloomFilter?).new(ncols, nil))
+          arr = (@sbbf_filters ||= Array(Colonnade::Bloom::SplitBlockBloomFilter?).new(ncols, nil))
           return arr[col_idx] if built[col_idx]
 
           col = @batch[col_idx]
           kind = CompanionIndex::SbbfValueKind.for_column(col)
-          sbbf : Querious::Bloom::SplitBlockBloomFilter? = nil
+          sbbf : Colonnade::Bloom::SplitBlockBloomFilter? = nil
           unless kind.unknown?
             ndv = Math.max(@batch.row_count.to_i64, 64_i64)
-            bf = Querious::Bloom::SplitBlockBloomFilter.for_expected_ndv(ndv, CompanionIndex::DEFAULT_SBBF_FPP)
+            bf = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(ndv, CompanionIndex::DEFAULT_SBBF_FPP)
             bf.insert_column(col, @batch.selection)
             sbbf = bf
           end
@@ -221,7 +221,7 @@ module Querious
           if utf8 = col.as?(Arrow::Utf8ViewArray)
             encoded = begin
               self.class.try_encode_dict_utf8(utf8, pool)
-            rescue Querious::MemoryLimitError
+            rescue Colonnade::MemoryLimitError
               # Do not mark permanently ineligible on a transient query pool limit.
               return nil
             end
@@ -292,7 +292,7 @@ module Querious
           if utf8 = @batch[col_idx].as?(Arrow::Utf8ViewArray)
             encoded = begin
               self.class.try_encode_dict_utf8(utf8, pool)
-            rescue Querious::MemoryLimitError
+            rescue Colonnade::MemoryLimitError
               return
             end
 
@@ -368,7 +368,7 @@ module Querious
                  else
                    data_bufs_ptr[vp.value.buffer_index].data_ptr + vp.value.buffer_offset
                  end
-          h = Querious::Bloom::Hasher.xxh64_bytes(sptr, slen)
+          h = Colonnade::Bloom::Hasher.xxh64_bytes(sptr, slen)
           h = 1_u64 if h == 0_u64
           slot = (h & 127_u64).to_i32
           loop do
@@ -425,7 +425,7 @@ module Querious
                    else
                      data_bufs_ptr[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
                    end
-            h = Querious::Bloom::Hasher.xxh64_bytes(sptr, slen)
+            h = Colonnade::Bloom::Hasher.xxh64_bytes(sptr, slen)
 
             slot = (h & mask.to_u64).to_i32
             loop do
@@ -568,8 +568,8 @@ module Querious
     # soundness (never false-negative prunes on nulls, `SelectionVector`s, or `OR`).
     #
     # ```
-    # filter = Querious::Tiered::HotNodeFilter.compile(
-    #   [Querious::Expr.col("service").eq(Querious::Expr.lit("api"))],
+    # filter = Colonnade::Tiered::HotNodeFilter.compile(
+    #   [Colonnade::Expr.col("service").eq(Colonnade::Expr.lit("api"))],
     #   schema,
     #   bloom_col_indices: [1],
     # )
@@ -1063,61 +1063,61 @@ module Querious
         case eff.kind
         when .utf8_view?
           if s = raw.as?(String)
-            {Querious::Bloom::Hasher.hash_string(s), false, true}
+            {Colonnade::Bloom::Hasher.hash_string(s), false, true}
           else
             {nil, false, false}
           end
         when .binary_view?
           if b = raw.as?(Bytes)
-            {Querious::Bloom::Hasher.hash_slice(b), false, true}
+            {Colonnade::Bloom::Hasher.hash_slice(b), false, true}
           elsif s = raw.as?(String)
-            {Querious::Bloom::Hasher.hash_string(s), false, true}
+            {Colonnade::Bloom::Hasher.hash_string(s), false, true}
           else
             {nil, false, false}
           end
         when .int64?, .timestamp?, .duration?
           case raw
           when Int64, Int32, Int16, Int8
-            {Querious::Bloom::Hasher.hash_i64(raw.to_i64), false, true}
+            {Colonnade::Bloom::Hasher.hash_i64(raw.to_i64), false, true}
           when UInt64
-            raw <= Int64::MAX.to_u64 ? {Querious::Bloom::Hasher.hash_i64(raw.to_i64), false, true} : {nil, true, true}
+            raw <= Int64::MAX.to_u64 ? {Colonnade::Bloom::Hasher.hash_i64(raw.to_i64), false, true} : {nil, true, true}
           when UInt32, UInt16, UInt8
-            {Querious::Bloom::Hasher.hash_i64(raw.to_i64), false, true}
+            {Colonnade::Bloom::Hasher.hash_i64(raw.to_i64), false, true}
           else
             {nil, false, false}
           end
         when .int32?, .int16?, .int8?, .date32?
           case raw
           when Int32, Int16, Int8
-            {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true}
+            {Colonnade::Bloom::Hasher.hash_i32(raw.to_i32), false, true}
           when Int64
-            (raw >= Int32::MIN && raw <= Int32::MAX) ? {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true} : {nil, true, true}
+            (raw >= Int32::MIN && raw <= Int32::MAX) ? {Colonnade::Bloom::Hasher.hash_i32(raw.to_i32), false, true} : {nil, true, true}
           when UInt64
-            raw <= Int32::MAX.to_u64 ? {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true} : {nil, true, true}
+            raw <= Int32::MAX.to_u64 ? {Colonnade::Bloom::Hasher.hash_i32(raw.to_i32), false, true} : {nil, true, true}
           when UInt32
-            raw <= Int32::MAX.to_u32 ? {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true} : {nil, true, true}
+            raw <= Int32::MAX.to_u32 ? {Colonnade::Bloom::Hasher.hash_i32(raw.to_i32), false, true} : {nil, true, true}
           when UInt16, UInt8
-            {Querious::Bloom::Hasher.hash_i32(raw.to_i32), false, true}
+            {Colonnade::Bloom::Hasher.hash_i32(raw.to_i32), false, true}
           else
             {nil, false, false}
           end
         when .uint64?
           case raw
           when UInt64, UInt32, UInt16, UInt8
-            {Querious::Bloom::Hasher.hash_u64(raw.to_u64), false, true}
+            {Colonnade::Bloom::Hasher.hash_u64(raw.to_u64), false, true}
           when Int64, Int32, Int16, Int8
-            raw >= 0 ? {Querious::Bloom::Hasher.hash_u64(raw.to_u64), false, true} : {nil, true, true}
+            raw >= 0 ? {Colonnade::Bloom::Hasher.hash_u64(raw.to_u64), false, true} : {nil, true, true}
           else
             {nil, false, false}
           end
         when .uint32?, .uint16?, .uint8?
           case raw
           when UInt32, UInt16, UInt8
-            {Querious::Bloom::Hasher.hash_u32(raw.to_u32), false, true}
+            {Colonnade::Bloom::Hasher.hash_u32(raw.to_u32), false, true}
           when UInt64
-            raw <= UInt32::MAX.to_u64 ? {Querious::Bloom::Hasher.hash_u32(raw.to_u32), false, true} : {nil, true, true}
+            raw <= UInt32::MAX.to_u64 ? {Colonnade::Bloom::Hasher.hash_u32(raw.to_u32), false, true} : {nil, true, true}
           when Int64, Int32, Int16, Int8
-            (raw >= 0 && raw.to_i64 <= UInt32::MAX.to_i64) ? {Querious::Bloom::Hasher.hash_u32(raw.to_u32), false, true} : {nil, true, true}
+            (raw >= 0 && raw.to_i64 <= UInt32::MAX.to_i64) ? {Colonnade::Bloom::Hasher.hash_u32(raw.to_u32), false, true} : {nil, true, true}
           else
             {nil, false, false}
           end
@@ -1126,7 +1126,7 @@ module Querious
           when Float64, Float32, Int64, Int32, Int16, Int8, UInt64, UInt32, UInt16, UInt8
             f = raw.to_f64
             # Skip NaN and +/-0.0 (IEEE -0.0 == +0.0 have distinct bit patterns).
-            (f.nan? || f == 0.0) ? {nil, false, false} : {Querious::Bloom::Hasher.hash_f64(f), false, true}
+            (f.nan? || f == 0.0) ? {nil, false, false} : {Colonnade::Bloom::Hasher.hash_f64(f), false, true}
           else
             {nil, false, false}
           end
@@ -1134,13 +1134,13 @@ module Querious
           case raw
           when Float64, Float32, Int64, Int32, Int16, Int8, UInt64, UInt32, UInt16, UInt8
             f = raw.to_f32
-            (f.nan? || f == 0.0_f32) ? {nil, false, false} : {Querious::Bloom::Hasher.hash_f32(f), false, true}
+            (f.nan? || f == 0.0_f32) ? {nil, false, false} : {Colonnade::Bloom::Hasher.hash_f32(f), false, true}
           else
             {nil, false, false}
           end
         when .boolean?
           if b = raw.as?(Bool)
-            {Querious::Bloom::Hasher.hash_value(b), false, true}
+            {Colonnade::Bloom::Hasher.hash_value(b), false, true}
           else
             {nil, false, false}
           end
@@ -1168,7 +1168,7 @@ module Querious
     #   Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
     #   Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
     # ])
-    # chain = Querious::Tiered::BatchChain.new(schema, bloom_columns: ["service"])
+    # chain = Colonnade::Tiered::BatchChain.new(schema, bloom_columns: ["service"])
     #
     # batch = Arrow::RecordBatch.new(schema, [
     #   Arrow::Int64Array.from_values([100_i64, 200_i64], pool: pool),
@@ -1770,7 +1770,7 @@ module Querious
     # unyielded handles in `BatchChainStream#close`.
     #
     # ```
-    # plan = Querious::Tiered::BatchChainScanExec.new(chain, projection: [0])
+    # plan = Colonnade::Tiered::BatchChainScanExec.new(chain, projection: [0])
     # stream = plan.execute(0, ctx)
     # stream.each_batch do |batch|
     #   batch.release

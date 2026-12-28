@@ -1,7 +1,7 @@
-require "querious-engine"
+require "colonnade-engine"
 require "arrow-vortex"
 
-module Querious
+module Colonnade
   module Tiered
     # Self-contained schema evolution helper for aligning cold Parquet & Vortex
     # files written under older schemas to a table's current (evolved) schema.
@@ -27,14 +27,14 @@ module Querious
     #   Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
     # ])
     #
-    # file_proj, col_map = Querious::Tiered::TieredSchemaEvolution.plan_projection(old_schema, new_schema)
+    # file_proj, col_map = Colonnade::Tiered::TieredSchemaEvolution.plan_projection(old_schema, new_schema)
     # file_proj # => [0]
     # col_map   # => [0, nil]
     #
     # batch = Arrow::RecordBatch.new(old_schema, [
     #   Arrow::Int32Array.from_values([1, 2], pool: pool),
     # ] of Arrow::ColumnArray)
-    # aligned = Querious::Tiered::TieredSchemaEvolution.align_batch(batch, new_schema, pool, col_map)
+    # aligned = Colonnade::Tiered::TieredSchemaEvolution.align_batch(batch, new_schema, pool, col_map)
     # aligned.schema.names # => ["id", "region"]
     # aligned.release
     # batch.release
