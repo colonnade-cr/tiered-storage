@@ -1,16 +1,16 @@
-name: colonnade-tiered-storage
+name: queryflow-tiered-storage
 version: 0.1.0
 authors:
   - Stephen Belanger
 description: |
   Generalized hot/cold tiered columnar storage engine (BatchChain hot tier, ObjectStore WAL,
   per-node prefixed cold Parquet + co-located Bloom/Trigram companion skip indexes,
-  QueryScope routing, write-then-evict flush, compaction, and retention) for Colonnade.
+  QueryScope routing, write-then-evict flush, compaction, and retention) for QueryFlow.
 crystal: '>= 1.22.0'
 license: MIT
 dependencies:
-  colonnade-bloom:
-    github: colonnade-cr/bloom
+  queryflow-bloom:
+    github: queryflow-cr/bloom
     branch: main
   arrow-parquet:
     github: arrow-cr/arrow-parquet
@@ -18,8 +18,8 @@ dependencies:
   arrow-vortex:
     github: arrow-cr/arrow-vortex
     version: ~> 1.0.0
-  colonnade-search:
-    github: colonnade-cr/search
+  queryflow-search:
+    github: queryflow-cr/search
     branch: main
   lru-cache:
     github: algo-cr/lru-cache

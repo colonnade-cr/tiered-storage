@@ -2,11 +2,11 @@ require "digest/crc32"
 require "sync"
 require "./query_scope"
 
-module Colonnade
+module QueryFlow
   module Tiered
     # On-disk wire format for `ObjectWal` segments and watermark files.
     enum WalFormat : UInt8
-      # Native Colonnade framed WAL (`QWAL` magic + CRC32 + ASCII `watermark.txt`).
+      # Native QueryFlow framed WAL (`QWAL` magic + CRC32 + ASCII `watermark.txt`).
       Qwal
       # Swift/Rust Sequins wire-compatible WAL (`[u64 LE len][bincode WalEntry][optional CRC32]`
       # in `segment_{8-digit}.wal` + 8-byte raw LE `u64` `watermark`).
@@ -16,7 +16,7 @@ module Colonnade
     # A single verified write-ahead log entry returned by `ObjectWal#replay`.
     #
     # ```
-    # entry = Colonnade::Tiered::WalEntry.new(
+    # entry = QueryFlow::Tiered::WalEntry.new(
     #   seq: 1_u64,
     #   tag: "logs",
     #   timestamp_ns: 1_700_000_000_000_000_000_i64,
@@ -67,12 +67,12 @@ module Colonnade
     #
     # ```
     # store = IOStore::MemoryObjectStore.new
-    # wal = Colonnade::Tiered::ObjectWal.new(store, node_id: "node-1", root: "logs")
+    # wal = QueryFlow::Tiered::ObjectWal.new(store, node_id: "node-1", root: "logs")
     #
     # seq = wal.append("logs", "event-1".to_slice, tenant_id: "acme")
     # wal.sync
     #
-    # replayed = [] of Colonnade::Tiered::WalEntry
+    # replayed = [] of QueryFlow::Tiered::WalEntry
     # wal.replay(after_seq: 0_u64) { |entry| replayed << entry }
     # replayed.first.seq # => seq
     #

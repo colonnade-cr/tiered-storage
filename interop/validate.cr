@@ -1,6 +1,6 @@
 require "file_utils"
 require "json"
-require "../src/colonnade-tiered-storage"
+require "../src/queryflow-tiered-storage"
 
 module TieredStorageInteropValidator
   extend self
@@ -168,9 +168,9 @@ module TieredStorageInteropValidator
     out
   end
 
-  private def query_all_rows(tbl : Colonnade::Tiered::TieredTable, pool : Arrow::MemoryPool) : Array(RefRow)
-    ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-    plan = tbl.scan(nil, [] of Colonnade::LogicalExpr, nil)
+  private def query_all_rows(tbl : QueryFlow::Tiered::TieredTable, pool : Arrow::MemoryPool) : Array(RefRow)
+    ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+    plan = tbl.scan(nil, [] of QueryFlow::LogicalExpr, nil)
     batches = plan.execute(0, ctx).collect_batches
     begin
       extract_rows(batches)
@@ -180,11 +180,11 @@ module TieredStorageInteropValidator
   end
 
   private def query_version_rows(
-    tbl : Colonnade::Tiered::TieredTable,
+    tbl : QueryFlow::Tiered::TieredTable,
     version : Int64,
     pool : Arrow::MemoryPool,
   ) : Array(RefRow)
-    ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+    ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
     plan = tbl.scan_at_version(version, pool: pool)
     batches = plan.execute(0, ctx).collect_batches
     begin
@@ -290,18 +290,18 @@ module TieredStorageInteropValidator
 
   # Verify .cidx companion index zero-false-negatives and absent-sentinel pruning for a cold file.
   private def verify_cidx_file!(
-    tbl : Colonnade::Tiered::TieredTable,
-    store : Colonnade::IOStore::LocalObjectStore,
+    tbl : QueryFlow::Tiered::TieredTable,
+    store : QueryFlow::IOStore::LocalObjectStore,
     cold_path : String,
     expected_rows : Array(RefRow),
     context : String,
   ) : Nil
-    cidx_path = Colonnade::Tiered::TieredTable.cidx_path_for(cold_path)
+    cidx_path = QueryFlow::Tiered::TieredTable.cidx_path_for(cold_path)
     raw = store.get(cidx_path)
     assert!(raw.size >= 6, "#{context}: .cidx too small")
-    assert!(raw[0, 4] == Colonnade::Tiered::CompanionIndex::MAGIC, "#{context}: .cidx bad magic")
+    assert!(raw[0, 4] == QueryFlow::Tiered::CompanionIndex::MAGIC, "#{context}: .cidx bad magic")
     ver = IO::ByteFormat::LittleEndian.decode(UInt16, raw[4, 2])
-    assert!(ver == Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V4, "#{context}: expected .cidx v4, got v#{ver}")
+    assert!(ver == QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V4, "#{context}: expected .cidx v4, got v#{ver}")
 
     cidx = tbl.load_companion_index(cold_path) || fail!("#{context}: failed to load companion index for #{cold_path}")
     assert!(cidx.row_count == expected_rows.size.to_i64, "#{context}: cidx.row_count=#{cidx.row_count} != #{expected_rows.size}")
@@ -313,10 +313,10 @@ module TieredStorageInteropValidator
       assert!(cidx.max_time_ns == exp_max, "#{context}: cidx.max_time_ns=#{cidx.max_time_ns} != #{exp_max}")
 
       # Time range pruning checks
-      assert!(!cidx.prune?([Colonnade.col("ts").eq(exp_min)] of Colonnade::LogicalExpr), "#{context}: false negative on min_ts")
-      assert!(!cidx.prune?([Colonnade.col("ts").eq(exp_max)] of Colonnade::LogicalExpr), "#{context}: false negative on max_ts")
-      assert!(cidx.prune?([Colonnade.col("ts") > exp_max] of Colonnade::LogicalExpr), "#{context}: failed to prune ts > max_ts")
-      assert!(cidx.prune?([Colonnade.col("ts") < exp_min] of Colonnade::LogicalExpr), "#{context}: failed to prune ts < min_ts")
+      assert!(!cidx.prune?([QueryFlow.col("ts").eq(exp_min)] of QueryFlow::LogicalExpr), "#{context}: false negative on min_ts")
+      assert!(!cidx.prune?([QueryFlow.col("ts").eq(exp_max)] of QueryFlow::LogicalExpr), "#{context}: false negative on max_ts")
+      assert!(cidx.prune?([QueryFlow.col("ts") > exp_max] of QueryFlow::LogicalExpr), "#{context}: failed to prune ts > max_ts")
+      assert!(cidx.prune?([QueryFlow.col("ts") < exp_min] of QueryFlow::LogicalExpr), "#{context}: failed to prune ts < min_ts")
     end
 
     # ZERO FALSE NEGATIVES across EVERY present row!
@@ -324,7 +324,7 @@ module TieredStorageInteropValidator
       assert!(cidx.might_contain?("trace_id", r.trace_id), "#{context}: FALSE NEGATIVE in SBBF for trace_id=#{r.trace_id}")
       assert!(cidx.might_contain?("service", r.service), "#{context}: FALSE NEGATIVE in SBBF for service=#{r.service}")
       assert!(cidx.might_contain?("status", r.status), "#{context}: FALSE NEGATIVE in SBBF for status=#{r.status}")
-      assert!(!cidx.prune?([Colonnade.col("trace_id").eq(r.trace_id)] of Colonnade::LogicalExpr), "#{context}: prune? false negative for trace_id=#{r.trace_id}")
+      assert!(!cidx.prune?([QueryFlow.col("trace_id").eq(r.trace_id)] of QueryFlow::LogicalExpr), "#{context}: prune? false negative for trace_id=#{r.trace_id}")
       if body = r.body
         # Pick a substring token from body (>= 3 chars)
         tok = body.split(' ').first
@@ -354,7 +354,7 @@ module TieredStorageInteropValidator
 
     begin
       schema = make_schema
-      cfg = Colonnade::Tiered::TieredConfig.new(
+      cfg = QueryFlow::Tiered::TieredConfig.new(
         table_name: "model_events",
         node_id: "node-a",
         cold_root: "warehouse",
@@ -364,7 +364,7 @@ module TieredStorageInteropValidator
         fts_columns: [] of String,
         write_companion_index: true,
         write_fts_index: false,
-        cold_format: Colonnade::Tiered::ColdFormat::Parquet,
+        cold_format: QueryFlow::Tiered::ColdFormat::Parquet,
         use_manifest: true,
         compaction_bucket_ns: HOUR_NS,
         compaction_grace_period: 1.hour,
@@ -372,8 +372,8 @@ module TieredStorageInteropValidator
         target_cold_file_bytes: 64_i64 * 1024 * 1024,
       )
 
-      store = Colonnade::IOStore::LocalObjectStore.new(cold_dir, durable: false)
-      tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+      store = QueryFlow::IOStore::LocalObjectStore.new(cold_dir, durable: false)
+      tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
 
       rng = Random::PCG32.new(2026_7777_u64)
       next_id = 1_i64
@@ -486,7 +486,7 @@ module TieredStorageInteropValidator
             # Predicate delete across both hot & cold
             svc = SERVICES[rng.rand(SERVICES.size)]
             st = STATUSES[rng.rand(STATUSES.size)]
-            pred = Colonnade.col("service").eq(svc).and(Colonnade.col("status").eq(st))
+            pred = QueryFlow.col("service").eq(svc).and(QueryFlow.col("status").eq(st))
             tbl.delete_where_predicate(pool, pred)
             hot_rows.reject! { |r| r.service == svc && r.status == st }
             cold_files.each_value do |cf|
@@ -561,8 +561,8 @@ module TieredStorageInteropValidator
             do_flush.call("step_#{step}_pre_reopen")
             tbl.release
             store.close
-            store = Colonnade::IOStore::LocalObjectStore.new(cold_dir, durable: false)
-            tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+            store = QueryFlow::IOStore::LocalObjectStore.new(cold_dir, durable: false)
+            tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
             op_counts["reopen"] += 1
           end
 
@@ -602,8 +602,8 @@ module TieredStorageInteropValidator
         # Final close + reopen + verify every surviving cold Parquet file with DuckDB!
         tbl.release
         store.close
-        store = Colonnade::IOStore::LocalObjectStore.new(cold_dir, durable: false)
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+        store = QueryFlow::IOStore::LocalObjectStore.new(cold_dir, durable: false)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
         assert_rows_equal!(query_all_rows(tbl, pool), all_live_rows.call, "final reopened verification")
 
         final_manifest = tbl.latest_manifest(bypass_cache: true) || fail!("Missing final manifest")
@@ -638,7 +638,7 @@ module TieredStorageInteropValidator
       schema = make_schema
       chunk_rows = 128
       total_rows = 640 # 5 chunks of 128 rows each
-      cfg = Colonnade::Tiered::TieredConfig.new(
+      cfg = QueryFlow::Tiered::TieredConfig.new(
         table_name: "chunk_sbbf_events",
         node_id: "node-v4",
         cold_root: "vortex_cold",
@@ -648,13 +648,13 @@ module TieredStorageInteropValidator
         fts_columns: [] of String,
         write_companion_index: true,
         write_fts_index: false,
-        cold_format: Colonnade::Tiered::ColdFormat::Vortex,
-        vortex_options: Colonnade::Vortex::WriterOptions.new(chunk_rows: chunk_rows),
+        cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
+        vortex_options: QueryFlow::Vortex::WriterOptions.new(chunk_rows: chunk_rows),
         use_manifest: true,
       )
 
-      store = Colonnade::IOStore::LocalObjectStore.new(vortex_dir, durable: false)
-      tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+      store = QueryFlow::IOStore::LocalObjectStore.new(vortex_dir, durable: false)
+      tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
       begin
         rows = Array(RefRow).new(total_rows) do |i|
           chunk_idx = i // chunk_rows
@@ -683,10 +683,10 @@ module TieredStorageInteropValidator
         cold_path = manifest.files[0].path
 
         # Inspect raw .cidx header -> MUST be v4 with per-chunk SBBFs!
-        cidx_raw = store.get(Colonnade::Tiered::TieredTable.cidx_path_for(cold_path))
-        assert!(cidx_raw[0, 4] == Colonnade::Tiered::CompanionIndex::MAGIC, "v4 .cidx bad magic")
+        cidx_raw = store.get(QueryFlow::Tiered::TieredTable.cidx_path_for(cold_path))
+        assert!(cidx_raw[0, 4] == QueryFlow::Tiered::CompanionIndex::MAGIC, "v4 .cidx bad magic")
         ver = IO::ByteFormat::LittleEndian.decode(UInt16, cidx_raw[4, 2])
-        assert!(ver == Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V4, "Expected .cidx v4, got v#{ver}")
+        assert!(ver == QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V4, "Expected .cidx v4, got v#{ver}")
 
         cidx = tbl.load_companion_index(cold_path) || fail!("Failed to load v4 .cidx")
         assert!(cidx.has_chunk_sbbfs?, "Expected .cidx v4 has_chunk_sbbfs? == true")
@@ -701,8 +701,8 @@ module TieredStorageInteropValidator
           assert!(cidx.might_contain?("service", r.service), "v4 file SBBF false negative on #{r.service}")
           assert!(cidx.might_contain?("status", r.status), "v4 file SBBF false negative on #{r.status}")
 
-          filter = Colonnade::Tiered::CompanionIndexFilter.compile(
-            [Colonnade.col("trace_id").eq(r.trace_id)] of Colonnade::LogicalExpr,
+          filter = QueryFlow::Tiered::CompanionIndexFilter.compile(
+            [QueryFlow.col("trace_id").eq(r.trace_id)] of QueryFlow::LogicalExpr,
             time_column: "ts",
           )
           matched = cidx.matching_chunks(filter) || fail!("v4 matching_chunks returned nil for trace_id=#{r.trace_id}")
@@ -722,8 +722,8 @@ module TieredStorageInteropValidator
         50.times do |i|
           sentinel = sprintf("v4trace-ABSENT-%06d", i)
           absent_pruned_file += 1 unless cidx.might_contain?("trace_id", sentinel)
-          flt = Colonnade::Tiered::CompanionIndexFilter.compile(
-            [Colonnade.col("trace_id").eq(sentinel)] of Colonnade::LogicalExpr,
+          flt = QueryFlow::Tiered::CompanionIndexFilter.compile(
+            [QueryFlow.col("trace_id").eq(sentinel)] of QueryFlow::LogicalExpr,
             time_column: "ts",
           )
           m = cidx.matching_chunks(flt)
@@ -733,7 +733,7 @@ module TieredStorageInteropValidator
         assert!(absent_pruned_chunk >= 45, "Expected >= 45/50 absent sentinels pruned at chunk level, got #{absent_pruned_chunk}")
 
         # Verify point-lookup SQL query against the multi-chunk Vortex table returns exact rows
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         session.register_table("chunk_sbbf_events", tbl)
         [0, 127, 128, 300, 639].each do |target_i|
           expected = rows[target_i]
@@ -762,14 +762,14 @@ module TieredStorageInteropValidator
 
   def run_all : Nil
     mode = {% if flag?(:execution_context) %} "execution_context" {% else %} "standard" {% end %}
-    puts "=== Colonnade::Tiered State-Machine, .cidx v4 & DuckDB Validation (#{mode}) ==="
+    puts "=== QueryFlow::Tiered State-Machine, .cidx v4 & DuckDB Validation (#{mode}) ==="
 
-    tmp_dir = File.tempname("colonnade_tiered_interop")
+    tmp_dir = File.tempname("queryflow_tiered_interop")
     Dir.mkdir_p(tmp_dir)
     begin
       run_state_machine_and_duckdb(tmp_dir)
       run_cidx_v4_chunk_sbbf_validation(tmp_dir)
-      puts "=== ALL Colonnade::Tiered interop checks PASSED ==="
+      puts "=== ALL QueryFlow::Tiered interop checks PASSED ==="
     ensure
       FileUtils.rm_rf(tmp_dir)
     end

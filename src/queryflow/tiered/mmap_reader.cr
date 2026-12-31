@@ -1,7 +1,7 @@
 require "sync"
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   module Tiered
     # Reference-counted read-only `mmap` backing for immutable local cold files
     # (`.vortex` / `.parquet`). Closes the OS file descriptor immediately after
@@ -9,7 +9,7 @@ module Colonnade
     # deterministically when the final reader + cache reference is released.
     #
     # ```
-    # if region = Colonnade::Tiered::MmapRegion.open("/path/to/part-0001.vortex")
+    # if region = QueryFlow::Tiered::MmapRegion.open("/path/to/part-0001.vortex")
     #   begin
     #     bytes = region.to_slice
     #     bytes.size # => region.size
@@ -104,8 +104,8 @@ module Colonnade
     # directly against OS page-cache memory.
     #
     # ```
-    # if region = Colonnade::Tiered::MmapRegion.open("/path/to/part-0001.vortex")
-    #   io = Colonnade::Tiered::MmapSliceIO.new(region)
+    # if region = QueryFlow::Tiered::MmapRegion.open("/path/to/part-0001.vortex")
+    #   io = QueryFlow::Tiered::MmapSliceIO.new(region)
     #   begin
     #     header = Bytes.new(4)
     #     io.read_fully(header)
@@ -149,7 +149,7 @@ module Colonnade
     # Bounded thread-safe LRU cache of `MmapRegion` handles for immutable local cold files.
     #
     # ```
-    # cache = Colonnade::Tiered::MmapFileCache.new(max_entries: 128)
+    # cache = QueryFlow::Tiered::MmapFileCache.new(max_entries: 128)
     # if region = cache.acquire("part-0001.vortex", "/data/part-0001.vortex")
     #   begin
     #     region.size
@@ -269,8 +269,8 @@ module Colonnade
     # `mmap` cold file scans (`Vortex` / `Parquet`) without open-FD churn.
     #
     # ```
-    # local = IOStore::LocalObjectStore.new("/tmp/colonnade-cold")
-    # mmap_store = Colonnade::Tiered::MmapLocalReadStore.new(local, max_entries: 128)
+    # local = IOStore::LocalObjectStore.new("/tmp/queryflow-cold")
+    # mmap_store = QueryFlow::Tiered::MmapLocalReadStore.new(local, max_entries: 128)
     # mmap_store.put("part-0001.bin", Bytes[1, 2, 3, 4])
     # mmap_store.get_range("part-0001.bin", 1_i64, 2_i64) # => Bytes[2, 3]
     # mmap_store.evict_all
