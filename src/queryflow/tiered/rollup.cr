@@ -420,7 +420,11 @@ module QueryFlow
         candidates.sort_by!(&.path)
 
         accs = Hash(BucketKey, BucketAcc).new
-        ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool))
+        ctx = {% if flag?(:execution_context) %}
+                TaskContext.new(RuntimeEnv.new(memory_pool: pool, execution_context: TieredTable.shared_flush_execution_context))
+              {% else %}
+                TaskContext.new(RuntimeEnv.new(memory_pool: pool))
+              {% end %}
         order_seq = 0_i64
 
         candidates.each do |entry|
