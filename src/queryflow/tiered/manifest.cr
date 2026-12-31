@@ -1,15 +1,15 @@
 require "json"
 require "sync"
-require "colonnade-engine"
+require "queryflow-engine"
 require "./query_scope"
 
-module Colonnade
+module QueryFlow
   module Tiered
     # Compact JSON-serializable per-column min/max/null summary stored in `ManifestFileEntry`
     # for zero-IO manifest-level file pruning and cost-based optimization (`TableStatistics`).
     #
     # ```
-    # stats = Colonnade::Tiered::ColumnStatSummary.compute_for_batch(batch)
+    # stats = QueryFlow::Tiered::ColumnStatSummary.compute_for_batch(batch)
     # stats["ts"].min_i64
     # stats["ts"].null_count # => 0
     # ```
@@ -454,7 +454,7 @@ module Colonnade
     # Metadata entry for a single immutable cold data file tracked by `TableManifest`.
     #
     # ```
-    # entry = Colonnade::Tiered::ManifestFileEntry.new(
+    # entry = QueryFlow::Tiered::ManifestFileEntry.new(
     #   path: "logs/node-1/cold/logs/part-0001.vortex",
     #   format: "vortex",
     #   row_count: 10_000_i64,
@@ -573,7 +573,7 @@ module Colonnade
     # so concurrent in-flight readers never observe missing files during compaction.
     #
     # ```
-    # entry = Colonnade::Tiered::PendingDeleteEntry.new(
+    # entry = QueryFlow::Tiered::PendingDeleteEntry.new(
     #   paths: ["cold/part-0001.vortex", "cold/part-0001.cidx"],
     #   delete_after_ns: (Time.utc + 60.seconds).to_unix_ns.to_i64,
     # )
@@ -596,7 +596,7 @@ module Colonnade
     # fencing token, and deferred deletions.
     #
     # ```
-    # manifest = Colonnade::Tiered::TableManifest.new(snapshot_id: 1_u64)
+    # manifest = QueryFlow::Tiered::TableManifest.new(snapshot_id: 1_u64)
     # manifest.wal_watermarks["node-1"] = 42_u64
     # manifest.max_wal_watermark("node-1") # => 42_u64
     # ```
@@ -925,10 +925,10 @@ module Colonnade
     #
     # ```
     # store = IOStore::MemoryObjectStore.new
-    # ms = Colonnade::Tiered::ManifestStore.new(store, "logs/_manifest")
+    # ms = QueryFlow::Tiered::ManifestStore.new(store, "logs/_manifest")
     #
     # snap = ms.commit do |cur|
-    #   cur.files << Colonnade::Tiered::ManifestFileEntry.new(path: "logs/part-0001.vortex", row_count: 100_i64)
+    #   cur.files << QueryFlow::Tiered::ManifestFileEntry.new(path: "logs/part-0001.vortex", row_count: 100_i64)
     #   cur
     # end
     # snap.snapshot_id                 # => 1_u64
@@ -1319,8 +1319,8 @@ module Colonnade
     # per-file allocations and guaranteed soundness (never false-negative prunes).
     #
     # ```
-    # filter = Colonnade::Tiered::ManifestZoneMapFilter.compile(
-    #   [Colonnade::Expr.col("ts").gte(Colonnade::Expr.lit(1_000_i64))],
+    # filter = QueryFlow::Tiered::ManifestZoneMapFilter.compile(
+    #   [QueryFlow::Expr.col("ts").gte(QueryFlow::Expr.lit(1_000_i64))],
     #   time_column: "ts",
     # )
     # filter.might_match?(entry)

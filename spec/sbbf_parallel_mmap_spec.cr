@@ -43,7 +43,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
         schema = make_v3_schema
         batch = make_v3_batch(schema, pool, 0, 256, body_template: "upstream timeout on gateway")
         begin
-          cidx = Colonnade::Tiered::CompanionIndex.build(
+          cidx = QueryFlow::Tiered::CompanionIndex.build(
             batch,
             bloom_cols: ["trace_id", "latency_ms", "status_code"],
             trigram_cols: ["body"],
@@ -58,16 +58,16 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
           # Default header version must be FORMAT_VERSION_V4 (4); explicit v3 also round-trips cleanly
           raw = cidx.to_bytes
-          raw[0, 4].should eq(Colonnade::Tiered::CompanionIndex::MAGIC)
-          IO::ByteFormat::LittleEndian.decode(UInt16, raw[4, 2]).should eq(Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V4)
+          raw[0, 4].should eq(QueryFlow::Tiered::CompanionIndex::MAGIC)
+          IO::ByteFormat::LittleEndian.decode(UInt16, raw[4, 2]).should eq(QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V4)
 
-          raw_v3 = cidx.to_bytes(version: Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V3)
-          IO::ByteFormat::LittleEndian.decode(UInt16, raw_v3[4, 2]).should eq(Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V3)
+          raw_v3 = cidx.to_bytes(version: QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V3)
+          IO::ByteFormat::LittleEndian.decode(UInt16, raw_v3[4, 2]).should eq(QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V3)
 
           # Round-trip via both from_bytes and read_from (v4 and legacy v3)
-          restored = Colonnade::Tiered::CompanionIndex.from_bytes(raw)
-          restored_io = Colonnade::Tiered::CompanionIndex.read_from(IO::Memory.new(raw, writable: false))
-          restored_v3 = Colonnade::Tiered::CompanionIndex.from_bytes(raw_v3)
+          restored = QueryFlow::Tiered::CompanionIndex.from_bytes(raw)
+          restored_io = QueryFlow::Tiered::CompanionIndex.read_from(IO::Memory.new(raw, writable: false))
+          restored_v3 = QueryFlow::Tiered::CompanionIndex.from_bytes(raw_v3)
           restored_v3.has_chunk_sbbfs?.should be_false
 
           [restored, restored_io, restored_v3].each do |idx|
@@ -101,20 +101,20 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             idx.might_contain?("status_code", 5_000_000_000_i64).should be_false
 
             # LogicalExpr prune? & matches_filters?
-            idx.prune?([Colonnade.col("trace_id").eq("trace-00000010")]).should be_false
-            idx.prune?([Colonnade.col("trace_id").eq("trace-ffffffff")]).should be_true
-            idx.prune?([Colonnade.col("status_code").eq(200_i64)]).should be_false
-            idx.prune?([Colonnade.col("status_code").eq(404_i64)]).should be_true
+            idx.prune?([QueryFlow.col("trace_id").eq("trace-00000010")]).should be_false
+            idx.prune?([QueryFlow.col("trace_id").eq("trace-ffffffff")]).should be_true
+            idx.prune?([QueryFlow.col("status_code").eq(200_i64)]).should be_false
+            idx.prune?([QueryFlow.col("status_code").eq(404_i64)]).should be_true
 
             # Pre-compiled CompanionIndexFilter with LIKE & equality
-            like_match = Colonnade::LikeExpr.new(
-              Colonnade::ColumnExpr.new("body"),
-              Colonnade::LiteralExpr.new(Colonnade::ScalarValue.new(Arrow::DataType.utf8_view, "%gateway%")),
-            ).as(Colonnade::LogicalExpr)
-            like_miss = Colonnade::LikeExpr.new(
-              Colonnade::ColumnExpr.new("body"),
-              Colonnade::LiteralExpr.new(Colonnade::ScalarValue.new(Arrow::DataType.utf8_view, "%kubernetes%")),
-            ).as(Colonnade::LogicalExpr)
+            like_match = QueryFlow::LikeExpr.new(
+              QueryFlow::ColumnExpr.new("body"),
+              QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.new(Arrow::DataType.utf8_view, "%gateway%")),
+            ).as(QueryFlow::LogicalExpr)
+            like_miss = QueryFlow::LikeExpr.new(
+              QueryFlow::ColumnExpr.new("body"),
+              QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.new(Arrow::DataType.utf8_view, "%kubernetes%")),
+            ).as(QueryFlow::LogicalExpr)
             idx.matches_filters?([like_match]).should be_true
             idx.matches_filters?([like_miss]).should be_false
           end
@@ -125,15 +125,15 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
     end
 
     it "decodes legacy v1 and v2 .cidx payloads with full BloomFilter fallback compatibility" do
-      bf = Colonnade::Tiered::CompanionIndex::BloomFilter.for_items(128)
+      bf = QueryFlow::Tiered::CompanionIndex::BloomFilter.for_items(128)
       bf.add("trace-legacy-1")
       bf.add("trace-legacy-2")
       bf.add("42")
 
-      ti = Colonnade::Tiered::TrigramIndex.for_rows(128)
+      ti = QueryFlow::Tiered::TrigramIndex.for_rows(128)
       ti.add_text("legacy connection reset by peer")
 
-      legacy_idx = Colonnade::Tiered::CompanionIndex.new(
+      legacy_idx = QueryFlow::Tiered::CompanionIndex.new(
         time_column: "ts",
         min_time_ns: 1000_i64,
         max_time_ns: 2000_i64,
@@ -143,11 +143,11 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
         trigram_indexes: {"body" => ti},
       )
 
-      [Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V1, Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V2].each do |ver|
+      [QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V1, QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V2].each do |ver|
         raw = legacy_idx.to_bytes(version: ver)
         IO::ByteFormat::LittleEndian.decode(UInt16, raw[4, 2]).should eq(ver)
 
-        decoded = Colonnade::Tiered::CompanionIndex.from_bytes(raw)
+        decoded = QueryFlow::Tiered::CompanionIndex.from_bytes(raw)
         decoded.sbbf_filters.should be_empty
         decoded.bloom_filters.has_key?("trace_id").should be_true
         decoded.row_count.should eq(2_i64)
@@ -162,16 +162,16 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
         decoded.trigram_might_contain?("body", "connection").should be_true
         decoded.trigram_might_contain?("body", "deadlock").should be_false
 
-        decoded.prune?([Colonnade.col("trace_id").eq("trace-legacy-2")]).should be_false
-        decoded.prune?([Colonnade.col("trace_id").eq("trace-absent")]).should be_true
-        decoded.prune?([Colonnade.col("ts") > 3000_i64]).should be_true
+        decoded.prune?([QueryFlow.col("trace_id").eq("trace-legacy-2")]).should be_false
+        decoded.prune?([QueryFlow.col("trace_id").eq("trace-absent")]).should be_true
+        decoded.prune?([QueryFlow.col("ts") > 3000_i64]).should be_true
       end
 
       # Unsupported version raises clearly
-      bad = legacy_idx.to_bytes(version: Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V2).dup
+      bad = legacy_idx.to_bytes(version: QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V2).dup
       IO::ByteFormat::LittleEndian.encode(99_u16, bad[4, 2])
-      expect_raises(Colonnade::Error, /Unsupported CompanionIndex version 99/) do
-        Colonnade::Tiered::CompanionIndex.from_bytes(bad)
+      expect_raises(QueryFlow::Error, /Unsupported CompanionIndex version 99/) do
+        QueryFlow::Tiered::CompanionIndex.from_bytes(bad)
       end
     end
   end
@@ -179,25 +179,25 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
   describe "Parallel Cold-Tier Flushing (batch >= 4096 rows)" do
     it "flushes Vortex + v3 SBBF .cidx + .fts + column_stats concurrently with exact results and zero leaks" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_v3_schema
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "spans_parallel",
           node_id: "node-p1",
           time_column: "ts",
           bloom_columns: ["trace_id", "latency_ms"],
           trigram_columns: ["body"],
           fts_columns: ["body"],
-          cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+          cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
           write_companion_index: true,
           write_fts_index: true,
           use_manifest: true,
           sort_columns: ["ts"],
         )
 
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-        Colonnade::Search.register_all(session)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+        QueryFlow::Search.register_all(session)
         session.register_table("spans_parallel", tbl)
 
         begin
@@ -253,27 +253,27 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
   describe "Zero-Copy Mmap LocalObjectStore Reads & Cold Point Lookup Acceleration" do
     it "serves LocalObjectStore cold scans via cached MmapSliceIO, prunes via SBBF, and releases cleanly" do
-      tmp_dir = File.tempname("colonnade_tiered_mmap_spec")
+      tmp_dir = File.tempname("queryflow_tiered_mmap_spec")
       Dir.mkdir_p(tmp_dir)
       begin
         with_checked_pool do |pool|
-          store = Colonnade::IOStore::LocalObjectStore.new(tmp_dir, durable: false)
+          store = QueryFlow::IOStore::LocalObjectStore.new(tmp_dir, durable: false)
           schema = make_v3_schema
-          cfg = Colonnade::Tiered::TieredConfig.new(
+          cfg = QueryFlow::Tiered::TieredConfig.new(
             table_name: "local_traces",
             node_id: "local-1",
             time_column: "ts",
             bloom_columns: ["trace_id"],
             trigram_columns: ["body"],
-            cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+            cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
             use_manifest: true,
             write_companion_index: true,
             write_fts_index: false,
             enable_mmap: true,
           )
 
-          tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
-          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
+          session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
           session.register_table("local_traces", tbl)
 
           begin
@@ -306,7 +306,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             matched_file = tbl.latest_manifest.not_nil!.files[5].path
             io = tbl.cold_read_store.open_read_io(matched_file)
             begin
-              io.should be_a(Colonnade::Tiered::MmapSliceIO)
+              io.should be_a(QueryFlow::Tiered::MmapSliceIO)
               io.should be_a(IO::Memory)
             ensure
               io.close
@@ -324,7 +324,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             # Verify in-flight MmapSliceIO stays valid even if evicted from cache
             in_flight = tbl.cold_read_store.open_read_io(matched_file)
             begin
-              tbl.cold_read_store.as(Colonnade::Tiered::MmapLocalReadStore).evict(matched_file)
+              tbl.cold_read_store.as(QueryFlow::Tiered::MmapLocalReadStore).evict(matched_file)
               in_flight.seek(0, IO::Seek::Set)
               head_bytes = Bytes.new(4)
               in_flight.read_fully(head_bytes)
@@ -347,21 +347,21 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
   describe "Dictionary Preservation (TieredScanExec#with_preserve_dictionary)" do
     it "emits DictionaryArray from cold Vortex files when enabled while defaulting to Utf8ViewArray" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = Arrow::Schema.new([
           Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
           Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
         ])
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "dict_cold_logs",
           cold_root: "cold",
           time_column: "ts",
-          cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+          cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
           scan_prefetch: 2,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
 
         begin
           # Flush 2 cold Vortex files (1024 rows each, low-cardinality UTF-8 columns so Vortex uses DictLayout)
@@ -382,10 +382,10 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             tbl.flush_to_cold(pool).should eq(n.to_i64)
           end
 
-          ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
           # 1. Default scan (preserve_dictionary: false) emits Utf8ViewArray
-          base_plan = tbl.scan([1, 2, 3], [] of Colonnade::LogicalExpr, nil).as(Colonnade::Tiered::TieredScanExec)
+          base_plan = tbl.scan([1, 2, 3], [] of QueryFlow::LogicalExpr, nil).as(QueryFlow::Tiered::TieredScanExec)
           base_plan.preserve_dictionary?.should be_false
           base_batches = base_plan.execute(0, ctx).collect_batches
           begin
@@ -399,14 +399,14 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           end
 
           # 2. with_preserve_dictionary(true) emits DictionaryArray (including through prefetcher!)
-          dict_plan = base_plan.with_preserve_dictionary(true).as(Colonnade::Tiered::TieredScanExec)
+          dict_plan = base_plan.with_preserve_dictionary(true).as(QueryFlow::Tiered::TieredScanExec)
           dict_plan.preserve_dictionary?.should be_true
           dict_plan.schema.should eq(base_plan.schema)
           # Preserved across with_target_partitions and with_soft_limit_hint
-          sharded_dict = dict_plan.with_target_partitions(2).as(Colonnade::Tiered::TieredScanExec)
+          sharded_dict = dict_plan.with_target_partitions(2).as(QueryFlow::Tiered::TieredScanExec)
           sharded_dict.preserve_dictionary?.should be_true
-          sharded_dict.with_soft_limit_hint(128_i64).as(Colonnade::Tiered::TieredScanExec).preserve_dictionary?.should be_true
-          dict_plan.with_preserve_dictionary(false).as(Colonnade::Tiered::TieredScanExec).preserve_dictionary?.should be_false
+          sharded_dict.with_soft_limit_hint(128_i64).as(QueryFlow::Tiered::TieredScanExec).preserve_dictionary?.should be_true
+          dict_plan.with_preserve_dictionary(false).as(QueryFlow::Tiered::TieredScanExec).preserve_dictionary?.should be_false
 
           dict_batches = dict_plan.execute(0, ctx).collect_batches
           begin
@@ -433,8 +433,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           saw_dict_sharded.should be_true
 
           # Single-file scan with deletion vector + preserve_dictionary: true
-          tbl.delete_where_predicate(pool, Colonnade.col("ts").eq(1_700_000_000_000_000_000_i64)).should eq(1_i64)
-          del_plan = tbl.scan([1, 3], [] of Colonnade::LogicalExpr, nil).with_preserve_dictionary(true)
+          tbl.delete_where_predicate(pool, QueryFlow.col("ts").eq(1_700_000_000_000_000_000_i64)).should eq(1_i64)
+          del_plan = tbl.scan([1, 3], [] of QueryFlow::LogicalExpr, nil).with_preserve_dictionary(true)
           del_batches = del_plan.execute(0, ctx).collect_batches
           begin
             del_batches.sum(&.row_count).should eq(2047)
@@ -450,21 +450,21 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
     it "produces identical single-key and 2-key GROUP BY results across mixed hot + cold batches with zero MemoryPool leaks" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = Arrow::Schema.new([
           Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
           Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
         ])
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "mixed_group_logs",
           cold_root: "cold",
           time_column: "ts",
-          cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+          cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
           scan_prefetch: 2,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
 
         begin
           # Cold tier: 2 Vortex files (600 rows each = 1200 cold rows)
@@ -500,10 +500,10 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           tbl.append(bh)
           bh.release
 
-          ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
           # Verify raw mixed stream yields BOTH Utf8ViewArray (hot) and DictionaryArray (cold)
-          raw_mixed = tbl.scan([1, 2, 3], [] of Colonnade::LogicalExpr, nil).with_preserve_dictionary(true)
+          raw_mixed = tbl.scan([1, 2, 3], [] of QueryFlow::LogicalExpr, nil).with_preserve_dictionary(true)
           raw_batches = raw_mixed.execute(0, ctx).collect_batches
           begin
             raw_batches.sum(&.row_count).should eq(1500)
@@ -528,24 +528,24 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
           # 1-key GROUP BY service: COUNT(*), SUM(latency_ms)
           run_1key = ->(preserve : Bool) : Hash(String, {Int64, Int64}) {
-            scan = tbl.scan([1, 3], [] of Colonnade::LogicalExpr, nil).with_preserve_dictionary(preserve)
+            scan = tbl.scan([1, 3], [] of QueryFlow::LogicalExpr, nil).with_preserve_dictionary(preserve)
             agg_schema = Arrow::Schema.new([
               Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
               Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
               Arrow::Field.new("sum_lat", Arrow::DataType.int64, nullable: true),
             ])
             group_exprs = [
-              Colonnade::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, false).as(Colonnade::PhysicalExpr),
+              QueryFlow::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, false).as(QueryFlow::PhysicalExpr),
             ]
             aggr_specs = [
-              Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::Count, nil, "cnt"),
-              Colonnade::Physical::PhysicalAggregateSpec.new(
-                Colonnade::AggregateFunc::Sum,
-                Colonnade::PhysicalColumn.new("latency_ms", 1, Arrow::DataType.int64, false),
+              QueryFlow::Physical::PhysicalAggregateSpec.new(QueryFlow::AggregateFunc::Count, nil, "cnt"),
+              QueryFlow::Physical::PhysicalAggregateSpec.new(
+                QueryFlow::AggregateFunc::Sum,
+                QueryFlow::PhysicalColumn.new("latency_ms", 1, Arrow::DataType.int64, false),
                 "sum_lat",
               ),
             ]
-            agg = Colonnade::Physical::HashAggregateExec.new(scan, group_exprs, aggr_specs, agg_schema)
+            agg = QueryFlow::Physical::HashAggregateExec.new(scan, group_exprs, aggr_specs, agg_schema)
             batches = agg.execute(0, ctx).collect_batches
             res = {} of String => {Int64, Int64}
             begin
@@ -571,7 +571,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
           # 2-key GROUP BY service, severity: COUNT(*), SUM(latency_ms)
           run_2key = ->(preserve : Bool) : Hash({String, String}, {Int64, Int64}) {
-            scan = tbl.scan([1, 2, 3], [] of Colonnade::LogicalExpr, nil).with_preserve_dictionary(preserve)
+            scan = tbl.scan([1, 2, 3], [] of QueryFlow::LogicalExpr, nil).with_preserve_dictionary(preserve)
             agg_schema = Arrow::Schema.new([
               Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
               Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
@@ -579,18 +579,18 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
               Arrow::Field.new("sum_lat", Arrow::DataType.int64, nullable: true),
             ])
             group_exprs = [
-              Colonnade::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, false).as(Colonnade::PhysicalExpr),
-              Colonnade::PhysicalColumn.new("severity", 1, Arrow::DataType.utf8_view, false).as(Colonnade::PhysicalExpr),
+              QueryFlow::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, false).as(QueryFlow::PhysicalExpr),
+              QueryFlow::PhysicalColumn.new("severity", 1, Arrow::DataType.utf8_view, false).as(QueryFlow::PhysicalExpr),
             ]
             aggr_specs = [
-              Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::Count, nil, "cnt"),
-              Colonnade::Physical::PhysicalAggregateSpec.new(
-                Colonnade::AggregateFunc::Sum,
-                Colonnade::PhysicalColumn.new("latency_ms", 2, Arrow::DataType.int64, false),
+              QueryFlow::Physical::PhysicalAggregateSpec.new(QueryFlow::AggregateFunc::Count, nil, "cnt"),
+              QueryFlow::Physical::PhysicalAggregateSpec.new(
+                QueryFlow::AggregateFunc::Sum,
+                QueryFlow::PhysicalColumn.new("latency_ms", 2, Arrow::DataType.int64, false),
                 "sum_lat",
               ),
             ]
-            agg = Colonnade::Physical::HashAggregateExec.new(scan, group_exprs, aggr_specs, agg_schema)
+            agg = QueryFlow::Physical::HashAggregateExec.new(scan, group_exprs, aggr_specs, agg_schema)
             batches = agg.execute(0, ctx).collect_batches
             res = {} of {String, String} => {Int64, Int64}
             begin
@@ -615,7 +615,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           res_2key_true.values.sum(&.[0]).should eq(1500_i64)
 
           # End-to-end SQL Session GROUP BY (optimizer propagates with_preserve_dictionary down to TieredScanExec)
-          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
           session.register_table("mixed_group_logs", tbl)
 
           sql_1key_batches = session.collect(session.sql("SELECT service, COUNT(*), SUM(latency_ms) FROM mixed_group_logs GROUP BY service"))
@@ -658,7 +658,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
     it "preserves DictionaryArray columns untouched during schema evolution with missing columns added as nulls" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         v1_schema = Arrow::Schema.new([
           Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
           Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
@@ -671,15 +671,15 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
           Arrow::Field.new("retries", Arrow::DataType.int64, nullable: true),
         ])
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "evolved_dict_logs",
           cold_root: "evo",
           time_column: "ts",
-          cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+          cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
         )
 
         # Write V1 cold Vortex file (512 rows, low-cardinality service -> DictLayout)
-        tbl_v1 = Colonnade::Tiered::TieredTable.new(v1_schema, store, cfg)
+        tbl_v1 = QueryFlow::Tiered::TieredTable.new(v1_schema, store, cfg)
         begin
           n = 512
           b1 = Arrow::RecordBatch.new(v1_schema, [
@@ -695,10 +695,10 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
         end
 
         # Reopen with V2 schema (reordered + widened status + added nullable region & retries)
-        tbl_v2 = Colonnade::Tiered::TieredTable.new(v2_schema, store, cfg)
+        tbl_v2 = QueryFlow::Tiered::TieredTable.new(v2_schema, store, cfg)
         begin
-          ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-          evo_plan = tbl_v2.scan([1, 2, 3, 4], [] of Colonnade::LogicalExpr, nil).with_preserve_dictionary(true)
+          ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+          evo_plan = tbl_v2.scan([1, 2, 3, 4], [] of QueryFlow::LogicalExpr, nil).with_preserve_dictionary(true)
           batches = evo_plan.execute(0, ctx).collect_batches
           begin
             batches.sum(&.row_count).should eq(512)
@@ -740,7 +740,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
   describe "Hot ChainNode Zone-Map + SBBF Pruning and Dictionary Shadow Columns" do
     it "prunes hot ChainNodes via SBBF Bloom filters and zone maps with exact correctness across nulls, IN, ranges, BETWEEN, SelectionVector, and OR" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = Arrow::Schema.new([
           Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
           Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
@@ -748,14 +748,14 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("note", Arrow::DataType.utf8_view, nullable: true),
         ])
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "hot_pruned_spans",
           cold_root: "cold",
           time_column: "ts",
           bloom_columns: ["trace_id", "span_num"],
           hot_compact_target_rows: 0,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg, auto_flush_pool: pool)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg, auto_flush_pool: pool)
 
         begin
           # Append 10 distinct hot ChainNodes (250 rows each):
@@ -819,15 +819,15 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           tbl.append(b9)
           b9.release
 
-          ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
           # Helper that runs a filtered scan (with hot pruning) AND compares exact
           # matching span_nums against an unpruned full-table FilterExec scan.
-          check_filter = ->(pred : Colonnade::LogicalExpr) : {Array(Int64), Int64} {
+          check_filter = ->(pred : QueryFlow::LogicalExpr) : {Array(Int64), Int64} {
             tbl.reset_hot_nodes_pruned_total
-            pruned_scan = tbl.scan_with_scope(Colonnade::Tiered::QueryScope::HotOnly, nil, [pred], nil)
-            phys_pred = Colonnade::PhysicalExprCompiler.compile(pred, schema)
-            pruned_exec = Colonnade::Physical::FilterExec.new(pruned_scan, phys_pred)
+            pruned_scan = tbl.scan_with_scope(QueryFlow::Tiered::QueryScope::HotOnly, nil, [pred], nil)
+            phys_pred = QueryFlow::PhysicalExprCompiler.compile(pred, schema)
+            pruned_exec = QueryFlow::Physical::FilterExec.new(pruned_scan, phys_pred)
             pruned_batches = pruned_exec.execute(0, ctx).collect_batches
             pruned_ids = [] of Int64
             begin
@@ -842,8 +842,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             nodes_pruned = tbl.hot_nodes_pruned_total
 
             # Unpruned ground truth (empty scan filters -> all 10 hot ChainNodes scanned)
-            full_scan = tbl.scan_with_scope(Colonnade::Tiered::QueryScope::HotOnly, nil, [] of Colonnade::LogicalExpr, nil)
-            full_exec = Colonnade::Physical::FilterExec.new(full_scan, phys_pred)
+            full_scan = tbl.scan_with_scope(QueryFlow::Tiered::QueryScope::HotOnly, nil, [] of QueryFlow::LogicalExpr, nil)
+            full_exec = QueryFlow::Physical::FilterExec.new(full_scan, phys_pred)
             full_batches = full_exec.execute(0, ctx).collect_batches
             expected_ids = [] of Int64
             begin
@@ -864,21 +864,21 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
           # 1. Point lookup via SBBF on trace_id (present in batch 7)
           target_tid = "trace-b7-42-#{(7 * 997 + 42 * 31) % 10000}"
-          ids, pruned = check_filter.call(Colonnade.col("trace_id").eq(Colonnade.lit(target_tid)))
+          ids, pruned = check_filter.call(QueryFlow.col("trace_id").eq(QueryFlow.lit(target_tid)))
           ids.should eq([7042_i64])
           pruned.should be >= 8_i64
 
           # 2. Point lookup for nonexistent trace_id prunes all/nearly-all batches
-          ids, pruned = check_filter.call(Colonnade.col("trace_id").eq(Colonnade.lit("trace-does-not-exist-xyz")))
+          ids, pruned = check_filter.call(QueryFlow.col("trace_id").eq(QueryFlow.lit("trace-does-not-exist-xyz")))
           ids.should be_empty
           pruned.should be >= 9_i64
 
           # 3. IN (...) on string bloom column (trace_id)
           tid2 = "trace-b2-10-#{(2 * 997 + 10 * 31) % 10000}"
           tid6 = "trace-b6-15-#{(6 * 997 + 15 * 31) % 10000}"
-          in_expr = Colonnade::InListExpr.new(
-            Colonnade.col("trace_id"),
-            [Colonnade.lit(tid2), Colonnade.lit(tid6)] of Colonnade::LogicalExpr,
+          in_expr = QueryFlow::InListExpr.new(
+            QueryFlow.col("trace_id"),
+            [QueryFlow.lit(tid2), QueryFlow.lit(tid6)] of QueryFlow::LogicalExpr,
             negated: false,
           )
           ids, pruned = check_filter.call(in_expr)
@@ -886,9 +886,9 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           pruned.should be >= 7_i64
 
           # 4. IN (...) on integer bloom column (span_num)
-          in_num = Colonnade::InListExpr.new(
-            Colonnade.col("span_num"),
-            [Colonnade.lit(3005_i64), Colonnade.lit(8099_i64)] of Colonnade::LogicalExpr,
+          in_num = QueryFlow::InListExpr.new(
+            QueryFlow.col("span_num"),
+            [QueryFlow.lit(3005_i64), QueryFlow.lit(8099_i64)] of QueryFlow::LogicalExpr,
             negated: false,
           )
           ids, pruned = check_filter.call(in_num)
@@ -898,43 +898,43 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           # 5. Range / BETWEEN (`ts >= ... AND ts <= ...`) via zone maps
           t_lo = 1_700_000_004_000_000_000_i64
           t_hi = 1_700_000_005_000_010_000_i64
-          between_expr = Colonnade.col("ts").gte(Colonnade.lit(t_lo)).and(
-            Colonnade.col("ts").lte(Colonnade.lit(t_hi))
+          between_expr = QueryFlow.col("ts").gte(QueryFlow.lit(t_lo)).and(
+            QueryFlow.col("ts").lte(QueryFlow.lit(t_hi))
           )
           ids, pruned = check_filter.call(between_expr)
           ids.size.should eq(250 + 11)
           pruned.should eq(8_i64)
 
           # 6. Strict `<` and `>` zone-map pruning
-          ids, pruned = check_filter.call(Colonnade.col("span_num").lt(Colonnade.lit(10_i64)))
+          ids, pruned = check_filter.call(QueryFlow.col("span_num").lt(QueryFlow.lit(10_i64)))
           ids.should eq((0_i64...10_i64).to_a)
           pruned.should eq(9_i64)
 
-          ids, pruned = check_filter.call(Colonnade.col("span_num").gt(Colonnade.lit(9_090_i64)))
+          ids, pruned = check_filter.call(QueryFlow.col("span_num").gt(QueryFlow.lit(9_090_i64)))
           ids.size.should eq(9)
           pruned.should eq(9_i64)
 
           # 7. Null predicates: IS NULL prunes batches 2..9 (8 batches); IS NOT NULL prunes batch 0 (1 batch)
-          ids, pruned = check_filter.call(Colonnade::IsNullExpr.new(Colonnade.col("note"), negated: false))
+          ids, pruned = check_filter.call(QueryFlow::IsNullExpr.new(QueryFlow.col("note"), negated: false))
           ids.size.should eq(250 + 125)
           pruned.should eq(8_i64)
 
-          ids, pruned = check_filter.call(Colonnade::IsNullExpr.new(Colonnade.col("note"), negated: true))
+          ids, pruned = check_filter.call(QueryFlow::IsNullExpr.new(QueryFlow.col("note"), negated: true))
           ids.size.should eq(125 + 7 * 250 + 99)
           pruned.should eq(1_i64)
 
           # 8. SelectionVector correctness: masked-out row is pruned, selected row matches
-          ids, pruned = check_filter.call(Colonnade.col("trace_id").eq(Colonnade.lit("trace-masked-out")))
+          ids, pruned = check_filter.call(QueryFlow.col("trace_id").eq(QueryFlow.lit("trace-masked-out")))
           ids.should be_empty
           pruned.should be >= 9_i64
 
-          ids, pruned = check_filter.call(Colonnade.col("trace_id").eq(Colonnade.lit("trace-b9-50")))
+          ids, pruned = check_filter.call(QueryFlow.col("trace_id").eq(QueryFlow.lit("trace-b9-50")))
           ids.should eq([9050_i64])
           pruned.should be >= 8_i64
 
           # 9. OR predicate NEVER false-negative prunes
-          or_expr = Colonnade.col("trace_id").eq(Colonnade.lit(tid2)).or(
-            Colonnade.col("trace_id").eq(Colonnade.lit(tid6))
+          or_expr = QueryFlow.col("trace_id").eq(QueryFlow.lit(tid2)).or(
+            QueryFlow.col("trace_id").eq(QueryFlow.lit(tid6))
           )
           ids, pruned = check_filter.call(or_expr)
           ids.should eq([2010_i64, 6015_i64])
@@ -947,7 +947,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
     it "caches low-cardinality DictionaryArray shadow columns on compacted and large hot ChainNodes with zero MemoryPool leaks" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = Arrow::Schema.new([
           Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
           Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
@@ -955,15 +955,15 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
         ])
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "hot_dict_spans",
           cold_root: "cold",
           time_column: "ts",
           bloom_columns: ["trace_id"],
-          cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+          cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
           hot_compact_target_rows: 0,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg, auto_flush_pool: pool)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg, auto_flush_pool: pool)
 
         begin
           # 1. Cold tier: 2,000 rows in Vortex (for mixed hot+cold GROUP BY verification)
@@ -1038,10 +1038,10 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           tbl.append(lazy_batch)
           lazy_batch.release
 
-          ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
           # Verify preserve_dictionary: false returns raw Utf8ViewArray for all string columns
-          raw_hot = tbl.scan_with_scope(Colonnade::Tiered::QueryScope::HotOnly, [1, 2, 3], [] of Colonnade::LogicalExpr, nil)
+          raw_hot = tbl.scan_with_scope(QueryFlow::Tiered::QueryScope::HotOnly, [1, 2, 3], [] of QueryFlow::LogicalExpr, nil)
             .with_preserve_dictionary(false)
           raw_batches = raw_hot.execute(0, ctx).collect_batches
           raw_rows = [] of {String, String?, String}
@@ -1070,7 +1070,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           # `service` and `severity`, leaves high-cardinality `trace_id` as Utf8ViewArray,
           # and decodes row-for-row identically (including nulls)! Run twice to exercise cache hit.
           2.times do
-            dict_hot = tbl.scan_with_scope(Colonnade::Tiered::QueryScope::HotOnly, [1, 2, 3], [] of Colonnade::LogicalExpr, nil)
+            dict_hot = tbl.scan_with_scope(QueryFlow::Tiered::QueryScope::HotOnly, [1, 2, 3], [] of QueryFlow::LogicalExpr, nil)
               .with_preserve_dictionary(true)
             dict_batches = dict_hot.execute(0, ctx).collect_batches
             dict_rows = [] of {String, String?, String}
@@ -1116,7 +1116,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           }
 
           run_2key = ->(preserve : Bool) : Hash({String?, String?}, {Int64, Int64}) {
-            scan = tbl.scan([2, 3, 4], [] of Colonnade::LogicalExpr, nil).with_preserve_dictionary(preserve)
+            scan = tbl.scan([2, 3, 4], [] of QueryFlow::LogicalExpr, nil).with_preserve_dictionary(preserve)
             agg_schema = Arrow::Schema.new([
               Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: true),
               Arrow::Field.new("severity", Arrow::DataType.utf8_view, nullable: false),
@@ -1124,18 +1124,18 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
               Arrow::Field.new("sum_lat", Arrow::DataType.int64, nullable: true),
             ])
             group_exprs = [
-              Colonnade::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, true).as(Colonnade::PhysicalExpr),
-              Colonnade::PhysicalColumn.new("severity", 1, Arrow::DataType.utf8_view, false).as(Colonnade::PhysicalExpr),
+              QueryFlow::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, true).as(QueryFlow::PhysicalExpr),
+              QueryFlow::PhysicalColumn.new("severity", 1, Arrow::DataType.utf8_view, false).as(QueryFlow::PhysicalExpr),
             ]
             aggr_specs = [
-              Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::Count, nil, "cnt"),
-              Colonnade::Physical::PhysicalAggregateSpec.new(
-                Colonnade::AggregateFunc::Sum,
-                Colonnade::PhysicalColumn.new("latency_ms", 2, Arrow::DataType.int64, false),
+              QueryFlow::Physical::PhysicalAggregateSpec.new(QueryFlow::AggregateFunc::Count, nil, "cnt"),
+              QueryFlow::Physical::PhysicalAggregateSpec.new(
+                QueryFlow::AggregateFunc::Sum,
+                QueryFlow::PhysicalColumn.new("latency_ms", 2, Arrow::DataType.int64, false),
                 "sum_lat",
               ),
             ]
-            agg = Colonnade::Physical::HashAggregateExec.new(scan, group_exprs, aggr_specs, agg_schema)
+            agg = QueryFlow::Physical::HashAggregateExec.new(scan, group_exprs, aggr_specs, agg_schema)
             batches = agg.execute(0, ctx).collect_batches
             res = {} of {String?, String?} => {Int64, Int64}
             begin
@@ -1166,21 +1166,21 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
     it "handles concurrent hot filtered + dictionary-preserving scans alongside hot compaction without races or MemoryPool leaks" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = Arrow::Schema.new([
           Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
           Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
         ])
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "conc_hot_opt",
           cold_root: "cold",
           time_column: "ts",
           bloom_columns: ["trace_id"],
           hot_compact_target_rows: 0,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg, auto_flush_pool: pool)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg, auto_flush_pool: pool)
 
         begin
           # Append 32 batches of 500 rows (16,000 rows)
@@ -1219,14 +1219,14 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           8.times do |wi|
             spawn do
               begin
-                ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+                ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
                 5.times do |iter|
                   if (wi + iter).even?
                     # Filtered point lookup
-                    pred = Colonnade.col("trace_id").eq(Colonnade.lit("conc-trace-#{(wi * 3 + iter) % 32}-42"))
-                    scan = tbl.scan_with_scope(Colonnade::Tiered::QueryScope::HotOnly, [1, 2], [pred] of Colonnade::LogicalExpr, nil)
-                    phys = Colonnade::PhysicalExprCompiler.compile(pred, scan.schema)
-                    batches = Colonnade::Physical::FilterExec.new(scan, phys).execute(0, ctx).collect_batches
+                    pred = QueryFlow.col("trace_id").eq(QueryFlow.lit("conc-trace-#{(wi * 3 + iter) % 32}-42"))
+                    scan = tbl.scan_with_scope(QueryFlow::Tiered::QueryScope::HotOnly, [1, 2], [pred] of QueryFlow::LogicalExpr, nil)
+                    phys = QueryFlow::PhysicalExprCompiler.compile(pred, scan.schema)
+                    batches = QueryFlow::Physical::FilterExec.new(scan, phys).execute(0, ctx).collect_batches
                     begin
                       batches.sum(&.row_count).should eq(1)
                     ensure
@@ -1234,7 +1234,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
                     end
                   else
                     # Dictionary-preserving full hot scan
-                    scan = tbl.scan_with_scope(Colonnade::Tiered::QueryScope::HotOnly, [2, 3], [] of Colonnade::LogicalExpr, nil)
+                    scan = tbl.scan_with_scope(QueryFlow::Tiered::QueryScope::HotOnly, [2, 3], [] of QueryFlow::LogicalExpr, nil)
                       .with_preserve_dictionary(true)
                     batches = scan.execute(0, ctx).collect_batches
                     begin
@@ -1270,7 +1270,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
         # 1. Single-chunk v4 file (256 rows < 65_536 chunk_size): no redundant chunk_sbbfs written
         small_batch = make_v3_batch(schema, pool, 0, 256)
         begin
-          small_cidx = Colonnade::Tiered::CompanionIndex.build(
+          small_cidx = QueryFlow::Tiered::CompanionIndex.build(
             small_batch,
             bloom_cols: ["trace_id", "status_code"],
             trigram_cols: ["body"],
@@ -1284,12 +1284,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           small_cidx.chunk_sbbfs.should be_empty
 
           small_raw = small_cidx.to_bytes
-          IO::ByteFormat::LittleEndian.decode(UInt16, small_raw[4, 2]).should eq(Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V4)
-          small_rt = Colonnade::Tiered::CompanionIndex.from_bytes(small_raw)
+          IO::ByteFormat::LittleEndian.decode(UInt16, small_raw[4, 2]).should eq(QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V4)
+          small_rt = QueryFlow::Tiered::CompanionIndex.from_bytes(small_raw)
           small_rt.chunk_size.should eq(65_536)
           small_rt.num_chunks.should eq(1)
           small_rt.has_chunk_sbbfs?.should be_false
-          f_eq = Colonnade::Tiered::CompanionIndexFilter.compile([Colonnade.col("trace_id").eq("trace-00000010")])
+          f_eq = QueryFlow::Tiered::CompanionIndexFilter.compile([QueryFlow.col("trace_id").eq("trace-00000010")])
           small_rt.matching_chunks(f_eq).should be_nil
         ensure
           small_batch.release
@@ -1298,7 +1298,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
         # 2. Multi-chunk v4 file (10,000 rows with chunk_size = 2,500 -> 4 chunks)
         multi_batch = make_v3_batch(schema, pool, 0, 10_000)
         begin
-          multi_cidx = Colonnade::Tiered::CompanionIndex.build(
+          multi_cidx = QueryFlow::Tiered::CompanionIndex.build(
             multi_batch,
             bloom_cols: ["trace_id", "latency_ms", "status_code"],
             trigram_cols: ["body"],
@@ -1314,10 +1314,10 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           multi_cidx.chunk_sbbfs["status_code"].size.should eq(4)
 
           raw_v4 = multi_cidx.to_bytes
-          IO::ByteFormat::LittleEndian.decode(UInt16, raw_v4[4, 2]).should eq(Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V4)
+          IO::ByteFormat::LittleEndian.decode(UInt16, raw_v4[4, 2]).should eq(QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V4)
 
-          rt_mem = Colonnade::Tiered::CompanionIndex.from_bytes(raw_v4)
-          rt_io = Colonnade::Tiered::CompanionIndex.read_from(IO::Memory.new(raw_v4, writable: false))
+          rt_mem = QueryFlow::Tiered::CompanionIndex.from_bytes(raw_v4)
+          rt_io = QueryFlow::Tiered::CompanionIndex.read_from(IO::Memory.new(raw_v4, writable: false))
           [rt_mem, rt_io].each do |idx|
             idx.chunk_size.should eq(2_500)
             idx.num_chunks.should eq(4)
@@ -1325,45 +1325,45 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             idx.chunk_sbbfs["trace_id"].size.should eq(4)
 
             # Row 5_123 lives strictly in chunk 2 (5000...7500)
-            f_pt = Colonnade::Tiered::CompanionIndexFilter.compile([Colonnade.col("trace_id").eq(sprintf("trace-%08x", 5_123))])
+            f_pt = QueryFlow::Tiered::CompanionIndexFilter.compile([QueryFlow.col("trace_id").eq(sprintf("trace-%08x", 5_123))])
             hits = idx.matching_chunks(f_pt)
             hits.should_not be_nil
             hits.not_nil!.should contain(2)
             hits.not_nil!.size.should be <= 2
 
             # Absent trace_id -> empty chunk list
-            f_miss = Colonnade::Tiered::CompanionIndexFilter.compile([Colonnade.col("trace_id").eq("trace-nonexistent-xyz")])
+            f_miss = QueryFlow::Tiered::CompanionIndexFilter.compile([QueryFlow.col("trace_id").eq("trace-nonexistent-xyz")])
             idx.matching_chunks(f_miss).should eq([] of Int32)
 
             # No Bloom predicates -> returns nil
-            f_time = Colonnade::Tiered::CompanionIndexFilter.compile([Colonnade.col("ts") > 0_i64], time_column: "ts")
+            f_time = QueryFlow::Tiered::CompanionIndexFilter.compile([QueryFlow.col("ts") > 0_i64], time_column: "ts")
             idx.matching_chunks(f_time).should be_nil
 
             # Unindexed column equality -> returns nil
-            f_unidx = Colonnade::Tiered::CompanionIndexFilter.compile([Colonnade.col("service").eq("svc-1")])
+            f_unidx = QueryFlow::Tiered::CompanionIndexFilter.compile([QueryFlow.col("service").eq("svc-1")])
             idx.matching_chunks(f_unidx).should be_nil
           end
 
           # 3. Backwards-compatible v1/v2/v3 reading: matching_chunks returns nil, file-level works
-          raw_v3 = multi_cidx.to_bytes(version: Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V3)
-          IO::ByteFormat::LittleEndian.decode(UInt16, raw_v3[4, 2]).should eq(Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V3)
-          rt_v3 = Colonnade::Tiered::CompanionIndex.from_bytes(raw_v3)
+          raw_v3 = multi_cidx.to_bytes(version: QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V3)
+          IO::ByteFormat::LittleEndian.decode(UInt16, raw_v3[4, 2]).should eq(QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V3)
+          rt_v3 = QueryFlow::Tiered::CompanionIndex.from_bytes(raw_v3)
           rt_v3.has_chunk_sbbfs?.should be_false
           rt_v3.chunk_size.should eq(0)
           rt_v3.num_chunks.should eq(0)
-          f_pt = Colonnade::Tiered::CompanionIndexFilter.compile([Colonnade.col("trace_id").eq(sprintf("trace-%08x", 5_123))])
+          f_pt = QueryFlow::Tiered::CompanionIndexFilter.compile([QueryFlow.col("trace_id").eq(sprintf("trace-%08x", 5_123))])
           rt_v3.matching_chunks(f_pt).should be_nil
           rt_v3.matches_filter?(f_pt).should be_true
 
-          bf = Colonnade::Tiered::CompanionIndex::BloomFilter.for_items(64)
+          bf = QueryFlow::Tiered::CompanionIndex::BloomFilter.for_items(64)
           bf.add("legacy-trace")
-          legacy_idx = Colonnade::Tiered::CompanionIndex.new(
+          legacy_idx = QueryFlow::Tiered::CompanionIndex.new(
             time_column: "ts",
             row_count: 100_i64,
             bloom_filters: {"trace_id" => bf},
           )
-          [Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V1, Colonnade::Tiered::CompanionIndex::FORMAT_VERSION_V2].each do |ver|
-            rt_legacy = Colonnade::Tiered::CompanionIndex.from_bytes(legacy_idx.to_bytes(version: ver))
+          [QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V1, QueryFlow::Tiered::CompanionIndex::FORMAT_VERSION_V2].each do |ver|
+            rt_legacy = QueryFlow::Tiered::CompanionIndex.from_bytes(legacy_idx.to_bytes(version: ver))
             rt_legacy.has_chunk_sbbfs?.should be_false
             rt_legacy.matching_chunks(f_pt).should be_nil
             rt_legacy.bloom_might_contain?("trace_id", "legacy-trace").should be_true
@@ -1375,11 +1375,11 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
     end
 
     it "prunes 3 of 4 chunks on a 200,000-row cold Vortex file for = and IN, finds every chunk boundary row, and handles OR soundly with zero leaks" do
-      tmp_dir = File.tempname("colonnade_cidx_v4_200k")
+      tmp_dir = File.tempname("queryflow_cidx_v4_200k")
       Dir.mkdir_p(tmp_dir)
       begin
         with_checked_pool do |pool|
-          store = Colonnade::IOStore::LocalObjectStore.new(tmp_dir, durable: false)
+          store = QueryFlow::IOStore::LocalObjectStore.new(tmp_dir, durable: false)
           schema = Arrow::Schema.new([
             Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
             Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
@@ -1387,20 +1387,20 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             Arrow::Field.new("latency_ms", Arrow::DataType.int64, nullable: false),
             Arrow::Field.new("chunk_tag", Arrow::DataType.int32, nullable: false),
           ])
-          cfg = Colonnade::Tiered::TieredConfig.new(
+          cfg = QueryFlow::Tiered::TieredConfig.new(
             table_name: "cold_v4_spans",
             node_id: "v4-node-1",
             time_column: "ts",
             bloom_columns: ["trace_id", "chunk_tag"],
             sort_columns: ["ts"],
-            cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+            cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
             use_manifest: true,
             write_companion_index: true,
             write_fts_index: false,
             enable_mmap: true,
           )
-          tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
-          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
+          session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
           session.register_table("cold_v4_spans", tbl)
 
           begin
@@ -1434,7 +1434,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
             entry = tbl.latest_manifest.not_nil!.files[0]
             cidx = tbl.load_companion_index(entry.path, cidx_path: entry.cidx_path).not_nil!
-            meta = Colonnade::Vortex::Reader.read_metadata(tbl.cold_read_store, entry.path)
+            meta = QueryFlow::Vortex::Reader.read_metadata(tbl.cold_read_store, entry.path)
 
             # Verify exact 4-chunk layout alignment (65536 + 65536 + 65536 + 3392 = 200000)
             meta.num_chunks.should eq(4)
@@ -1450,8 +1450,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             # 1. Point lookup prunes 3 of 4 chunks and returns exact row
             target_idx = 140_000 # strictly in chunk 2
             target_tid = trace_at.call(target_idx)
-            eq_expr = Colonnade.col("trace_id").eq(Colonnade.lit(target_tid)).as(Colonnade::LogicalExpr)
-            cidx_filter = Colonnade::Tiered::CompanionIndexFilter.compile([eq_expr], time_column: "ts")
+            eq_expr = QueryFlow.col("trace_id").eq(QueryFlow.lit(target_tid)).as(QueryFlow::LogicalExpr)
+            cidx_filter = QueryFlow::Tiered::CompanionIndexFilter.compile([eq_expr], time_column: "ts")
             cidx.matching_chunks(cidx_filter).should eq([2])
             tbl.cold_vortex_active_chunks(entry, [eq_expr]).should eq([2])
 
@@ -1466,12 +1466,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             # 2. IN (...) lookup targeting chunks 0 and 3 prunes 2 of 4 chunks and returns both rows
             tid_c0 = trace_at.call(12_345)
             tid_c3 = trace_at.call(198_500)
-            in_expr = Colonnade::InListExpr.new(
-              Colonnade.col("trace_id"),
-              [Colonnade.lit(tid_c0).as(Colonnade::LogicalExpr), Colonnade.lit(tid_c3).as(Colonnade::LogicalExpr)],
+            in_expr = QueryFlow::InListExpr.new(
+              QueryFlow.col("trace_id"),
+              [QueryFlow.lit(tid_c0).as(QueryFlow::LogicalExpr), QueryFlow.lit(tid_c3).as(QueryFlow::LogicalExpr)],
               negated: false,
-            ).as(Colonnade::LogicalExpr)
-            in_filter = Colonnade::Tiered::CompanionIndexFilter.compile([in_expr], time_column: "ts")
+            ).as(QueryFlow::LogicalExpr)
+            in_filter = QueryFlow::Tiered::CompanionIndexFilter.compile([in_expr], time_column: "ts")
             cidx.matching_chunks(in_filter).should eq([0, 3])
             tbl.cold_vortex_active_chunks(entry, [in_expr]).should eq([0, 3])
 
@@ -1484,16 +1484,16 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
             # 3. Intersection of per-chunk SBBF + Vortex zone maps: IN (chunk 0, chunk 3) AND ts >= chunk 3 start -> ONLY chunk 3!
             ts_c3_start = 1_700_000_000_000_000_000_i64 + 196_608_i64 * 1_000_000_i64
-            ts_expr = (Colonnade.col("ts") >= Colonnade.lit(ts_c3_start)).as(Colonnade::LogicalExpr)
+            ts_expr = (QueryFlow.col("ts") >= QueryFlow.lit(ts_c3_start)).as(QueryFlow::LogicalExpr)
             tbl.cold_vortex_active_chunks(entry, [in_expr, ts_expr]).should eq([3])
 
             # 4. Cross-chunk conjunctive miss: trace_id in chunk 0 AND chunk_tag = 3 (only in chunk 3)
             #    File-level SBBF matches BOTH columns, but per-chunk SBBF returns [] -> prunes whole file!
             cross_filters = [
-              Colonnade.col("trace_id").eq(Colonnade.lit(tid_c0)).as(Colonnade::LogicalExpr),
-              Colonnade.col("chunk_tag").eq(Colonnade.lit(3)).as(Colonnade::LogicalExpr),
+              QueryFlow.col("trace_id").eq(QueryFlow.lit(tid_c0)).as(QueryFlow::LogicalExpr),
+              QueryFlow.col("chunk_tag").eq(QueryFlow.lit(3)).as(QueryFlow::LogicalExpr),
             ]
-            cross_cidx_f = Colonnade::Tiered::CompanionIndexFilter.compile(cross_filters, time_column: "ts")
+            cross_cidx_f = QueryFlow::Tiered::CompanionIndexFilter.compile(cross_filters, time_column: "ts")
             cidx.matches_filter?(cross_cidx_f).should be_true
             cidx.matching_chunks(cross_cidx_f).should eq([] of Int32)
             phys_cross = session.create_physical_plan(
@@ -1507,8 +1507,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             boundary_rows.each do |row_idx|
               expected_chunk = row_idx // 65_536
               btid = trace_at.call(row_idx)
-              b_expr = Colonnade.col("trace_id").eq(Colonnade.lit(btid)).as(Colonnade::LogicalExpr)
-              b_filter = Colonnade::Tiered::CompanionIndexFilter.compile([b_expr], time_column: "ts")
+              b_expr = QueryFlow.col("trace_id").eq(QueryFlow.lit(btid)).as(QueryFlow::LogicalExpr)
+              b_filter = QueryFlow::Tiered::CompanionIndexFilter.compile([b_expr], time_column: "ts")
               matched_chunks = cidx.matching_chunks(b_filter)
               matched_chunks.should_not be_nil
               matched_chunks.not_nil!.should contain(expected_chunk)
@@ -1524,10 +1524,10 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
             # 6. OR predicate soundness:
             # 6a. OR with non-Bloom branch (`latency_ms > 999_999`) -> matching_chunks returns nil (never falsely prunes!)
-            or_non_bloom = Colonnade.col("trace_id").eq(Colonnade.lit(tid_c0)).or(
-              Colonnade.col("latency_ms") > Colonnade.lit(999_999_i64)
-            ).as(Colonnade::LogicalExpr)
-            cidx.matching_chunks(Colonnade::Tiered::CompanionIndexFilter.compile([or_non_bloom])).should be_nil
+            or_non_bloom = QueryFlow.col("trace_id").eq(QueryFlow.lit(tid_c0)).or(
+              QueryFlow.col("latency_ms") > QueryFlow.lit(999_999_i64)
+            ).as(QueryFlow::LogicalExpr)
+            cidx.matching_chunks(QueryFlow::Tiered::CompanionIndexFilter.compile([or_non_bloom])).should be_nil
             res_or1 = session.collect(session.sql("SELECT trace_id FROM cold_v4_spans WHERE trace_id = '#{tid_c0}' OR latency_ms > 999999"))
             begin
               res_or1.sum(&.row_count).should eq(1)
@@ -1536,10 +1536,10 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             end
 
             # 6b. OR with unindexed column branch (`service = 'svc-0'`) -> matching_chunks returns nil (never falsely prunes!)
-            or_unindexed = Colonnade.col("trace_id").eq(Colonnade.lit(tid_c0)).or(
-              Colonnade.col("service").eq(Colonnade.lit("svc-nonexistent"))
-            ).as(Colonnade::LogicalExpr)
-            cidx.matching_chunks(Colonnade::Tiered::CompanionIndexFilter.compile([or_unindexed])).should be_nil
+            or_unindexed = QueryFlow.col("trace_id").eq(QueryFlow.lit(tid_c0)).or(
+              QueryFlow.col("service").eq(QueryFlow.lit("svc-nonexistent"))
+            ).as(QueryFlow::LogicalExpr)
+            cidx.matching_chunks(QueryFlow::Tiered::CompanionIndexFilter.compile([or_unindexed])).should be_nil
             res_or2 = session.collect(session.sql("SELECT trace_id FROM cold_v4_spans WHERE trace_id = '#{tid_c0}' OR service = 'svc-nonexistent'"))
             begin
               res_or2.sum(&.row_count).should eq(1)
@@ -1548,10 +1548,10 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             end
 
             # 6c. OR where EVERY branch IS Bloom-indexed -> prunes to exact matching chunks [0, 3]!
-            or_indexed = Colonnade.col("trace_id").eq(Colonnade.lit(tid_c0)).or(
-              Colonnade.col("trace_id").eq(Colonnade.lit(tid_c3))
-            ).as(Colonnade::LogicalExpr)
-            cidx.matching_chunks(Colonnade::Tiered::CompanionIndexFilter.compile([or_indexed])).should eq([0, 3])
+            or_indexed = QueryFlow.col("trace_id").eq(QueryFlow.lit(tid_c0)).or(
+              QueryFlow.col("trace_id").eq(QueryFlow.lit(tid_c3))
+            ).as(QueryFlow::LogicalExpr)
+            cidx.matching_chunks(QueryFlow::Tiered::CompanionIndexFilter.compile([or_indexed])).should eq([0, 3])
             res_or3 = session.collect(session.sql("SELECT trace_id FROM cold_v4_spans WHERE trace_id = '#{tid_c0}' OR trace_id = '#{tid_c3}'"))
             begin
               res_or3.sum(&.row_count).should eq(2)
@@ -1560,12 +1560,12 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
             end
 
             # 6d. NOT IN is never falsely pruned
-            not_in = Colonnade::InListExpr.new(
-              Colonnade.col("trace_id"),
-              [Colonnade.lit(tid_c0).as(Colonnade::LogicalExpr)],
+            not_in = QueryFlow::InListExpr.new(
+              QueryFlow.col("trace_id"),
+              [QueryFlow.lit(tid_c0).as(QueryFlow::LogicalExpr)],
               negated: true,
-            ).as(Colonnade::LogicalExpr)
-            cidx.matching_chunks(Colonnade::Tiered::CompanionIndexFilter.compile([not_in])).should be_nil
+            ).as(QueryFlow::LogicalExpr)
+            cidx.matching_chunks(QueryFlow::Tiered::CompanionIndexFilter.compile([not_in])).should be_nil
 
             # 7. Verify cached .cidx LRU is reused (0 extra disk reads after initial load)
             tbl.reset_cidx_reads_count
@@ -1587,25 +1587,25 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
 
     it "maintains 1-to-1 chunk alignment through compact_cold and multi-partition parallel scans with zero leaks" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_v3_schema
         # Small custom chunk_rows = 2_048 to test multi-chunk compaction & multi-partition scans rapidly
-        vtx_opts = Colonnade::Vortex::WriterOptions.new(chunk_rows: 2_048)
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        vtx_opts = QueryFlow::Vortex::WriterOptions.new(chunk_rows: 2_048)
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "compact_v4_spans",
           node_id: "compact-v4-1",
           time_column: "ts",
           bloom_columns: ["trace_id", "status_code"],
           sort_columns: ["ts"],
-          cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+          cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
           vortex_options: vtx_opts,
           use_manifest: true,
           write_companion_index: true,
           write_fts_index: false,
         )
 
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
-        ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
+        ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
         begin
           # Flush 4 separate cold files of 2,000 rows each (8,000 rows total)
@@ -1624,7 +1624,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           entry = manifest.files[0]
 
           cidx = tbl.load_companion_index(entry.path, cidx_path: entry.cidx_path).not_nil!
-          meta = Colonnade::Vortex::Reader.read_metadata(tbl.cold_read_store, entry.path)
+          meta = QueryFlow::Vortex::Reader.read_metadata(tbl.cold_read_store, entry.path)
           meta.num_chunks.should eq(4)
           cidx.chunk_size.should eq(2_048)
           cidx.num_chunks.should eq(4)
@@ -1633,7 +1633,7 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           # Verify boundary rows in compacted file across all 4 chunks
           [0, 2_047, 2_048, 4_095, 4_096, 6_143, 6_144, 7_999].each do |row_idx|
             tid = sprintf("trace-%08x", row_idx)
-            pred = Colonnade.col("trace_id").eq(Colonnade.lit(tid)).as(Colonnade::LogicalExpr)
+            pred = QueryFlow.col("trace_id").eq(QueryFlow.lit(tid)).as(QueryFlow::LogicalExpr)
             active = tbl.cold_vortex_active_chunks(entry, [pred]).not_nil!
             active.should contain(row_idx // 2_048)
             active.size.should be <= 2
@@ -1661,11 +1661,11 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           # Raw scan prunes 7 of 10 chunks (decodes only 1856 + 2048 + 2048 = 5952 rows out of 18,000 total!);
           # FilterExec on top yields the exact 3 matching rows.
           tids = [sprintf("trace-%08x", 6_500), sprintf("trace-%08x", 12_500), sprintf("trace-%08x", 17_500)]
-          in_pred = Colonnade::InListExpr.new(
-            Colonnade.col("trace_id"),
-            tids.map { |t| Colonnade.lit(t).as(Colonnade::LogicalExpr) },
+          in_pred = QueryFlow::InListExpr.new(
+            QueryFlow.col("trace_id"),
+            tids.map { |t| QueryFlow.lit(t).as(QueryFlow::LogicalExpr) },
             negated: false,
-          ).as(Colonnade::LogicalExpr)
+          ).as(QueryFlow::LogicalExpr)
           scan_mp = tbl.scan([1], [in_pred], nil).with_target_partitions(2)
           scan_mp.partitions.should eq(2)
           scanned_mp = 0
@@ -1676,8 +1676,8 @@ describe "CompanionIndex v3 SBBF, Parallel Flush & Mmap Cold Reads" do
           end
           scanned_mp.should eq(1_856 + 2_048 + 2_048)
 
-          phys_in = Colonnade::PhysicalExprCompiler.compile(in_pred, scan_mp.schema)
-          filter_mp = Colonnade::Physical::FilterExec.new(scan_mp, phys_in)
+          phys_in = QueryFlow::PhysicalExprCompiler.compile(in_pred, scan_mp.schema)
+          filter_mp = QueryFlow::Physical::FilterExec.new(scan_mp, phys_in)
           found_mp = 0
           scan_mp.partitions.times do |pi|
             batches = filter_mp.execute(pi, ctx).collect_batches

@@ -1,5 +1,5 @@
 require "json"
-require "../src/colonnade-tiered-storage"
+require "../src/queryflow-tiered-storage"
 
 struct BenchResult
   include JSON::Serializable
@@ -153,19 +153,19 @@ begin
     samples = Array(Float64).new(iterations)
 
     (warmup + iterations).times do |run_idx|
-      store = Colonnade::IOStore::MemoryObjectStore.new
-      wal = Colonnade::Tiered::ObjectWal.new(store, node_id: "bench-node", max_segment_bytes: 16_i64 * 1024 * 1024)
-      cfg = Colonnade::Tiered::TieredConfig.new(
+      store = QueryFlow::IOStore::MemoryObjectStore.new
+      wal = QueryFlow::Tiered::ObjectWal.new(store, node_id: "bench-node", max_segment_bytes: 16_i64 * 1024 * 1024)
+      cfg = QueryFlow::Tiered::TieredConfig.new(
         table_name: "events",
         node_id: "bench-node",
         time_column: "ts",
         bloom_columns: ["trace_id"],
         trigram_columns: ["body"],
-        cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+        cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
         hot_max_rows: 100_000_i64,
         auto_flush: false,
       )
-      tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg, wal: wal)
+      tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg, wal: wal)
       begin
         t0 = Time.instant
         num_batches.times do |bi|
@@ -191,19 +191,19 @@ begin
     samples = Array(Float64).new(iterations)
 
     (warmup + iterations).times do |run_idx|
-      store = Colonnade::IOStore::MemoryObjectStore.new
-      cfg = Colonnade::Tiered::TieredConfig.new(
+      store = QueryFlow::IOStore::MemoryObjectStore.new
+      cfg = QueryFlow::Tiered::TieredConfig.new(
         table_name: "events",
         node_id: "bench-node",
         time_column: "ts",
         bloom_columns: ["trace_id"],
         trigram_columns: ["body"],
-        cold_format: Colonnade::Tiered::ColdFormat::Vortex,
+        cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
         use_manifest: true,
         write_companion_index: true,
         write_fts_index: false,
       )
-      tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+      tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
       begin
         num_batches.times do |bi|
           tbl.append(batches[bi], wal_seq: (bi + 1).to_u64)
@@ -227,13 +227,13 @@ begin
   begin
     num_files = 50_000
     tenants = ["acme", "globex", "initech", "umbrella"]
-    entries = Array(Colonnade::Tiered::ManifestFileEntry).new(num_files) do |i|
+    entries = Array(QueryFlow::Tiered::ManifestFileEntry).new(num_files) do |i|
       svc = "svc-#{i % 25}"
       base_ts = 1_700_000_000_000_000_000_i64 + (i // 100).to_i64 * 60_000_000_000_i64
       status_min = (i % 10 == 0) ? 500_i64 : 200_i64
       status_max = (i % 10 == 0) ? 504_i64 : 204_i64
       lat_base = (i % 20).to_i64 * 50_i64
-      Colonnade::Tiered::ManifestFileEntry.new(
+      QueryFlow::Tiered::ManifestFileEntry.new(
         path: "cold/part-#{i}.vortex",
         tenant_id: tenants[i % tenants.size],
         format: "vortex",
@@ -242,34 +242,34 @@ begin
         row_count: 50_000_i64,
         size_bytes: 1_048_576_i64,
         column_stats: {
-          "service"    => Colonnade::Tiered::ColumnStatSummary.new(min_str: svc, max_str: svc, null_count: 0_i64),
-          "status"     => Colonnade::Tiered::ColumnStatSummary.new(min_i64: status_min, max_i64: status_max, null_count: 0_i64),
-          "latency_ms" => Colonnade::Tiered::ColumnStatSummary.new(min_i64: lat_base, max_i64: lat_base + 49_i64, null_count: 0_i64),
+          "service"    => QueryFlow::Tiered::ColumnStatSummary.new(min_str: svc, max_str: svc, null_count: 0_i64),
+          "status"     => QueryFlow::Tiered::ColumnStatSummary.new(min_i64: status_min, max_i64: status_max, null_count: 0_i64),
+          "latency_ms" => QueryFlow::Tiered::ColumnStatSummary.new(min_i64: lat_base, max_i64: lat_base + 49_i64, null_count: 0_i64),
         },
       )
     end
-    manifest = Colonnade::Tiered::TableManifest.new(snapshot_id: 1_u64, files: entries)
+    manifest = QueryFlow::Tiered::TableManifest.new(snapshot_id: 1_u64, files: entries)
 
     filters = [
-      Colonnade::BinaryExpr.new(
-        Colonnade::ColumnExpr.new("ts"),
-        Colonnade::BinaryOp::Gte,
-        Colonnade::LiteralExpr.new(Colonnade::ScalarValue.new(Arrow::DataType.int64, 1_700_000_000_000_000_000_i64 + 100_i64 * 60_000_000_000_i64)),
-      ).as(Colonnade::LogicalExpr),
-      Colonnade::BinaryExpr.new(
-        Colonnade::ColumnExpr.new("service"),
-        Colonnade::BinaryOp::Eq,
-        Colonnade::LiteralExpr.new(Colonnade::ScalarValue.new(Arrow::DataType.utf8_view, "svc-10")),
-      ).as(Colonnade::LogicalExpr),
-      Colonnade::BinaryExpr.new(
-        Colonnade::ColumnExpr.new("status"),
-        Colonnade::BinaryOp::Gte,
-        Colonnade::LiteralExpr.new(Colonnade::ScalarValue.new(Arrow::DataType.int64, 500_i64)),
-      ).as(Colonnade::LogicalExpr),
+      QueryFlow::BinaryExpr.new(
+        QueryFlow::ColumnExpr.new("ts"),
+        QueryFlow::BinaryOp::Gte,
+        QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.new(Arrow::DataType.int64, 1_700_000_000_000_000_000_i64 + 100_i64 * 60_000_000_000_i64)),
+      ).as(QueryFlow::LogicalExpr),
+      QueryFlow::BinaryExpr.new(
+        QueryFlow::ColumnExpr.new("service"),
+        QueryFlow::BinaryOp::Eq,
+        QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.new(Arrow::DataType.utf8_view, "svc-10")),
+      ).as(QueryFlow::LogicalExpr),
+      QueryFlow::BinaryExpr.new(
+        QueryFlow::ColumnExpr.new("status"),
+        QueryFlow::BinaryOp::Gte,
+        QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.new(Arrow::DataType.int64, 500_i64)),
+      ).as(QueryFlow::LogicalExpr),
     ]
 
     results << run_bench("manifest_prune_50k_files", num_files.to_i64, "files/s", warmup: 2, iterations: 12) do
-      zm = Colonnade::Tiered::ManifestZoneMapFilter.compile(filters, time_column: "ts")
+      zm = QueryFlow::Tiered::ManifestZoneMapFilter.compile(filters, time_column: "ts")
       matched = 0_i64
       pruned = 0_i64
       manifest.files.each do |entry|
@@ -290,4 +290,4 @@ end
 
 raise "Memory leak detected: #{pool.used_bytes} bytes / #{pool.live_allocations} live" unless pool.used_bytes == 0_i64 && pool.live_allocations == 0_i64
 raise "Unexpected sink" if sink == -1_i64
-emit_report(BenchReport.new("colonnade-tiered-storage", results), json_mode)
+emit_report(BenchReport.new("queryflow-tiered-storage", results), json_mode)

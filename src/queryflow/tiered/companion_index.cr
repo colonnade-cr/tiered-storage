@@ -1,15 +1,15 @@
-require "colonnade-bloom"
+require "queryflow-bloom"
 require "arrow-parquet"
-require "colonnade-search"
+require "queryflow-search"
 
-module Colonnade
+module QueryFlow
   module Tiered
     # Pure-Crystal FNV-1a 64-bit + SplitMix64 hashing primitives used by
     # `BloomFilter` and `TrigramIndex`.
     #
     # ```
-    # h = Colonnade::Tiered::IndexHash.fnv1a_64("trace-123".to_slice)
-    # mixed = Colonnade::Tiered::IndexHash.splitmix64(h)
+    # h = QueryFlow::Tiered::IndexHash.fnv1a_64("trace-123".to_slice)
+    # mixed = QueryFlow::Tiered::IndexHash.splitmix64(h)
     # ```
     module IndexHash
       extend self
@@ -88,7 +88,7 @@ module Colonnade
     # equality pruning on high-cardinality columns (e.g. `trace_id`, `span_id`, `user_id`).
     #
     # ```
-    # bf = Colonnade::Tiered::BloomFilter.for_items(100)
+    # bf = QueryFlow::Tiered::BloomFilter.for_items(100)
     # bf.add("trace-aaa-111")
     # bf.might_contain?("trace-aaa-111") # => true
     # bf.might_contain?("trace-zzz-999") # => false
@@ -226,7 +226,7 @@ module Colonnade
     # trigrams for skipping cold Parquet/Vortex files on substring, LIKE, and FTS predicates.
     #
     # ```
-    # ti = Colonnade::Tiered::TrigramIndex.for_rows(1_000)
+    # ti = QueryFlow::Tiered::TrigramIndex.for_rows(1_000)
     # ti.add_text("Connection timeout on upstream gateway")
     # ti.might_contain?("TIMEOUT")  # => true
     # ti.might_contain?("deadlock") # => false
@@ -437,7 +437,7 @@ module Colonnade
     #   `num_chunks > 1`, plus optional legacy `BloomFilter` and adaptive `TrigramIndex`.
     #
     # ```
-    # cidx = Colonnade::Tiered::CompanionIndex.build(
+    # cidx = QueryFlow::Tiered::CompanionIndex.build(
     #   batch,
     #   bloom_cols: ["trace_id"],
     #   trigram_cols: ["body"],
@@ -446,12 +446,12 @@ module Colonnade
     # cidx.bloom_might_contain?("trace_id", "trace-aaa-111") # => true
     # cidx.trigram_might_contain?("body", "timeout")         # => true
     #
-    # restored = Colonnade::Tiered::CompanionIndex.from_bytes(cidx.to_bytes)
+    # restored = QueryFlow::Tiered::CompanionIndex.from_bytes(cidx.to_bytes)
     # restored.row_count # => batch.row_count
     # ```
     class CompanionIndex
-      # Alias for `Colonnade::Tiered::BloomFilter` retained for backwards compatibility.
-      alias BloomFilter = Colonnade::Tiered::BloomFilter
+      # Alias for `QueryFlow::Tiered::BloomFilter` retained for backwards compatibility.
+      alias BloomFilter = QueryFlow::Tiered::BloomFilter
 
       # Binary file magic header (`"CIDX"`).
       MAGIC = Bytes[67, 73, 68, 88]
@@ -536,7 +536,7 @@ module Colonnade
       property file_size_bytes : Int64
 
       # File-level cache-line-aligned XXH64 `SplitBlockBloomFilter`s keyed by column name.
-      getter sbbf_filters : Hash(String, Colonnade::Bloom::SplitBlockBloomFilter)
+      getter sbbf_filters : Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter)
 
       # Recorded `SbbfValueKind` for each column in `#sbbf_filters`.
       getter sbbf_kinds : Hash(String, SbbfValueKind)
@@ -554,7 +554,7 @@ module Colonnade
       getter num_chunks : Int32
 
       # Per-chunk `SplitBlockBloomFilter` arrays keyed by column name (v4 sidecars).
-      getter chunk_sbbfs : Hash(String, Array(Colonnade::Bloom::SplitBlockBloomFilter))
+      getter chunk_sbbfs : Hash(String, Array(QueryFlow::Bloom::SplitBlockBloomFilter))
 
       # Creates a `CompanionIndex` directly from pre-built filter maps and metadata.
       # Prefer `.build` to construct from an `Arrow::RecordBatch`.
@@ -566,11 +566,11 @@ module Colonnade
         @file_size_bytes : Int64 = 0_i64,
         @bloom_filters : Hash(String, BloomFilter) = {} of String => BloomFilter,
         @trigram_indexes : Hash(String, TrigramIndex) = {} of String => TrigramIndex,
-        @sbbf_filters : Hash(String, Colonnade::Bloom::SplitBlockBloomFilter) = {} of String => Colonnade::Bloom::SplitBlockBloomFilter,
+        @sbbf_filters : Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter) = {} of String => QueryFlow::Bloom::SplitBlockBloomFilter,
         @sbbf_kinds : Hash(String, SbbfValueKind) = {} of String => SbbfValueKind,
         @chunk_size : Int32 = 0,
         @num_chunks : Int32 = 0,
-        @chunk_sbbfs : Hash(String, Array(Colonnade::Bloom::SplitBlockBloomFilter)) = {} of String => Array(Colonnade::Bloom::SplitBlockBloomFilter),
+        @chunk_sbbfs : Hash(String, Array(QueryFlow::Bloom::SplitBlockBloomFilter)) = {} of String => Array(QueryFlow::Bloom::SplitBlockBloomFilter),
       )
       end
 
@@ -710,12 +710,12 @@ module Colonnade
                      end
         build_chunks = num_chunks > 1
 
-        sbbfs = Hash(String, Colonnade::Bloom::SplitBlockBloomFilter).new(initial_capacity: bloom_cols.size)
+        sbbfs = Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter).new(initial_capacity: bloom_cols.size)
         sbbf_kinds = Hash(String, SbbfValueKind).new(initial_capacity: bloom_cols.size)
         chunk_sbbfs = if build_chunks
-                        Hash(String, Array(Colonnade::Bloom::SplitBlockBloomFilter)).new(initial_capacity: bloom_cols.size)
+                        Hash(String, Array(QueryFlow::Bloom::SplitBlockBloomFilter)).new(initial_capacity: bloom_cols.size)
                       else
-                        {} of String => Array(Colonnade::Bloom::SplitBlockBloomFilter)
+                        {} of String => Array(QueryFlow::Bloom::SplitBlockBloomFilter)
                       end
         ndv = Math.max(row_count.to_i64, 64_i64)
         bloom_cols.each do |col_name|
@@ -724,14 +724,14 @@ module Colonnade
           col = batch[col_idx]
           kind = SbbfValueKind.for_column(col)
           next if kind.unknown?
-          sbbf = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(ndv, sbbf_fpp)
+          sbbf = QueryFlow::Bloom::SplitBlockBloomFilter.for_expected_ndv(ndv, sbbf_fpp)
           if build_chunks
-            c_filters = Array(Colonnade::Bloom::SplitBlockBloomFilter).new(num_chunks)
+            c_filters = Array(QueryFlow::Bloom::SplitBlockBloomFilter).new(num_chunks)
             num_chunks.times do |ci|
               c_start = ci * effective_chunk_size
               c_end = Math.min(c_start + effective_chunk_size, row_count)
               c_ndv = Math.max((c_end - c_start).to_i64, 64_i64)
-              c_sbbf = Colonnade::Bloom::SplitBlockBloomFilter.for_expected_ndv(c_ndv, sbbf_fpp)
+              c_sbbf = QueryFlow::Bloom::SplitBlockBloomFilter.for_expected_ndv(c_ndv, sbbf_fpp)
               insert_column_range_dual(sbbf, c_sbbf, col, sel, c_start, c_end)
               c_filters << c_sbbf
             end
@@ -827,8 +827,8 @@ module Colonnade
       # Single-pass XXH64 hashing over logical rows `[start_row, end_row)` into both
       # the file-level SBBF and the current chunk's SBBF (zero extra allocations).
       private def self.insert_column_range_dual(
-        file_sbbf : Colonnade::Bloom::SplitBlockBloomFilter,
-        chunk_sbbf : Colonnade::Bloom::SplitBlockBloomFilter,
+        file_sbbf : QueryFlow::Bloom::SplitBlockBloomFilter,
+        chunk_sbbf : QueryFlow::Bloom::SplitBlockBloomFilter,
         col : Arrow::ColumnArray,
         sel : Arrow::SelectionVector?,
         start_row : Int32,
@@ -845,10 +845,10 @@ module Colonnade
               b1 = col.raw_bytes(r &+ 1)
               b2 = col.raw_bytes(r &+ 2)
               b3 = col.raw_bytes(r &+ 3)
-              h0 = Colonnade::Bloom::Hasher.xxh64_bytes(b0.to_unsafe, b0.size)
-              h1 = Colonnade::Bloom::Hasher.xxh64_bytes(b1.to_unsafe, b1.size)
-              h2 = Colonnade::Bloom::Hasher.xxh64_bytes(b2.to_unsafe, b2.size)
-              h3 = Colonnade::Bloom::Hasher.xxh64_bytes(b3.to_unsafe, b3.size)
+              h0 = QueryFlow::Bloom::Hasher.xxh64_bytes(b0.to_unsafe, b0.size)
+              h1 = QueryFlow::Bloom::Hasher.xxh64_bytes(b1.to_unsafe, b1.size)
+              h2 = QueryFlow::Bloom::Hasher.xxh64_bytes(b2.to_unsafe, b2.size)
+              h3 = QueryFlow::Bloom::Hasher.xxh64_bytes(b3.to_unsafe, b3.size)
               file_sbbf.insert_hash(h0)
               chunk_sbbf.insert_hash(h0)
               file_sbbf.insert_hash(h1)
@@ -861,7 +861,7 @@ module Colonnade
             end
             while r < end_row
               raw = col.raw_bytes(r)
-              h = Colonnade::Bloom::Hasher.xxh64_bytes(raw.to_unsafe, raw.size)
+              h = QueryFlow::Bloom::Hasher.xxh64_bytes(raw.to_unsafe, raw.size)
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
               r &+= 1
@@ -875,10 +875,10 @@ module Colonnade
               b1 = col.raw_bytes(r &+ 1)
               b2 = col.raw_bytes(r &+ 2)
               b3 = col.raw_bytes(r &+ 3)
-              h0 = Colonnade::Bloom::Hasher.xxh64_bytes(b0.to_unsafe, b0.size)
-              h1 = Colonnade::Bloom::Hasher.xxh64_bytes(b1.to_unsafe, b1.size)
-              h2 = Colonnade::Bloom::Hasher.xxh64_bytes(b2.to_unsafe, b2.size)
-              h3 = Colonnade::Bloom::Hasher.xxh64_bytes(b3.to_unsafe, b3.size)
+              h0 = QueryFlow::Bloom::Hasher.xxh64_bytes(b0.to_unsafe, b0.size)
+              h1 = QueryFlow::Bloom::Hasher.xxh64_bytes(b1.to_unsafe, b1.size)
+              h2 = QueryFlow::Bloom::Hasher.xxh64_bytes(b2.to_unsafe, b2.size)
+              h3 = QueryFlow::Bloom::Hasher.xxh64_bytes(b3.to_unsafe, b3.size)
               file_sbbf.insert_hash(h0)
               chunk_sbbf.insert_hash(h0)
               file_sbbf.insert_hash(h1)
@@ -891,7 +891,7 @@ module Colonnade
             end
             while r < end_row
               raw = col.raw_bytes(r)
-              h = Colonnade::Bloom::Hasher.xxh64_bytes(raw.to_unsafe, raw.size)
+              h = QueryFlow::Bloom::Hasher.xxh64_bytes(raw.to_unsafe, raw.size)
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
               r &+= 1
@@ -902,10 +902,10 @@ module Colonnade
             r = start_row
             limit = end_row &- 3
             while r < limit
-              h0 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r].to_u64!)
-              h1 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r &+ 1].to_u64!)
-              h2 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r &+ 2].to_u64!)
-              h3 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r &+ 3].to_u64!)
+              h0 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r].to_u64!)
+              h1 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r &+ 1].to_u64!)
+              h2 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r &+ 2].to_u64!)
+              h3 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r &+ 3].to_u64!)
               file_sbbf.insert_hash(h0)
               chunk_sbbf.insert_hash(h0)
               file_sbbf.insert_hash(h1)
@@ -917,7 +917,7 @@ module Colonnade
               r &+= 4
             end
             while r < end_row
-              h = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r].to_u64!)
+              h = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r].to_u64!)
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
               r &+= 1
@@ -928,10 +928,10 @@ module Colonnade
             r = start_row
             limit = end_row &- 3
             while r < limit
-              h0 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r])
-              h1 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r &+ 1])
-              h2 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r &+ 2])
-              h3 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r &+ 3])
+              h0 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r])
+              h1 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r &+ 1])
+              h2 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r &+ 2])
+              h3 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r &+ 3])
               file_sbbf.insert_hash(h0)
               chunk_sbbf.insert_hash(h0)
               file_sbbf.insert_hash(h1)
@@ -943,7 +943,7 @@ module Colonnade
               r &+= 4
             end
             while r < end_row
-              h = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r])
+              h = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r])
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
               r &+= 1
@@ -954,10 +954,10 @@ module Colonnade
             r = start_row
             limit = end_row &- 3
             while r < limit
-              h0 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r].to_u32!)
-              h1 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r &+ 1].to_u32!)
-              h2 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r &+ 2].to_u32!)
-              h3 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r &+ 3].to_u32!)
+              h0 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r].to_u32!)
+              h1 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r &+ 1].to_u32!)
+              h2 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r &+ 2].to_u32!)
+              h3 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r &+ 3].to_u32!)
               file_sbbf.insert_hash(h0)
               chunk_sbbf.insert_hash(h0)
               file_sbbf.insert_hash(h1)
@@ -969,7 +969,7 @@ module Colonnade
               r &+= 4
             end
             while r < end_row
-              h = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r].to_u32!)
+              h = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r].to_u32!)
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
               r &+= 1
@@ -980,10 +980,10 @@ module Colonnade
             r = start_row
             limit = end_row &- 3
             while r < limit
-              h0 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r])
-              h1 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r &+ 1])
-              h2 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r &+ 2])
-              h3 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r &+ 3])
+              h0 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r])
+              h1 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r &+ 1])
+              h2 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r &+ 2])
+              h3 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r &+ 3])
               file_sbbf.insert_hash(h0)
               chunk_sbbf.insert_hash(h0)
               file_sbbf.insert_hash(h1)
@@ -995,7 +995,7 @@ module Colonnade
               r &+= 4
             end
             while r < end_row
-              h = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r])
+              h = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r])
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
               r &+= 1
@@ -1006,10 +1006,10 @@ module Colonnade
             r = start_row
             limit = end_row &- 3
             while r < limit
-              h0 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r])
-              h1 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r &+ 1])
-              h2 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r &+ 2])
-              h3 = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r &+ 3])
+              h0 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r])
+              h1 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r &+ 1])
+              h2 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r &+ 2])
+              h3 = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r &+ 3])
               file_sbbf.insert_hash(h0)
               chunk_sbbf.insert_hash(h0)
               file_sbbf.insert_hash(h1)
@@ -1021,7 +1021,7 @@ module Colonnade
               r &+= 4
             end
             while r < end_row
-              h = Colonnade::Bloom::Hasher.xxh64_u64(ptr[r])
+              h = QueryFlow::Bloom::Hasher.xxh64_u64(ptr[r])
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
               r &+= 1
@@ -1032,10 +1032,10 @@ module Colonnade
             r = start_row
             limit = end_row &- 3
             while r < limit
-              h0 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r])
-              h1 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r &+ 1])
-              h2 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r &+ 2])
-              h3 = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r &+ 3])
+              h0 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r])
+              h1 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r &+ 1])
+              h2 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r &+ 2])
+              h3 = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r &+ 3])
               file_sbbf.insert_hash(h0)
               chunk_sbbf.insert_hash(h0)
               file_sbbf.insert_hash(h1)
@@ -1047,7 +1047,7 @@ module Colonnade
               r &+= 4
             end
             while r < end_row
-              h = Colonnade::Bloom::Hasher.xxh64_u32(ptr[r])
+              h = QueryFlow::Bloom::Hasher.xxh64_u32(ptr[r])
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
               r &+= 1
@@ -1061,7 +1061,7 @@ module Colonnade
           r = start_row
           while r < end_row
             phys = s_ptr[r].to_i32
-            if h = Colonnade::Bloom::Hasher.hash_column_row(col, phys)
+            if h = QueryFlow::Bloom::Hasher.hash_column_row(col, phys)
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
             end
@@ -1070,7 +1070,7 @@ module Colonnade
         else
           r = start_row
           while r < end_row
-            if h = Colonnade::Bloom::Hasher.hash_column_row(col, r)
+            if h = QueryFlow::Bloom::Hasher.hash_column_row(col, r)
               file_sbbf.insert_hash(h)
               chunk_sbbf.insert_hash(h)
             end
@@ -1318,13 +1318,13 @@ module Colonnade
         min_time = read_flag(io) ? io.read_bytes(Int64, IO::ByteFormat::LittleEndian) : nil
         max_time = read_flag(io) ? io.read_bytes(Int64, IO::ByteFormat::LittleEndian) : nil
 
-        sbbfs = {} of String => Colonnade::Bloom::SplitBlockBloomFilter
+        sbbfs = {} of String => QueryFlow::Bloom::SplitBlockBloomFilter
         sbbf_kinds = {} of String => SbbfValueKind
 
         if version >= FORMAT_VERSION_V3
           sbbf_count = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
           if sbbf_count > 0
-            sbbfs = Hash(String, Colonnade::Bloom::SplitBlockBloomFilter).new(initial_capacity: sbbf_count)
+            sbbfs = Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter).new(initial_capacity: sbbf_count)
             sbbf_kinds = Hash(String, SbbfValueKind).new(initial_capacity: sbbf_count)
           end
           sbbf_count.times do
@@ -1333,7 +1333,7 @@ module Colonnade
             kind = SbbfValueKind.from_value?(kind_byte) || SbbfValueKind::Unknown
             byte_len = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
             sbbf_bytes = read_payload_slice(io, byte_len, "CompanionIndex SBBF payload")
-            sbbfs[col] = Colonnade::Bloom::SplitBlockBloomFilter.from_bytes(sbbf_bytes)
+            sbbfs[col] = QueryFlow::Bloom::SplitBlockBloomFilter.from_bytes(sbbf_bytes)
             sbbf_kinds[col] = kind
           end
         end
@@ -1354,7 +1354,7 @@ module Colonnade
 
         chunk_size = 0
         num_chunks = 0
-        chunk_sbbfs = {} of String => Array(Colonnade::Bloom::SplitBlockBloomFilter)
+        chunk_sbbfs = {} of String => Array(QueryFlow::Bloom::SplitBlockBloomFilter)
 
         if version == FORMAT_VERSION_V4
           chunk_size = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
@@ -1362,14 +1362,14 @@ module Colonnade
           chunk_col_count = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
           if chunk_col_count > 0
             raise Error.new("Invalid CompanionIndex v4 chunk count #{num_chunks}") if num_chunks <= 0
-            chunk_sbbfs = Hash(String, Array(Colonnade::Bloom::SplitBlockBloomFilter)).new(initial_capacity: chunk_col_count)
+            chunk_sbbfs = Hash(String, Array(QueryFlow::Bloom::SplitBlockBloomFilter)).new(initial_capacity: chunk_col_count)
             chunk_col_count.times do
               col = read_string(io)
-              c_filters = Array(Colonnade::Bloom::SplitBlockBloomFilter).new(num_chunks)
+              c_filters = Array(QueryFlow::Bloom::SplitBlockBloomFilter).new(num_chunks)
               num_chunks.times do
                 byte_len = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
                 sbbf_bytes = read_payload_slice(io, byte_len, "CompanionIndex chunk SBBF payload")
-                c_filters << Colonnade::Bloom::SplitBlockBloomFilter.from_bytes(sbbf_bytes)
+                c_filters << QueryFlow::Bloom::SplitBlockBloomFilter.from_bytes(sbbf_bytes)
               end
               chunk_sbbfs[col] = c_filters
             end
@@ -1398,7 +1398,7 @@ module Colonnade
       end
 
       private def sbbf_might_contain_typed?(
-        sbbf : Colonnade::Bloom::SplitBlockBloomFilter,
+        sbbf : QueryFlow::Bloom::SplitBlockBloomFilter,
         kind : SbbfValueKind,
         value : Int64 | Int32 | Int16 | Int8 | UInt64 | UInt32 | UInt16 | UInt8 | Float64 | Float32 | Bool,
       ) : Bool
@@ -1511,8 +1511,8 @@ module Colonnade
     # cache-line SBBF check with zero allocations.
     #
     # ```
-    # filter = Colonnade::Tiered::CompanionIndexFilter.compile(
-    #   [Colonnade::Expr.col("trace_id").eq(Colonnade::Expr.lit("trace-aaa-111"))],
+    # filter = QueryFlow::Tiered::CompanionIndexFilter.compile(
+    #   [QueryFlow::Expr.col("trace_id").eq(QueryFlow::Expr.lit("trace-aaa-111"))],
     #   time_column: "ts",
     # )
     # filter.might_match?(cidx)    # => true
@@ -1972,7 +1972,7 @@ module Colonnade
 
       private def file_matches_in?(
         ip : InPred,
-        sbbfs : Hash(String, Colonnade::Bloom::SplitBlockBloomFilter),
+        sbbfs : Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter),
         sbbf_kinds : Hash(String, CompanionIndex::SbbfValueKind),
         legacy_blooms : Hash(String, CompanionIndex::BloomFilter),
       ) : Bool
@@ -1999,7 +1999,7 @@ module Colonnade
 
       private def or_pred_evaluable_on_file?(
         op : OrBloomPred,
-        sbbfs : Hash(String, Colonnade::Bloom::SplitBlockBloomFilter),
+        sbbfs : Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter),
         legacy_blooms : Hash(String, CompanionIndex::BloomFilter),
       ) : Bool
         op.branches.each do |br|
@@ -2012,7 +2012,7 @@ module Colonnade
 
       private def file_branch_matches?(
         br : OrBloomBranch,
-        sbbfs : Hash(String, Colonnade::Bloom::SplitBlockBloomFilter),
+        sbbfs : Hash(String, QueryFlow::Bloom::SplitBlockBloomFilter),
         sbbf_kinds : Hash(String, CompanionIndex::SbbfValueKind),
         legacy_blooms : Hash(String, CompanionIndex::BloomFilter),
       ) : Bool
@@ -2036,7 +2036,7 @@ module Colonnade
 
       private def or_pred_evaluable_on_chunks?(
         op : OrBloomPred,
-        chunk_sbbfs : Hash(String, Array(Colonnade::Bloom::SplitBlockBloomFilter)),
+        chunk_sbbfs : Hash(String, Array(QueryFlow::Bloom::SplitBlockBloomFilter)),
       ) : Bool
         op.branches.each do |br|
           has_idx = br.eq_preds.any? { |ep| chunk_sbbfs.has_key?(ep.col) } ||
@@ -2049,7 +2049,7 @@ module Colonnade
       private def chunk_branch_matches?(
         br : OrBloomBranch,
         ci : Int32,
-        chunk_sbbfs : Hash(String, Array(Colonnade::Bloom::SplitBlockBloomFilter)),
+        chunk_sbbfs : Hash(String, Array(QueryFlow::Bloom::SplitBlockBloomFilter)),
         sbbf_kinds : Hash(String, CompanionIndex::SbbfValueKind),
       ) : Bool
         br.eq_preds.each do |ep|
@@ -2077,7 +2077,7 @@ module Colonnade
 
       @[AlwaysInline]
       private def sbbf_matches_eq?(
-        sbbf : Colonnade::Bloom::SplitBlockBloomFilter,
+        sbbf : QueryFlow::Bloom::SplitBlockBloomFilter,
         kind : CompanionIndex::SbbfValueKind,
         ep : EqPred,
       ) : Bool
@@ -2102,7 +2102,7 @@ module Colonnade
         when .bool?
           ep.has_bool_hash ? sbbf.might_contain_hash?(ep.bool_hash) : true
         else
-          if h = Colonnade::Bloom::Hasher.hash_scalar(ep.lit)
+          if h = QueryFlow::Bloom::Hasher.hash_scalar(ep.lit)
             sbbf.might_contain_hash?(h)
           else
             true
@@ -2114,7 +2114,7 @@ module Colonnade
         raw = lit.value
         case raw
         when String
-          sh = Colonnade::Bloom::Hasher.hash_string(raw)
+          sh = QueryFlow::Bloom::Hasher.hash_string(raw)
           th = raw.bytesize >= 3 ? TrigramIndex.precompute_hashes(raw) : nil
           EqPred.new(
             col: col_name,
@@ -2126,7 +2126,7 @@ module Colonnade
             trigram_hashes: th,
           )
         when Bytes
-          sh = Colonnade::Bloom::Hasher.hash_slice(raw)
+          sh = QueryFlow::Bloom::Hasher.hash_slice(raw)
           EqPred.new(col: col_name, lit: lit, str_hash: sh, has_str_hash: true)
         when Int64
           i32_ok = raw >= Int32::MIN && raw <= Int32::MAX
@@ -2135,20 +2135,20 @@ module Colonnade
           EqPred.new(
             col: col_name,
             lit: lit,
-            i64_hash: Colonnade::Bloom::Hasher.hash_i64(raw),
+            i64_hash: QueryFlow::Bloom::Hasher.hash_i64(raw),
             has_i64_hash: true,
-            i32_hash: i32_ok ? Colonnade::Bloom::Hasher.hash_i32(raw.to_i32) : 0_u64,
+            i32_hash: i32_ok ? QueryFlow::Bloom::Hasher.hash_i32(raw.to_i32) : 0_u64,
             has_i32_hash: i32_ok,
             i32_out_of_range: !i32_ok,
-            u64_hash: u64_ok ? Colonnade::Bloom::Hasher.hash_u64(raw.to_u64) : 0_u64,
+            u64_hash: u64_ok ? QueryFlow::Bloom::Hasher.hash_u64(raw.to_u64) : 0_u64,
             has_u64_hash: u64_ok,
             u64_out_of_range: !u64_ok,
-            u32_hash: u32_ok ? Colonnade::Bloom::Hasher.hash_u32(raw.to_u32) : 0_u64,
+            u32_hash: u32_ok ? QueryFlow::Bloom::Hasher.hash_u32(raw.to_u32) : 0_u64,
             has_u32_hash: u32_ok,
             u32_out_of_range: !u32_ok,
-            f64_hash: Colonnade::Bloom::Hasher.hash_f64(raw.to_f64),
+            f64_hash: QueryFlow::Bloom::Hasher.hash_f64(raw.to_f64),
             has_f64_hash: true,
-            f32_hash: Colonnade::Bloom::Hasher.hash_f32(raw.to_f32),
+            f32_hash: QueryFlow::Bloom::Hasher.hash_f32(raw.to_f32),
             has_f32_hash: true,
             legacy_str: raw.to_s,
           )
@@ -2159,19 +2159,19 @@ module Colonnade
           EqPred.new(
             col: col_name,
             lit: lit,
-            i64_hash: Colonnade::Bloom::Hasher.hash_i64(i64v),
+            i64_hash: QueryFlow::Bloom::Hasher.hash_i64(i64v),
             has_i64_hash: true,
-            i32_hash: Colonnade::Bloom::Hasher.hash_i32(i32v),
+            i32_hash: QueryFlow::Bloom::Hasher.hash_i32(i32v),
             has_i32_hash: true,
-            u64_hash: non_neg ? Colonnade::Bloom::Hasher.hash_u64(i64v.to_u64) : 0_u64,
+            u64_hash: non_neg ? QueryFlow::Bloom::Hasher.hash_u64(i64v.to_u64) : 0_u64,
             has_u64_hash: non_neg,
             u64_out_of_range: !non_neg,
-            u32_hash: non_neg ? Colonnade::Bloom::Hasher.hash_u32(i32v.to_u32) : 0_u64,
+            u32_hash: non_neg ? QueryFlow::Bloom::Hasher.hash_u32(i32v.to_u32) : 0_u64,
             has_u32_hash: non_neg,
             u32_out_of_range: !non_neg,
-            f64_hash: Colonnade::Bloom::Hasher.hash_f64(i64v.to_f64),
+            f64_hash: QueryFlow::Bloom::Hasher.hash_f64(i64v.to_f64),
             has_f64_hash: true,
-            f32_hash: Colonnade::Bloom::Hasher.hash_f32(i64v.to_f32),
+            f32_hash: QueryFlow::Bloom::Hasher.hash_f32(i64v.to_f32),
             has_f32_hash: true,
             legacy_str: raw.to_s,
           )
@@ -2183,19 +2183,19 @@ module Colonnade
           EqPred.new(
             col: col_name,
             lit: lit,
-            i64_hash: i64_ok ? Colonnade::Bloom::Hasher.hash_i64(u64v.to_i64) : 0_u64,
+            i64_hash: i64_ok ? QueryFlow::Bloom::Hasher.hash_i64(u64v.to_i64) : 0_u64,
             has_i64_hash: i64_ok,
-            i32_hash: i32_ok ? Colonnade::Bloom::Hasher.hash_i32(u64v.to_i32) : 0_u64,
+            i32_hash: i32_ok ? QueryFlow::Bloom::Hasher.hash_i32(u64v.to_i32) : 0_u64,
             has_i32_hash: i32_ok,
             i32_out_of_range: !i32_ok,
-            u64_hash: Colonnade::Bloom::Hasher.hash_u64(u64v),
+            u64_hash: QueryFlow::Bloom::Hasher.hash_u64(u64v),
             has_u64_hash: true,
-            u32_hash: u32_ok ? Colonnade::Bloom::Hasher.hash_u32(u64v.to_u32) : 0_u64,
+            u32_hash: u32_ok ? QueryFlow::Bloom::Hasher.hash_u32(u64v.to_u32) : 0_u64,
             has_u32_hash: u32_ok,
             u32_out_of_range: !u32_ok,
-            f64_hash: Colonnade::Bloom::Hasher.hash_f64(u64v.to_f64),
+            f64_hash: QueryFlow::Bloom::Hasher.hash_f64(u64v.to_f64),
             has_f64_hash: true,
-            f32_hash: Colonnade::Bloom::Hasher.hash_f32(u64v.to_f32),
+            f32_hash: QueryFlow::Bloom::Hasher.hash_f32(u64v.to_f32),
             has_f32_hash: true,
             legacy_str: raw.to_s,
           )
@@ -2205,9 +2205,9 @@ module Colonnade
           EqPred.new(
             col: col_name,
             lit: lit,
-            f64_hash: Colonnade::Bloom::Hasher.hash_f64(f64v),
+            f64_hash: QueryFlow::Bloom::Hasher.hash_f64(f64v),
             has_f64_hash: true,
-            f32_hash: Colonnade::Bloom::Hasher.hash_f32(f32v),
+            f32_hash: QueryFlow::Bloom::Hasher.hash_f32(f32v),
             has_f32_hash: true,
             legacy_str: raw.to_s,
           )
@@ -2215,7 +2215,7 @@ module Colonnade
           EqPred.new(
             col: col_name,
             lit: lit,
-            bool_hash: Colonnade::Bloom::Hasher.hash_value(raw),
+            bool_hash: QueryFlow::Bloom::Hasher.hash_value(raw),
             has_bool_hash: true,
             legacy_str: raw.to_s,
           )

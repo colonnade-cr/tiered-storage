@@ -55,8 +55,8 @@ private def collect_int64_col(batches : Array(Arrow::RecordBatch), col : String)
   out
 end
 
-describe Colonnade::Tiered do
-  describe Colonnade::Tiered::CompanionIndex do
+describe QueryFlow::Tiered do
+  describe QueryFlow::Tiered::CompanionIndex do
     it "prunes by Bloom equality, Trigram substring, and time range, and round-trips to binary" do
       with_checked_pool do |pool|
         schema = make_events_schema
@@ -71,7 +71,7 @@ describe Colonnade::Tiered do
         )
 
         begin
-          cidx = Colonnade::Tiered::CompanionIndex.build(
+          cidx = QueryFlow::Tiered::CompanionIndex.build(
             batch,
             bloom_cols: ["trace_id", "latency_ms"],
             trigram_cols: ["body"],
@@ -105,7 +105,7 @@ describe Colonnade::Tiered do
 
           # Binary serialization round-trip
           raw = cidx.to_bytes
-          restored = Colonnade::Tiered::CompanionIndex.from_bytes(raw)
+          restored = QueryFlow::Tiered::CompanionIndex.from_bytes(raw)
           restored.time_column.should eq("ts")
           restored.min_time_ns.should eq(1_000_i64)
           restored.max_time_ns.should eq(3_000_i64)
@@ -117,17 +117,17 @@ describe Colonnade::Tiered do
           restored.trigram_might_contain?("body", "segfault").should be_false
 
           # LogicalExpr filter pruning
-          restored.matches_filters?([Colonnade.col("ts") >= 2_500_i64]).should be_true
-          restored.matches_filters?([Colonnade.col("ts") > 3_000_i64]).should be_false
-          restored.matches_filters?([Colonnade.col("ts") >= 3_001_i64]).should be_false
-          restored.matches_filters?([Colonnade.col("ts") < 1_000_i64]).should be_false
-          restored.matches_filters?([Colonnade.col("ts") <= 999_i64]).should be_false
-          restored.matches_filters?([Colonnade.col("ts").eq(2_000_i64)]).should be_true
-          restored.matches_filters?([Colonnade.col("ts").eq(5_000_i64)]).should be_false
-          restored.matches_filters?([Colonnade.col("trace_id").eq("trace-aaa-111")]).should be_true
-          restored.matches_filters?([Colonnade.col("trace_id").eq("trace-nope")]).should be_false
+          restored.matches_filters?([QueryFlow.col("ts") >= 2_500_i64]).should be_true
+          restored.matches_filters?([QueryFlow.col("ts") > 3_000_i64]).should be_false
+          restored.matches_filters?([QueryFlow.col("ts") >= 3_001_i64]).should be_false
+          restored.matches_filters?([QueryFlow.col("ts") < 1_000_i64]).should be_false
+          restored.matches_filters?([QueryFlow.col("ts") <= 999_i64]).should be_false
+          restored.matches_filters?([QueryFlow.col("ts").eq(2_000_i64)]).should be_true
+          restored.matches_filters?([QueryFlow.col("ts").eq(5_000_i64)]).should be_false
+          restored.matches_filters?([QueryFlow.col("trace_id").eq("trace-aaa-111")]).should be_true
+          restored.matches_filters?([QueryFlow.col("trace_id").eq("trace-nope")]).should be_false
           # Flipped literal op column
-          restored.matches_filters?([Colonnade.lit(5_000_i64) < Colonnade.col("ts")]).should be_false
+          restored.matches_filters?([QueryFlow.lit(5_000_i64) < QueryFlow.col("ts")]).should be_false
         ensure
           batch.release
         end
@@ -135,10 +135,10 @@ describe Colonnade::Tiered do
     end
   end
 
-  describe Colonnade::Tiered::ObjectWal do
+  describe QueryFlow::Tiered::ObjectWal do
     it "appends, rotates segments, replays with CRC32 verification, handles torn tails, and truncates by watermark" do
-      store = Colonnade::IOStore::MemoryObjectStore.new
-      wal = Colonnade::Tiered::ObjectWal.new(store, node_id: "node-1", root: "cluster", max_segment_bytes: 90_i64)
+      store = QueryFlow::IOStore::MemoryObjectStore.new
+      wal = QueryFlow::Tiered::ObjectWal.new(store, node_id: "node-1", root: "cluster", max_segment_bytes: 90_i64)
 
       seqs = [] of UInt64
       5.times do |i|
@@ -149,7 +149,7 @@ describe Colonnade::Tiered do
       wal.segment_count.should be >= 2
 
       # Replay all entries
-      replayed = [] of Colonnade::Tiered::WalEntry
+      replayed = [] of QueryFlow::Tiered::WalEntry
       wal.replay { |e| replayed << e }
       replayed.map(&.seq).should eq([1_u64, 2_u64, 3_u64, 4_u64, 5_u64])
       replayed.map(&.tag).should eq(["events", "events", "events", "events", "events"])
@@ -174,7 +174,7 @@ describe Colonnade::Tiered do
       recovered.should eq([1_u64, 2_u64, 3_u64, 4_u64, 5_u64])
 
       # Reopen WAL on the same store: sequence continues monotonically at 6
-      wal2 = Colonnade::Tiered::ObjectWal.new(store, node_id: "node-1", root: "cluster", max_segment_bytes: 90_i64)
+      wal2 = QueryFlow::Tiered::ObjectWal.new(store, node_id: "node-1", root: "cluster", max_segment_bytes: 90_i64)
       wal2.append("events", "payload-5".to_slice).should eq(6_u64)
 
       # Persist & load watermark
@@ -195,8 +195,8 @@ describe Colonnade::Tiered do
     end
 
     it "stops cleanly on a corrupted CRC32 checksum inside a segment" do
-      store = Colonnade::IOStore::MemoryObjectStore.new
-      wal = Colonnade::Tiered::ObjectWal.new(store, node_id: "node-crc", max_segment_bytes: 10_000_i64)
+      store = QueryFlow::IOStore::MemoryObjectStore.new
+      wal = QueryFlow::Tiered::ObjectWal.new(store, node_id: "node-crc", max_segment_bytes: 10_000_i64)
 
       wal.append("logs", "entry-1".to_slice)
       wal.append("logs", "entry-2".to_slice)
@@ -216,11 +216,11 @@ describe Colonnade::Tiered do
     end
   end
 
-  describe Colonnade::Tiered::BatchChain do
+  describe QueryFlow::Tiered::BatchChain do
     it "guards against double-counting on mark_flushed, protects in-flight scans, and leaks zero memory" do
       with_checked_pool do |pool|
         schema = make_events_schema
-        chain = Colonnade::Tiered::BatchChain.new(schema)
+        chain = QueryFlow::Tiered::BatchChain.new(schema)
 
         b1 = make_events_batch(schema, pool, [10_i64, 20_i64], ["t1", "t2"], ["s1", "s1"], ["m1", "m2"], [1_i64, 2_i64])
         b2 = make_events_batch(schema, pool, [30_i64], ["t3"], ["s2"], ["m3"], [3_i64])
@@ -237,8 +237,8 @@ describe Colonnade::Tiered do
         chain.durable_watermark.should eq(0_u64)
 
         # Open an in-flight scan stream BEFORE mark_flushed + evict_flushed
-        ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-        exec = chain.scan(nil, [] of Colonnade::LogicalExpr, nil)
+        ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+        exec = chain.scan(nil, [] of QueryFlow::LogicalExpr, nil)
         in_flight = exec.execute(0, ctx)
 
         # Mark first node flushed BEFORE eviction -> new scans immediately skip it!
@@ -249,7 +249,7 @@ describe Colonnade::Tiered do
         chain.row_count.should eq(1_i64)
 
         # Concurrent scan sees only unflushed b2 (zero double-count with cold!)
-        after_mark = chain.scan(nil, [] of Colonnade::LogicalExpr, nil).execute(0, ctx).collect_batches
+        after_mark = chain.scan(nil, [] of QueryFlow::LogicalExpr, nil).execute(0, ctx).collect_batches
         collect_string_col(after_mark, "trace_id").should eq(["t3"])
         after_mark.each(&.release)
 
@@ -262,7 +262,7 @@ describe Colonnade::Tiered do
         in_flight_batches.each(&.release)
 
         # Early LIMIT close also leaks zero memory
-        limited = chain.scan([1], [] of Colonnade::LogicalExpr, 1_i64).execute(0, ctx).collect_batches
+        limited = chain.scan([1], [] of QueryFlow::LogicalExpr, 1_i64).execute(0, ctx).collect_batches
         collect_string_col(limited, "trace_id").should eq(["t3"])
         limited.each(&.release)
 
@@ -271,13 +271,13 @@ describe Colonnade::Tiered do
     end
   end
 
-  describe Colonnade::Tiered::TieredTable do
+  describe QueryFlow::Tiered::TieredTable do
     it "queries HotOnly, ColdOnly, and All via SQL across write-then-evict flushes with zero leaks" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
-        wal = Colonnade::Tiered::ObjectWal.new(store, node_id: "node-a")
+        store = QueryFlow::IOStore::MemoryObjectStore.new
+        wal = QueryFlow::Tiered::ObjectWal.new(store, node_id: "node-a")
         schema = make_events_schema
-        config = Colonnade::Tiered::TieredConfig.new(
+        config = QueryFlow::Tiered::TieredConfig.new(
           table_name: "events",
           node_id: "node-a",
           time_column: "ts",
@@ -285,12 +285,12 @@ describe Colonnade::Tiered do
           trigram_columns: ["body"],
         )
 
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, config, wal: wal)
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-        Colonnade::Search.register_all(session)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, config, wal: wal)
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+        QueryFlow::Search.register_all(session)
         session.register_table("events", tbl)
-        session.register_table("events_hot", tbl.scoped(Colonnade::Tiered::QueryScope::HotOnly))
-        session.register_table("events_cold", tbl.scoped(Colonnade::Tiered::QueryScope::ColdOnly))
+        session.register_table("events_hot", tbl.scoped(QueryFlow::Tiered::QueryScope::HotOnly))
+        session.register_table("events_cold", tbl.scoped(QueryFlow::Tiered::QueryScope::ColdOnly))
 
         begin
           # Ingest batch 1 into hot tier
@@ -390,10 +390,10 @@ describe Colonnade::Tiered do
 
     it "supports multi-node shared cold union reads across per-node prefixes with QueryScope routing" do
       with_checked_pool do |pool|
-        shared_store = Colonnade::IOStore::MemoryObjectStore.new
+        shared_store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
 
-        cfg_a = Colonnade::Tiered::TieredConfig.new(
+        cfg_a = QueryFlow::Tiered::TieredConfig.new(
           table_name: "spans",
           node_id: "node-a",
           cold_root: "prod",
@@ -401,7 +401,7 @@ describe Colonnade::Tiered do
           bloom_columns: ["trace_id"],
           trigram_columns: ["body"],
         )
-        cfg_b = Colonnade::Tiered::TieredConfig.new(
+        cfg_b = QueryFlow::Tiered::TieredConfig.new(
           table_name: "spans",
           node_id: "node-b",
           cold_root: "prod",
@@ -410,8 +410,8 @@ describe Colonnade::Tiered do
           trigram_columns: ["body"],
         )
 
-        node_a = Colonnade::Tiered::TieredTable.new(schema, shared_store, cfg_a)
-        node_b = Colonnade::Tiered::TieredTable.new(schema, shared_store, cfg_b)
+        node_a = QueryFlow::Tiered::TieredTable.new(schema, shared_store, cfg_a)
+        node_b = QueryFlow::Tiered::TieredTable.new(schema, shared_store, cfg_b)
 
         begin
           # Node A ingests and flushes under prod/node-a/cold/spans/...
@@ -446,10 +446,10 @@ describe Colonnade::Tiered do
           bb.release
 
           # Node B registers All, ColdOnly, HotOnly on its Session
-          session_b = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-          session_b.register_table("spans_all", node_b.scoped(Colonnade::Tiered::QueryScope::All))
-          session_b.register_table("spans_cold", node_b.scoped(Colonnade::Tiered::QueryScope::ColdOnly))
-          session_b.register_table("spans_hot", node_b.scoped(Colonnade::Tiered::QueryScope::HotOnly))
+          session_b = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+          session_b.register_table("spans_all", node_b.scoped(QueryFlow::Tiered::QueryScope::All))
+          session_b.register_table("spans_cold", node_b.scoped(QueryFlow::Tiered::QueryScope::ColdOnly))
+          session_b.register_table("spans_hot", node_b.scoped(QueryFlow::Tiered::QueryScope::HotOnly))
 
           # All on Node B reads BOTH Node A's flushed cold AND Node B's local hot!
           r_all = session_b.collect(session_b.sql("SELECT ts, trace_id FROM spans_all ORDER BY ts"))
@@ -474,17 +474,17 @@ describe Colonnade::Tiered do
 
     it "compacts 3 small cold Parquet files into 1 file with identical SQL results and cleans up old sidecars" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
-        config = Colonnade::Tiered::TieredConfig.new(
+        config = QueryFlow::Tiered::TieredConfig.new(
           table_name: "logs",
           node_id: "node-1",
           time_column: "ts",
           bloom_columns: ["trace_id"],
           trigram_columns: ["body"],
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, config)
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, config)
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         session.register_table("logs", tbl)
 
         begin
@@ -540,16 +540,16 @@ describe Colonnade::Tiered do
 
     it "deletes expired cold files and their .cidx sidecars during run_retention while preserving fresh files" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
-        config = Colonnade::Tiered::TieredConfig.new(
+        config = QueryFlow::Tiered::TieredConfig.new(
           table_name: "metrics",
           node_id: "node-1",
           time_column: "ts",
           bloom_columns: ["trace_id"],
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, config)
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, config)
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         session.register_table("metrics", tbl)
 
         begin
@@ -591,22 +591,22 @@ describe Colonnade::Tiered do
     end
 
     it "works identically on LocalObjectStore for both ObjectWal and TieredTable" do
-      tmp_dir = File.join(Dir.tempdir, "colonnade_tiered_test_#{Process.pid}_#{Random.rand(1_000_000)}")
+      tmp_dir = File.join(Dir.tempdir, "queryflow_tiered_test_#{Process.pid}_#{Random.rand(1_000_000)}")
       Dir.mkdir_p(tmp_dir)
       begin
         with_checked_pool do |pool|
-          store = Colonnade::IOStore::LocalObjectStore.new(tmp_dir)
-          wal = Colonnade::Tiered::ObjectWal.new(store, node_id: "disk-node", max_segment_bytes: 128_i64)
+          store = QueryFlow::IOStore::LocalObjectStore.new(tmp_dir)
+          wal = QueryFlow::Tiered::ObjectWal.new(store, node_id: "disk-node", max_segment_bytes: 128_i64)
           schema = make_events_schema
-          config = Colonnade::Tiered::TieredConfig.new(
+          config = QueryFlow::Tiered::TieredConfig.new(
             table_name: "disk_events",
             node_id: "disk-node",
             time_column: "ts",
             bloom_columns: ["trace_id"],
             trigram_columns: ["body"],
           )
-          tbl = Colonnade::Tiered::TieredTable.new(schema, store, config, wal: wal)
-          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          tbl = QueryFlow::Tiered::TieredTable.new(schema, store, config, wal: wal)
+          session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
           session.register_table("disk_events", tbl)
 
           begin
@@ -636,18 +636,18 @@ describe Colonnade::Tiered do
 
     it "skips >90% of irrelevant cold files with Trigram CompanionIndex and handles SQL LIMIT with zero leaks" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
-        config = Colonnade::Tiered::TieredConfig.new(
+        config = QueryFlow::Tiered::TieredConfig.new(
           table_name: "app_logs",
           node_id: "node-1",
           time_column: "ts",
           bloom_columns: ["trace_id"],
           trigram_columns: ["body"],
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, config)
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-        Colonnade::Search.register_all(session)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, config)
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+        QueryFlow::Search.register_all(session)
         session.register_table("app_logs", tbl)
 
         begin
@@ -700,9 +700,9 @@ describe Colonnade::Tiered do
 
     it "executes run_maintenance (auto-flush, compaction, and retention) returning MaintenanceStats" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
-        config = Colonnade::Tiered::TieredConfig.new(
+        config = QueryFlow::Tiered::TieredConfig.new(
           table_name: "audit",
           node_id: "node-m",
           time_column: "ts",
@@ -710,7 +710,7 @@ describe Colonnade::Tiered do
           hot_max_rows: 2_i64,
           retention_ns: 1_000_i64,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, config)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, config)
 
         begin
           # Two expired cold files
@@ -750,11 +750,11 @@ describe Colonnade::Tiered do
   describe "Production DBaaS Upgrades (Manifest CAS, Group-Commit WAL, Compaction, Multi-Tenancy, GDPR, LRU)" do
     it "commits TableManifest via atomic CAS with retry, eliminates ListObjectsV2 on scans, and exposes CBO TableStatistics" do
       with_checked_pool do |pool|
-        base_store = Colonnade::IOStore::MemoryObjectStore.new
+        base_store = QueryFlow::IOStore::MemoryObjectStore.new
         counting_store = ListCountingObjectStore.new(base_store)
         schema = make_events_schema
 
-        cfg_a = Colonnade::Tiered::TieredConfig.new(
+        cfg_a = QueryFlow::Tiered::TieredConfig.new(
           table_name: "otel_spans",
           node_id: "node-a",
           cold_root: "cluster",
@@ -762,7 +762,7 @@ describe Colonnade::Tiered do
           bloom_columns: ["trace_id"],
           trigram_columns: ["body"],
         )
-        cfg_b = Colonnade::Tiered::TieredConfig.new(
+        cfg_b = QueryFlow::Tiered::TieredConfig.new(
           table_name: "otel_spans",
           node_id: "node-b",
           cold_root: "cluster",
@@ -771,8 +771,8 @@ describe Colonnade::Tiered do
           trigram_columns: ["body"],
         )
 
-        tbl_a = Colonnade::Tiered::TieredTable.new(schema, counting_store, cfg_a)
-        tbl_b = Colonnade::Tiered::TieredTable.new(schema, counting_store, cfg_b)
+        tbl_a = QueryFlow::Tiered::TieredTable.new(schema, counting_store, cfg_a)
+        tbl_b = QueryFlow::Tiered::TieredTable.new(schema, counting_store, cfg_b)
 
         begin
           # Concurrent flushes from two nodes exercising atomic put_if_absent CAS
@@ -804,7 +804,7 @@ describe Colonnade::Tiered do
 
           # Verify ZERO ObjectStore#list calls during SQL scan!
           counting_store.reset_list_count
-          session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+          session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
           session.register_table("otel_spans", tbl_a)
           out = session.collect(session.sql("SELECT COUNT(*) AS cnt, MAX(latency_ms) AS mx FROM otel_spans"))
           begin
@@ -831,11 +831,11 @@ describe Colonnade::Tiered do
     end
 
     it "uses O(N) group-commit micro-segments in ObjectWal with CRC32 on SequinsBincode, legacy v1 compat, and corrupt counters" do
-      store = Colonnade::IOStore::MemoryObjectStore.new
-      wal = Colonnade::Tiered::ObjectWal.new(
+      store = QueryFlow::IOStore::MemoryObjectStore.new
+      wal = QueryFlow::Tiered::ObjectWal.new(
         store,
         node_id: "node-gc",
-        format: Colonnade::Tiered::WalFormat::SequinsBincode,
+        format: QueryFlow::Tiered::WalFormat::SequinsBincode,
         group_commit_bytes: 512_i64,
         bincode_checksum: true,
       )
@@ -849,7 +849,7 @@ describe Colonnade::Tiered do
       wal.bytes_written_total.should be < 10_000_i64
       wal.segment_writes_count.should be <= 12_i64
 
-      replayed = [] of Colonnade::Tiered::WalEntry
+      replayed = [] of QueryFlow::Tiered::WalEntry
       wal.replay { |e| replayed << e }
       replayed.size.should eq(50)
       wal.corrupt_entries_count.should eq(0_i64)
@@ -862,29 +862,29 @@ describe Colonnade::Tiered do
       tampered[tampered.size - 10] ^= 0xFF_u8
       store.put(last_seg, tampered)
 
-      after_tamper = [] of Colonnade::Tiered::WalEntry
+      after_tamper = [] of QueryFlow::Tiered::WalEntry
       wal.replay { |e| after_tamper << e }
       after_tamper.size.should be < 50
       wal.corrupt_entries_count.should be >= 1_i64
 
       # Verify backward compatibility reading legacy v1 unchecksummed SequinsBincode entries
-      v1_store = Colonnade::IOStore::MemoryObjectStore.new
-      v1_wal = Colonnade::Tiered::ObjectWal.new(
+      v1_store = QueryFlow::IOStore::MemoryObjectStore.new
+      v1_wal = QueryFlow::Tiered::ObjectWal.new(
         v1_store,
         node_id: "legacy",
-        format: Colonnade::Tiered::WalFormat::SequinsBincode,
+        format: QueryFlow::Tiered::WalFormat::SequinsBincode,
         bincode_checksum: false,
       )
       v1_wal.append("traces", "legacy-v1-payload".to_slice, timestamp_ns: 999_i64)
       v1_wal.sync
 
-      v2_reader = Colonnade::Tiered::ObjectWal.new(
+      v2_reader = QueryFlow::Tiered::ObjectWal.new(
         v1_store,
         node_id: "legacy",
-        format: Colonnade::Tiered::WalFormat::SequinsBincode,
+        format: QueryFlow::Tiered::WalFormat::SequinsBincode,
         bincode_checksum: true,
       )
-      v1_replayed = [] of Colonnade::Tiered::WalEntry
+      v1_replayed = [] of QueryFlow::Tiered::WalEntry
       v2_reader.replay { |e| v1_replayed << e }
       v1_replayed.size.should eq(1)
       String.new(v1_replayed[0].payload).should eq("legacy-v1-payload")
@@ -892,28 +892,28 @@ describe Colonnade::Tiered do
     end
 
     it "emits .cidx and persisted InvertedIndexSegment (.fts) by default for Hive Vortex layout and scales Trigram adaptively" do
-      Colonnade::Tiered::TrigramIndex.for_rows(500).bits.size.should eq(8_192)
-      Colonnade::Tiered::TrigramIndex.for_rows(5_000).bits.size.should eq(32_768)
-      Colonnade::Tiered::TrigramIndex.for_rows(30_000).bits.size.should eq(65_536)
-      Colonnade::Tiered::TrigramIndex.for_rows(100_000).bits.size.should eq(131_072)
+      QueryFlow::Tiered::TrigramIndex.for_rows(500).bits.size.should eq(8_192)
+      QueryFlow::Tiered::TrigramIndex.for_rows(5_000).bits.size.should eq(32_768)
+      QueryFlow::Tiered::TrigramIndex.for_rows(30_000).bits.size.should eq(65_536)
+      QueryFlow::Tiered::TrigramIndex.for_rows(100_000).bits.size.should eq(131_072)
 
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "hive_logs",
           node_id: "node-h",
           time_column: "ts",
           bloom_columns: ["trace_id"],
           trigram_columns: ["body"],
-          cold_format: Colonnade::Tiered::ColdFormat::Vortex,
-          cold_layout: Colonnade::Tiered::ColdLayout::HivePartitioned,
+          cold_format: QueryFlow::Tiered::ColdFormat::Vortex,
+          cold_layout: QueryFlow::Tiered::ColdLayout::HivePartitioned,
           hive_prefix: "logs",
         )
         cfg.write_companion_index?.should be_true
         cfg.write_fts_index?.should be_true
 
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
         begin
           ts = Time.utc(2026, 12, 15, 14, 0, 0).to_unix_ns.to_i64
           b = make_events_batch(schema, pool, [ts], ["tr-hive-1"], ["edge"], ["fatal deadlock in transaction manager"], [99_i64])
@@ -924,8 +924,8 @@ describe Colonnade::Tiered do
           cold_path = tbl.discover_cold_files.first
           cold_path.should start_with("logs/year=2026/month=12/day=15/")
           cold_path.should end_with(".vortex")
-          store.exists?(Colonnade::Tiered::TieredTable.cidx_path_for(cold_path)).should be_true
-          store.exists?(Colonnade::Tiered::TieredTable.fts_path_for(cold_path)).should be_true
+          store.exists?(QueryFlow::Tiered::TieredTable.cidx_path_for(cold_path)).should be_true
+          store.exists?(QueryFlow::Tiered::TieredTable.fts_path_for(cold_path)).should be_true
 
           fts_seg = tbl.load_fts_segment(cold_path).not_nil!
           fts_seg.might_match_query?("deadlock transaction", match_all: true).should be_true
@@ -938,11 +938,11 @@ describe Colonnade::Tiered do
 
     it "compacts per time bucket, validates fencing tokens, and retains superseded files during grace period" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
         hour_ns = 3_600_000_000_000_i64
 
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "bucketed",
           node_id: "node-1",
           time_column: "ts",
@@ -950,7 +950,7 @@ describe Colonnade::Tiered do
           compaction_grace_period: 30.seconds,
           fencing_token: 5_u64,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
 
         begin
           # Bucket 0 (hour 1): 2 small files
@@ -972,7 +972,7 @@ describe Colonnade::Tiered do
           old_files = tbl.discover_cold_files.dup
 
           # Stale fencing token (4 < 5) MUST fail cleanly without mutating manifest!
-          expect_raises(Colonnade::IOStore::PreconditionFailedError) do
+          expect_raises(QueryFlow::IOStore::PreconditionFailedError) do
             tbl.compact_cold(pool, min_files: 2, fencing_token: 4_u64)
           end
           tbl.discover_cold_files.size.should eq(4)
@@ -1000,9 +1000,9 @@ describe Colonnade::Tiered do
 
     it "supports multi-tenancy isolation, per-tenant retention, GDPR row/predicate deletes, tenant deletion, and bounded LRU caches" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "mt_events",
           node_id: "node-1",
           cold_root: "cloud",
@@ -1013,8 +1013,8 @@ describe Colonnade::Tiered do
           tenant_id: "tenant-a",
           max_cache_entries: 2,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         session.register_table("events_a", tbl.for_tenant("tenant-a"))
         session.register_table("events_b", tbl.for_tenant("tenant-b"))
 
@@ -1053,7 +1053,7 @@ describe Colonnade::Tiered do
           b_hot.release
 
           # GDPR predicate delete via delete_where_predicate (deletes "a-hot-pii" from hot AND "a-new-1" from cold!)
-          tbl.delete_where_predicate(pool, Colonnade.col("body").eq("pii-user-42"), tenant_id: "tenant-a").should eq(2_i64)
+          tbl.delete_where_predicate(pool, QueryFlow.col("body").eq("pii-user-42"), tenant_id: "tenant-a").should eq(2_i64)
 
           # SQL query for tenant-a sees ONLY surviving 3 rows ("a-hot-ok", "a-new-2", "a-old-2")!
           res_a = session.collect(session.sql("SELECT trace_id FROM events_a ORDER BY trace_id"))
@@ -1088,7 +1088,7 @@ describe Colonnade::Tiered do
   describe "Wave 2A Multi-Tenant Petabyte-Storage Hardening" do
     it "isolates per-tenant hot BatchChains, routes tenant_id column, flushes each tenant separately, purges hot+cold on delete_tenant, and triggers reactive/auto flushes" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         mt_schema = Arrow::Schema.new([
           Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
           Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
@@ -1096,7 +1096,7 @@ describe Colonnade::Tiered do
           Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: false),
         ])
 
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "mt_hot",
           node_id: "n1",
           cold_root: "pb",
@@ -1107,8 +1107,8 @@ describe Colonnade::Tiered do
           hot_max_bytes: 512_i64,
           hot_max_age_ns: 1_000_000_000_i64, # 1s
         )
-        tbl = Colonnade::Tiered::TieredTable.new(mt_schema, store, cfg)
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        tbl = QueryFlow::Tiered::TieredTable.new(mt_schema, store, cfg)
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         session.register_table("acme", tbl.for_tenant("acme"))
         session.register_table("globex", tbl.for_tenant("globex"))
         session.register_table("def_t", tbl.for_tenant("default"))
@@ -1190,13 +1190,13 @@ describe Colonnade::Tiered do
         end
 
         # Verify non-blocking auto_flush triggers background flush on threshold
-        af_cfg = Colonnade::Tiered::TieredConfig.new(
+        af_cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "auto_flush_tbl",
           node_id: "n1",
           hot_max_rows: 2_i64,
           auto_flush: true,
         )
-        af_tbl = Colonnade::Tiered::TieredTable.new(mt_schema, store, af_cfg, auto_flush_pool: pool)
+        af_tbl = QueryFlow::Tiered::TieredTable.new(mt_schema, store, af_cfg, auto_flush_pool: pool)
         begin
           b_af = Arrow::RecordBatch.new(mt_schema, [
             Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
@@ -1221,11 +1221,11 @@ describe Colonnade::Tiered do
     end
 
     it "preserves tenant_id in ObjectWal framing across QWAL & SequinsBincode with 1 MiB default group-commit and background timer flush" do
-      Colonnade::Tiered::ObjectWal::DEFAULT_GROUP_COMMIT_BYTES.should eq(1_048_576_i64)
+      QueryFlow::Tiered::ObjectWal::DEFAULT_GROUP_COMMIT_BYTES.should eq(1_048_576_i64)
 
-      [Colonnade::Tiered::WalFormat::Qwal, Colonnade::Tiered::WalFormat::SequinsBincode].each do |fmt|
-        store = Colonnade::IOStore::MemoryObjectStore.new
-        wal = Colonnade::Tiered::ObjectWal.new(
+      [QueryFlow::Tiered::WalFormat::Qwal, QueryFlow::Tiered::WalFormat::SequinsBincode].each do |fmt|
+        store = QueryFlow::IOStore::MemoryObjectStore.new
+        wal = QueryFlow::Tiered::ObjectWal.new(
           store,
           node_id: "wal-mt-#{fmt}",
           format: fmt,
@@ -1248,8 +1248,8 @@ describe Colonnade::Tiered do
         end
 
         # Reopen fresh ObjectWal and verify exact tenant_id restoration!
-        wal2 = Colonnade::Tiered::ObjectWal.new(store, node_id: "wal-mt-#{fmt}", format: fmt)
-        replayed = [] of Colonnade::Tiered::WalEntry
+        wal2 = QueryFlow::Tiered::ObjectWal.new(store, node_id: "wal-mt-#{fmt}", format: fmt)
+        replayed = [] of QueryFlow::Tiered::WalEntry
         wal2.replay { |e| replayed << e }
         replayed.size.should eq(3)
         replayed.map(&.tenant_id).should eq(["default", "tenant-alpha", "tenant-beta"])
@@ -1260,11 +1260,11 @@ describe Colonnade::Tiered do
 
     it "eliminates infinite compaction loop (>=75% target size skipped), compacts tombstoned files, and supports sharded bucket_filter" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
         hour_ns = 3_600_000_000_000_i64
 
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "no_loop",
           node_id: "c1",
           time_column: "ts",
@@ -1272,7 +1272,7 @@ describe Colonnade::Tiered do
           target_cold_file_bytes: 100_000_i64,
           compaction_grace_period: 0.seconds,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
 
         begin
           # Create 2 small files in bucket 1 and 2 small files in bucket 2
@@ -1334,7 +1334,7 @@ describe Colonnade::Tiered do
           Arrow::Utf8ViewArray.from_values([huge_a, huge_z], pool: pool),
         ] of Arrow::ColumnArray)
         begin
-          stats = Colonnade::Tiered::ColumnStatSummary.compute_for_batch(b)
+          stats = QueryFlow::Tiered::ColumnStatSummary.compute_for_batch(b)
           bs = stats["body"]
           bs.min_str.not_nil!.bytesize.should be <= 64
           bs.max_str.not_nil!.bytesize.should be <= 64
@@ -1345,12 +1345,12 @@ describe Colonnade::Tiered do
         end
 
         # ManifestStore TTL cache + invalidation on local commit + concurrent atomic CAS retries
-        base = Colonnade::IOStore::MemoryObjectStore.new
+        base = QueryFlow::IOStore::MemoryObjectStore.new
         counting = GetCountingObjectStore.new(base)
-        ms = Colonnade::Tiered::ManifestStore.new(counting, "tbl/_manifest", cache_ttl: 5.seconds, base_backoff_ms: 1)
+        ms = QueryFlow::Tiered::ManifestStore.new(counting, "tbl/_manifest", cache_ttl: 5.seconds, base_backoff_ms: 1)
 
         ms.commit do |m|
-          m.files << Colonnade::Tiered::ManifestFileEntry.new(path: "f1.parquet")
+          m.files << QueryFlow::Tiered::ManifestFileEntry.new(path: "f1.parquet")
           m
         end
 
@@ -1367,7 +1367,7 @@ describe Colonnade::Tiered do
 
         # Local commit immediately invalidates cache!
         ms.commit do |m|
-          m.files << Colonnade::Tiered::ManifestFileEntry.new(path: "f2.parquet")
+          m.files << QueryFlow::Tiered::ManifestFileEntry.new(path: "f2.parquet")
           m
         end
         s3 = ms.load_latest.not_nil!
@@ -1378,9 +1378,9 @@ describe Colonnade::Tiered do
         done = Channel(Nil).new(8)
         8.times do |i|
           spawn do
-            ms_worker = Colonnade::Tiered::ManifestStore.new(base, "tbl/_manifest", cache_ttl: 0.seconds, base_backoff_ms: 1)
+            ms_worker = QueryFlow::Tiered::ManifestStore.new(base, "tbl/_manifest", cache_ttl: 0.seconds, base_backoff_ms: 1)
             ms_worker.commit(max_retries: 64) do |m|
-              m.files << Colonnade::Tiered::ManifestFileEntry.new(path: "concurrent-#{i}.parquet")
+              m.files << QueryFlow::Tiered::ManifestFileEntry.new(path: "concurrent-#{i}.parquet")
               m
             end
             done.send(nil)
@@ -1391,23 +1391,23 @@ describe Colonnade::Tiered do
         final_snap = ms.load_latest(bypass_cache: true).not_nil!
         final_snap.snapshot_id.should eq(10_u64)
         final_snap.files.size.should eq(10)
-        latest_snap = Colonnade::Tiered::TableManifest.from_json(String.new(base.get(ms.latest_path)))
+        latest_snap = QueryFlow::Tiered::TableManifest.from_json(String.new(base.get(ms.latest_path)))
         latest_snap.snapshot_id.should eq(10_u64)
       end
     end
 
     it "writes sorted cold files, runs multi-partition prefetched TieredScanExec, supports assigned_files splits, enforces scan_bytes_limit, and gracefully skips missing files" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "sorted_par",
           node_id: "n1",
           time_column: "ts",
           sort_columns: ["service", "ts"],
           scan_prefetch: 2,
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
 
         begin
           # 1. Flush unsorted batch -> verify cold file is physically sorted by (service, ts)!
@@ -1425,9 +1425,9 @@ describe Colonnade::Tiered do
           tbl.flush_to_cold(pool).should eq(4_i64)
 
           cold0 = tbl.discover_cold_files.first
-          ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-          pq_meta = Colonnade::IOFormat::Parquet::Reader.read_metadata(store, cold0)
-          raw_batches = Colonnade::IOFormat::Parquet::ParquetScanExec.new(store, cold0, pq_meta, schema).execute(0, ctx).collect_batches
+          ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+          pq_meta = QueryFlow::IOFormat::Parquet::Reader.read_metadata(store, cold0)
+          raw_batches = QueryFlow::IOFormat::Parquet::ParquetScanExec.new(store, cold0, pq_meta, schema).execute(0, ctx).collect_batches
           collect_string_col(raw_batches, "service").should eq(["a-svc", "a-svc", "z-svc", "z-svc"])
           collect_int64_col(raw_batches, "ts").should eq([50_i64, 100_i64, 200_i64, 300_i64])
           raw_batches.each(&.release)
@@ -1453,7 +1453,7 @@ describe Colonnade::Tiered do
           all_files.size.should eq(6)
 
           # 2. Multi-partition parallel SQL scan (with_target_partitions + bounded-channel prefetch!)
-          par_session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4))
+          par_session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4))
           par_session.register_table("sorted_par", tbl)
           q_par = par_session.sql("SELECT COUNT(*) AS cnt, SUM(latency_ms) AS tot FROM sorted_par")
           phys = par_session.create_physical_plan(q_par)
@@ -1469,9 +1469,9 @@ describe Colonnade::Tiered do
           # 3. Coordinator split assignment (`assigned_files`): 2 disjoint workers scan 3 files each with ZERO overlap!
           split_a = all_files[0, 3].to_set
           split_b = all_files[3, 3].to_set
-          s_w = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-          s_w.register_table("worker_a", tbl.scoped(Colonnade::Tiered::QueryScope::ColdOnly, assigned_files: split_a))
-          s_w.register_table("worker_b", tbl.scoped(Colonnade::Tiered::QueryScope::ColdOnly, assigned_files: split_b))
+          s_w = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+          s_w.register_table("worker_a", tbl.scoped(QueryFlow::Tiered::QueryScope::ColdOnly, assigned_files: split_a))
+          s_w.register_table("worker_b", tbl.scoped(QueryFlow::Tiered::QueryScope::ColdOnly, assigned_files: split_b))
 
           ra = s_w.collect(s_w.sql("SELECT trace_id FROM worker_a"))
           rb = s_w.collect(s_w.sql("SELECT trace_id FROM worker_b"))
@@ -1484,17 +1484,17 @@ describe Colonnade::Tiered do
           (ids_a.to_set & ids_b.to_set).should be_empty
 
           # 4. Scan-byte budget enforcement raises ScanLimitError cleanly with zero leaks!
-          tight_s = Colonnade::Session.new(
-            Colonnade::RuntimeEnv.new(memory_pool: pool),
-            config: Colonnade::SessionConfig.new(scan_bytes_limit: 64_i64),
+          tight_s = QueryFlow::Session.new(
+            QueryFlow::RuntimeEnv.new(memory_pool: pool),
+            config: QueryFlow::SessionConfig.new(scan_bytes_limit: 64_i64),
           )
           tight_s.register_table("tight_tiered", tbl)
-          expect_raises(Colonnade::ScanLimitError) do
+          expect_raises(QueryFlow::ScanLimitError) do
             tight_s.collect(tight_s.sql("SELECT trace_id, body FROM tight_tiered"))
           end
 
           # 5. Graceful NotFoundError skip if a cold file disappears between plan and execution
-          scan_exec = tbl.scan(nil, [] of Colonnade::LogicalExpr, nil)
+          scan_exec = tbl.scan(nil, [] of QueryFlow::LogicalExpr, nil)
           store.delete(all_files.last)
           after_del = scan_exec.execute(0, ctx).collect_batches
           total_remaining = after_del.sum(&.row_count)
@@ -1508,9 +1508,9 @@ describe Colonnade::Tiered do
 
     it "resolves trace_id point lookups in 1 TraceLookupIndex (.tidx) read instead of N serial .cidx reads" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
+        store = QueryFlow::IOStore::MemoryObjectStore.new
         schema = make_events_schema
-        cfg = Colonnade::Tiered::TieredConfig.new(
+        cfg = QueryFlow::Tiered::TieredConfig.new(
           table_name: "otel_traces",
           node_id: "n1",
           cold_root: "obs",
@@ -1518,8 +1518,8 @@ describe Colonnade::Tiered do
           bloom_columns: ["trace_id"],
           trace_id_column: "trace_id",
         )
-        tbl = Colonnade::Tiered::TieredTable.new(schema, store, cfg)
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        tbl = QueryFlow::Tiered::TieredTable.new(schema, store, cfg)
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         session.register_table("otel_traces", tbl)
 
         begin
@@ -1540,7 +1540,7 @@ describe Colonnade::Tiered do
           end
 
           # Verify .tidx exists under _trace_index/{tenant_id}/{day_bucket}.tidx
-          day_bkt = Colonnade::Tiered::TraceIndexManager.day_bucket_for(base_day_ns)
+          day_bkt = QueryFlow::Tiered::TraceIndexManager.day_bucket_for(base_day_ns)
           tidx_path = tbl.trace_index.not_nil!.index_path("default", day_bkt)
           tidx_path.should contain("_trace_index/default/#{day_bkt}.tidx")
           store.exists?(tidx_path).should be_true
@@ -1569,16 +1569,16 @@ describe Colonnade::Tiered do
 
     it "computes, persists, selects, and merges pre-aggregated metric rollups (1m/5m/1h) via RollupManager" do
       with_checked_pool do |pool|
-        store = Colonnade::IOStore::MemoryObjectStore.new
-        rcfg = Colonnade::Tiered::RollupConfig.new(
+        store = QueryFlow::IOStore::MemoryObjectStore.new
+        rcfg = QueryFlow::Tiered::RollupConfig.new(
           table_name: "cpu_metrics",
           cold_root: "tsdb",
         )
-        mgr = Colonnade::Tiered::RollupManager.new(store, rcfg, node_id: "ingester-1")
+        mgr = QueryFlow::Tiered::RollupManager.new(store, rcfg, node_id: "ingester-1")
 
         # Verify automatic tier selection across short, 12h, 7d, 30d, 90d, 1y windows
-        hour_ns = Colonnade::Tiered::RollupConfig::ONE_HOUR_NS
-        day_ns = Colonnade::Tiered::RollupConfig::ONE_DAY_NS
+        hour_ns = QueryFlow::Tiered::RollupConfig::ONE_HOUR_NS
+        day_ns = QueryFlow::Tiered::RollupConfig::ONE_DAY_NS
         mgr.select_rollup_tier(1_i64 * hour_ns).should be_nil
         mgr.select_rollup_tier(12_i64 * hour_ns).not_nil!.name.should eq("1m")
         mgr.select_rollup_tier(7_i64 * day_ns).not_nil!.name.should eq("5m")
@@ -1652,7 +1652,7 @@ describe Colonnade::Tiered do
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
       ])
-      chain = Colonnade::Tiered::BatchChain.new(schema)
+      chain = QueryFlow::Tiered::BatchChain.new(schema)
       begin
         20.times do |i|
           vals = Array(Int64).new(10) { |k| (i * 10 + k).to_i64 }
@@ -1700,11 +1700,11 @@ describe Colonnade::Tiered do
 end
 
 private class GetCountingObjectStore
-  include Colonnade::IOStore::ObjectStore
+  include QueryFlow::IOStore::ObjectStore
 
   getter get_calls = 0
 
-  def initialize(@inner : Colonnade::IOStore::MemoryObjectStore)
+  def initialize(@inner : QueryFlow::IOStore::MemoryObjectStore)
   end
 
   def reset_gets : Nil
@@ -1755,11 +1755,11 @@ private class GetCountingObjectStore
 end
 
 private class ListCountingObjectStore
-  include Colonnade::IOStore::ObjectStore
+  include QueryFlow::IOStore::ObjectStore
 
   getter list_calls = 0
 
-  def initialize(@inner : Colonnade::IOStore::MemoryObjectStore)
+  def initialize(@inner : QueryFlow::IOStore::MemoryObjectStore)
   end
 
   def reset_list_count : Nil

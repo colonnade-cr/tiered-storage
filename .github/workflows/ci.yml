@@ -9,11 +9,11 @@ on:
 
 jobs:
   test:
-    uses: colonnade-cr/colonnade/.github/workflows/shard-ci.yml@main
+    uses: queryflow-cr/queryflow/.github/workflows/shard-ci.yml@main
     with:
       crystal_version: "1.22.3"
       run_external_validation: true
-      pre_test_command: "make -C lib/colonnade-vortex/native"
+      pre_test_command: "make -C lib/queryflow-vortex/native"
       install_duckdb: true
     secrets:
       shards_token: ${{ secrets.SHARDS_TOKEN }}
