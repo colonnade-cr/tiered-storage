@@ -518,6 +518,15 @@ module QueryFlow
         end
       {% end %}
 
+      private def background_task_context(pool : Arrow::MemoryPool) : TaskContext
+        {% if flag?(:execution_context) %}
+          exec_ctx = @config.vortex_options.execution_context || TieredTable.shared_flush_execution_context
+          TaskContext.new(RuntimeEnv.new(memory_pool: pool, execution_context: exec_ctx))
+        {% else %}
+          TaskContext.new(RuntimeEnv.new(memory_pool: pool))
+        {% end %}
+      end
+
       @flush_mutex = Sync::Mutex.new
       @transition_mutex = Sync::RWLock.new
       @cache_mutex = Sync::RWLock.new
@@ -1920,7 +1929,7 @@ module QueryFlow
         end
 
         total_compacted = 0
-        ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool))
+        ctx = background_task_context(pool)
 
         buckets.each do |(b_tenant, bid), bucket_entries|
           if bf = bucket_filter
@@ -2216,7 +2225,7 @@ module QueryFlow
           matched_entries, _ = filter_cold_entries(candidates, [predicate], tenant_id: eff_tenant)
           return hot_deleted if matched_entries.empty?
 
-          ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool))
+          ctx = background_task_context(pool)
           file_deletes = {} of String => Array(Int64)
 
           matched_entries.each do |entry|
