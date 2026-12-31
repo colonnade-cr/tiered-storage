@@ -582,6 +582,24 @@ module QueryFlow
         @part_seq = Atomic(UInt64).new(discover_max_part_seq)
       end
 
+      # Opens a scoped `TieredTable`, yields it to the block, and deterministically
+      # releases hot batches and mmap caches when the block exits.
+      def self.open(
+        schema : Arrow::Schema,
+        store : IOStore::ObjectStore,
+        config : TieredConfig,
+        wal : ObjectWal? = nil,
+        auto_flush_pool : Arrow::MemoryPool? = nil,
+        & : TieredTable -> U
+      ) : U forall U
+        table = new(schema, store, config, wal: wal, auto_flush_pool: auto_flush_pool)
+        begin
+          yield table
+        ensure
+          table.release
+        end
+      end
+
       # Returns the object store used for cold file reads (`MmapLocalReadStore` when
       # mmap acceleration is active on a `LocalObjectStore`, otherwise `#store`).
       def cold_read_store : IOStore::ObjectStore
