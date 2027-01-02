@@ -1178,21 +1178,23 @@ module QueryFlow
       def load_latest(bypass_cache : Bool = false) : TableManifest?
         lp = latest_path
         cached_entry = @cached.get
-        if !bypass_cache && @cache_ttl > Time::Span.zero
-          if entry = cached_entry
-            if (Time.instant - entry.cached_at) < @cache_ttl
-              return entry.manifest
-            end
-            # Fast metadata check: avoid reading and re-parsing latest.json when unchanged
-            if (cached_manifest = entry.manifest) && (entry.e_tag || entry.size >= 0_i64)
-              if meta = head_if_exists(lp)
-                if meta.size == entry.size &&
-                   meta.e_tag == entry.e_tag &&
-                   meta.last_modified == entry.last_modified &&
-                   @store.get_if_exists(version_path(cached_manifest.snapshot_id + 1_u64)).nil?
+        if entry = cached_entry
+          if !bypass_cache && @cache_ttl > Time::Span.zero && (Time.instant - entry.cached_at) < @cache_ttl
+            return entry.manifest
+          end
+          # Linearizable metadata validation: even when bypassing the TTL shortcut,
+          # verify latest.json via head() + absence of v<N+1>.json before re-reading
+          # and JSON-parsing the full manifest.
+          if (cached_manifest = entry.manifest) && (entry.e_tag || entry.size >= 0_i64)
+            if meta = head_if_exists(lp)
+              if meta.size == entry.size &&
+                 meta.e_tag == entry.e_tag &&
+                 meta.last_modified == entry.last_modified &&
+                 @store.get_if_exists(version_path(cached_manifest.snapshot_id + 1_u64)).nil?
+                if @cache_ttl > Time::Span.zero
                   @cached.set(CachedSnapshot.new(cached_manifest, Time.instant, meta.e_tag, meta.size, meta.last_modified))
-                  return cached_manifest
                 end
+                return cached_manifest
               end
             end
           end
