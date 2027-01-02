@@ -959,8 +959,17 @@ module QueryFlow
       private class CachedSnapshot
         getter manifest : TableManifest?
         getter cached_at : Time::Instant
+        getter e_tag : String?
+        getter size : Int64
+        getter last_modified : Time?
 
-        def initialize(@manifest : TableManifest?, @cached_at : Time::Instant)
+        def initialize(
+          @manifest : TableManifest?,
+          @cached_at : Time::Instant,
+          @e_tag : String? = nil,
+          @size : Int64 = -1_i64,
+          @last_modified : Time? = nil,
+        )
         end
       end
 
@@ -1167,17 +1176,32 @@ module QueryFlow
       # Cached for `cache_ttl` (default 1s) and invalidated immediately on local commit.
       # Returns `nil` if no manifest exists yet.
       def load_latest(bypass_cache : Bool = false) : TableManifest?
+        lp = latest_path
+        cached_entry = @cached.get
         if !bypass_cache && @cache_ttl > Time::Span.zero
-          if entry = @cached.get
+          if entry = cached_entry
             if (Time.instant - entry.cached_at) < @cache_ttl
               return entry.manifest
+            end
+            # Fast metadata check: avoid reading and re-parsing latest.json when unchanged
+            if (cached_manifest = entry.manifest) && (entry.e_tag || entry.size >= 0_i64)
+              if meta = head_if_exists(lp)
+                if meta.size == entry.size &&
+                   meta.e_tag == entry.e_tag &&
+                   meta.last_modified == entry.last_modified &&
+                   @store.get_if_exists(version_path(cached_manifest.snapshot_id + 1_u64)).nil?
+                  @cached.set(CachedSnapshot.new(cached_manifest, Time.instant, meta.e_tag, meta.size, meta.last_modified))
+                  return cached_manifest
+                end
+              end
             end
           end
         end
 
         snap : TableManifest? = nil
-        lp = latest_path
+        latest_meta : IOStore::ObjectMeta? = nil
         if raw = @store.get_if_exists(lp)
+          latest_meta = head_if_exists(lp)
           snap = TableManifest.from_json(String.new(raw))
         elsif raw_v1 = @store.get_if_exists(version_path(1_u64))
           snap = TableManifest.from_json(String.new(raw_v1))
@@ -1190,17 +1214,29 @@ module QueryFlow
 
         # Walk forward past any committed v<N+1>.json (linearizable crash recovery)
         cur = snap.not_nil!
+        advanced = false
         loop do
           next_vp = version_path(cur.snapshot_id + 1_u64)
           next_raw = @store.get_if_exists(next_vp)
           break unless next_raw
           cur = TableManifest.from_json(String.new(next_raw))
+          advanced = true
         end
 
         if @cache_ttl > Time::Span.zero
-          @cached.set(CachedSnapshot.new(cur, Time.instant))
+          if !advanced && (m = latest_meta)
+            @cached.set(CachedSnapshot.new(cur, Time.instant, m.e_tag, m.size, m.last_modified))
+          else
+            @cached.set(CachedSnapshot.new(cur, Time.instant))
+          end
         end
         cur
+      end
+
+      private def head_if_exists(path : String) : IOStore::ObjectMeta?
+        @store.head(path)
+      rescue IOStore::NotFoundError
+        nil
       end
 
       # Atomically transforms and commits a new immutable `v<N>.json` snapshot using
