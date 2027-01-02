@@ -376,7 +376,8 @@ module QueryFlow
           idx.remove_files(old_paths)
           idx.add_batch(new_path, batch, trace_id_col)
           @store.put(path, idx.to_bytes)
-          @cache.put(path, idx)
+          # Invalidate instead of pinning rebuilt compaction arrays in RAM; lookups reload lazily on demand.
+          @cache.delete(path)
         end
       end
 
@@ -395,7 +396,7 @@ module QueryFlow
             idx = TraceLookupIndex.from_bytes(raw)
             if idx.remove_files(paths) > 0
               @store.put(p, idx.to_bytes)
-              @cache.put(p, idx)
+              @cache.delete(p)
             end
           end
         end

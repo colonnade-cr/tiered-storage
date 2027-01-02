@@ -576,7 +576,7 @@ module QueryFlow
         @vortex_meta_cache = LruCache(String, Vortex::FileMetadata).new(@config.max_cache_entries)
         @parquet_meta_cache = LruCache(String, IOFormat::Parquet::FileMetaData).new(@config.max_cache_entries)
         @vortex_time_range_cache = LruCache(String, {Int64, Int64}?).new(@config.max_cache_entries)
-        @cidx_cache = LruCache(String, CompanionIndex?).new(@config.max_cache_entries)
+        @cidx_cache = LruCache(String, CompanionIndex?).new(Math.min(64, @config.max_cache_entries))
         @fts_cache = LruCache(String, Search::InvertedIndexSegment?).new(@config.max_cache_entries)
         if @config.enable_mmap? && @store.is_a?(IOStore::LocalObjectStore)
           @mmap_store = MmapLocalReadStore.new(
